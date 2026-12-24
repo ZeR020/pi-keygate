@@ -1,0 +1,98 @@
+{
+  "name": "@jeryjs/pi-keyrouter",
+  "version": "1.13.4",
+  "description": "Credential pools for pi. Automatically rotate api keys and oauth credentials for built-in providers on 429 failovers in pi-coding-agent. No custom providers, no fetch hacks.",
+  "keywords": [
+    "pi",
+    "pi-package",
+    "pi-extension",
+    "pi-coding-agent",
+    "typescript",
+    "api-key-rotation",
+    "api-key",
+    "api-keys",
+    "authentication",
+    "credentials",
+    "failover",
+    "model-routing",
+    "multi-account",
+    "oauth",
+    "oauth2",
+    "provider-agnostic",
+    "rate-limit",
+    "rate-limiting",
+    "rotation",
+    "workarounds"
+  ],
+  "homepage": "https://github.com/jeryjs/pi-monorepo/tree/main/packages/pi-keyrouter#readme",
+  "bugs": {
+    "url": "https://github.com/jeryjs/pi-monorepo/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jeryjs/pi-monorepo.git",
+    "directory": "packages/pi-keyrouter"
+  },
+  "license": "MIT",
+  "author": "jeryjs (https://github.com/jeryjs)",
+  "contributors": [
+    {
+      "name": "lowern1ght",
+      "url": "https://github.com/lowern1ght"
+    }
+  ],
+  "type": "module",
+  "main": "index.ts",
+  "directories": {
+    "doc": "docs",
+    "test": "test"
+  },
+  "files": [
+    "README.md",
+    "docs",
+    "!docs/HANDOFF-*",
+    "schema.json",
+    "CHANGELOG.md",
+    "index.ts",
+    "config.ts",
+    "lease.ts",
+    "oauth.ts",
+    "rotation.ts",
+    "notification.ts",
+    "types.ts",
+    "identity.ts",
+    "quota.ts",
+    "quota-probe.ts",
+    "quota-cache.ts"
+  ],
+  "scripts": {
+    "test": "node test/fake-openai-server.mjs --selftest && node test/unit-oauth.mjs && node test/unit-identity.mjs && node test/unit-quota.mjs && node test/run.mjs",
+    "test:e2e": "node test/run.mjs",
+    "test:unit": "node test/unit-oauth.mjs",
+    "test:identity": "node test/unit-identity.mjs",
+    "test:quota": "node test/unit-quota.mjs",
+    "test:probe": "node test/verify-runtime-credentials.mjs",
+    "typecheck": "bun x tsc --noEmit -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.0.0",
+    "@types/node": "^25.9.1",
+    "bun-types": "^1.3.14",
+    "typescript": "^6.0.3"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "@sinclair/typebox": "*"
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}
