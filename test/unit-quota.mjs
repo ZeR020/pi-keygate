@@ -44,6 +44,9 @@ const {
 	EXHAUSTION_CAP_MS,
 	bucketById,
 	derivedExhausted,
+	endpointTimeout,
+	endpointTtl,
+	interpolate,
 	exhaustionDeadline,
 	formatFieldValue,
 	formatQuotaFooter,
@@ -54,7 +57,6 @@ const {
 	mergeSnapshots,
 	normalizeReset,
 	pickElement,
-	pickValue,
 	primaryBucket,
 	quotaSources,
 	readBucket,
@@ -65,13 +67,10 @@ const {
 const {
 	QuotaProbes,
 	buildRequest,
-	endpointTimeout,
-	endpointTtl,
-	interpolate,
 	probeKey,
 	resolveCredential,
 } = await import("../quota-probe.ts");
-const { compareQuotaUrgency, pickNextKey, pickStrategyNext, waitForNextKey } = await import("../rotation.ts");
+const { compareQuotaUrgency, pickNextKey, pickStrategyNext } = await import("../rotation.ts");
 // config.ts is the only module this file needs that pulls pi's SDK in, and this
 // is a plain `node` process. If THAT import fails for an environment reason — a
 // version-skewed install of @earendil-works/pi-coding-agent whose dist imports a
@@ -273,46 +272,47 @@ for (const junk of ["daily", null, "", {}, undefined, []]) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. pickValue / splitPath — paths into provider documents
+// 2. path grammar — splitPath and paths read through readBucket
 // ---------------------------------------------------------------------------
 
-check("a dotted path resolves", pickValue({ a: { b: 7 } }, "a.b") === 7);
-check(
-	"an array index resolves",
-	pickValue({ buckets: [{ x: 1 }, { x: 2 }] }, "buckets[1].x") === 2,
-);
 check("splitPath drops the brackets", sameShape(splitPath("a.b[0].c"), ["a", "b", "0", "c"]));
 check(
+	"a dotted path resolves",
+	readBucket({ id: "a", usedPct: "a.b" }, { a: { b: 7 } }, NOW)?.usedPct === 7,
+);
+check(
+	"an array index resolves",
+	readBucket({ id: "a", usedPct: "buckets[1].x" }, { buckets: [{ x: 1 }, { x: 2 }] }, NOW)?.usedPct === 2,
+);
+check(
 	"a fallback list takes the first path that MISSES and the second that hits",
-	pickValue({ b: "hit" }, ["a", "b"]) === "hit",
+	readBucket({ id: "a", usedPct: ["a", "b"] }, { b: 5 }, NOW)?.usedPct === 5,
 );
 check(
 	"a fallback list stops at a falsy-but-valid 0",
-	pickValue({ a: 0, b: 5 }, ["a", "b"]) === 0,
+	readBucket({ id: "a", usedPct: ["a", "b"] }, { a: 0, b: 5 }, NOW)?.usedPct === 0,
 );
 check(
-	"a fallback list stops at a falsy-but-valid false",
-	pickValue({ a: false, b: true }, ["a", "b"]) === false,
+	"a missing path is undefined",
+	readBucket({ id: "a", usedPct: "a.b" }, { a: 1 }, NOW) === undefined,
 );
 check(
-	"a fallback list stops at a falsy-but-valid empty string",
-	pickValue({ a: "", b: "later" }, ["a", "b"]) === "",
+	"a non-object or null mid-path is a miss",
+	readBucket({ id: "a", usedPct: "a.b" }, { a: "str" }, NOW) === undefined &&
+		readBucket({ id: "a", usedPct: "a.b" }, { a: null }, NOW) === undefined,
 );
-check("a missing path is undefined", pickValue({ a: 1 }, "a.b") === undefined);
-check("a non-object mid-path is a miss", pickValue({ a: "str" }, "a.b") === undefined);
-check("a null mid-path is a miss", pickValue({ a: null }, "a.b") === undefined);
-check("an undefined path is a miss", pickValue({ a: 1 }, undefined) === undefined);
-
-let threw = false;
-try {
+{
+	const malformedBad = [];
 	for (const malformed of ["a..b", "a[", "]", "a[0", ".", "a b", "[1]"]) {
-		pickValue({ a: [{ b: 1 }] }, malformed);
+		try {
+			const result = readBucket({ id: "a", usedPct: malformed }, { a: [{ b: 1 }] }, NOW);
+			if (result !== undefined) malformedBad.push(malformed);
+		} catch (error) {
+			malformedBad.push(`${malformed}:${String(error)}`);
+		}
 	}
-} catch (error) {
-	threw = String(error);
+	check("a malformed path never throws — it reads as a miss", malformedBad.length === 0, malformedBad.join(","));
 }
-check("a malformed path never throws — it reads as a miss", threw === false, threw || "");
-
 // `pickElement` is the other half of that walk: `pick` narrows an array by
 // property equality on the way through it. An array holding NO object can never be
 // narrowed that way, so `find` would miss every element and the array would be LOST
@@ -938,43 +938,35 @@ check(
 	table[0] === "▶ personal ██████░░░░░░░░  42%  seven_day 80%  resets in 45m  [headers]",
 	JSON.stringify(table[0]),
 );
-check(
-	"table: exhausted and unlimited are called out",
-	formatQuotaTable(
-		[
-			{
-				name: "p",
-				active: false,
-				snapshot: snapOf({
-					id: "a",
-					kind: "window",
-					unit: "percent",
-					usedPct: 100,
-					exhausted: true,
-					resetAt: NOW + MINUTE,
-				}),
-			},
-			{
-				name: "q",
-				active: false,
-				snapshot: snapOf({ id: "a", kind: "window", unit: "percent", unlimited: true, resetAt: NOW + MINUTE }),
-			},
-		],
-		NOW,
-	)[0].includes("EXHAUSTED"),
+const exhaustedAndUnlimited = formatQuotaTable(
+	[
+		{
+			name: "p",
+			active: false,
+			snapshot: snapOf({
+				id: "a",
+				kind: "window",
+				unit: "percent",
+				usedPct: 100,
+				exhausted: true,
+				resetAt: NOW + MINUTE,
+			}),
+		},
+		{
+			name: "q",
+			active: false,
+			snapshot: snapOf({ id: "a", kind: "window", unit: "percent", unlimited: true, resetAt: NOW + MINUTE }),
+		},
+	],
+	NOW,
 );
 check(
-	"table: an unlimited row says 'unlimited'",
-	formatQuotaTable(
-		[
-			{
-				name: "q",
-				active: false,
-				snapshot: snapOf({ id: "a", kind: "window", unit: "percent", unlimited: true, resetAt: NOW + MINUTE }),
-			},
-		],
-		NOW,
-	)[0].includes("unlimited"),
+	"table: exhausted and unlimited are both called out",
+	exhaustedAndUnlimited.length === 2 &&
+		exhaustedAndUnlimited[0].includes("EXHAUSTED") &&
+		exhaustedAndUnlimited[1].includes("unlimited") &&
+		!exhaustedAndUnlimited[1].includes("EXHAUSTED"),
+	JSON.stringify(exhaustedAndUnlimited),
 );
 // `QuotaRow.stale` and its `(stale)` suffix are GONE: a reading is described by
 // what it reports, not by an age the row cannot act on. What is left to pin is the
@@ -1461,18 +1453,6 @@ const balanceSnap = (remaining) => ({
 	check(
 		"rotation: a bench on entry 0 does not shadow a preferred entry 1",
 		pickNextKey(benched, 1, NOW) === 1,
-	);
-	check(
-		"waitForNextKey: reports the quota deadline, not the (zero) cooldown",
-		waitForNextKey([slot("a", { quotaExhaustedUntil: NOW + 5 * MINUTE }), slot("b", { quotaExhaustedUntil: NOW + 800 })], NOW) === 800,
-	);
-	check("waitForNextKey: 0 when any entry is free of a quota claim", waitForNextKey(benched, NOW) === 0);
-	check(
-		"waitForNextKey: takes the LATER of cooldown and quota claim",
-		waitForNextKey(
-			[slot("a", { quotaExhaustedUntil: NOW + 5 * MINUTE }), slot("b", { cooldownUntil: NOW + 2 * MINUTE })],
-			NOW,
-		) === 2 * MINUTE,
 	);
 	check(
 		"rotation: with every entry benched, the soonest one is returned",
@@ -2403,7 +2383,7 @@ if (configImportError !== undefined) {
 	);
 	check(
 		"custom: ...so the snapshot carries no bucket at all",
-		phantomCfg === undefined || readSnapshotFromBody(phantomCfg, phantomBody, NOW) === undefined,
+		phantomCfg !== undefined && readSnapshotFromBody(phantomCfg, phantomBody, NOW) === undefined,
 	);
 }
 
@@ -2794,7 +2774,10 @@ if (configImportError === undefined) {
 	const sliver = withConcurrency(0.4);
 	check("concurrency: a fraction below 1 is serial", sliver.cfg?.endpoint?.concurrency === 1 && concurrencyWarnings(sliver).length === 0);
 	check("concurrency: 32 itself is accepted unchanged", withConcurrency(32).cfg?.endpoint?.concurrency === 32 && concurrencyWarnings(withConcurrency(32)).length === 0);
+}
 
+{
+	const { endpointConcurrency, DEFAULT_CONCURRENCY, MAX_CONCURRENCY } = await import("../quota.ts");
 	const ep = (concurrency) => ({ endpoint: { url: "https://x.example/usage", ...(concurrency === undefined ? {} : { concurrency }) } });
 	check("endpointConcurrency: unset is the default", endpointConcurrency(ep(undefined)) === DEFAULT_CONCURRENCY && DEFAULT_CONCURRENCY === 8);
 	check("endpointConcurrency: a configured value is used", endpointConcurrency(ep(5)) === 5);

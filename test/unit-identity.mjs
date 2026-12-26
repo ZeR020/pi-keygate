@@ -16,9 +16,6 @@
 // Run: node test/unit-identity.mjs
 // =============================================================================
 
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 const {
 	attributeCredential,
@@ -354,61 +351,49 @@ const emptyPool = attributeCredential({
 check("an empty pool yields no target", emptyPool.kind === "none");
 
 // ---------------------------------------------------------------------------
-// 6. The corruption, replayed against a real config file
-//
-// Proves the whole point end to end at the unit level: given the incident's
-// state, the slot that must be written is A's, and B's credential survives.
+// 6. replay: the incident's own numbers
 // ---------------------------------------------------------------------------
 
 console.log("\n--- replay: the incident's own numbers ---");
 
-const replayDir = mkdtempSync(join(tmpdir(), "kr-identity-"));
-try {
-	// The pool as it was: four sound accounts, plus slot acct-student last.
-	const poolConfig = {
-		providers: [
-			{
-				name: "cline",
-				accounts: [
-					{ name: "acct-user1", credential: credA() },
-					{ name: "acct1", credential: cred({ access: jwt({ email: "acct1@example.com" }), refresh: "r-js", expires: 1 }) },
-					{ name: "acct2", credential: cred({ access: jwt({ email: "acct2@example.com" }), refresh: "r-j2", expires: 1 }) },
-					{ name: "acct3", credential: cred({ access: jwt({ email: "acct3@example.com" }), refresh: "r-jh", expires: 1 }) },
-					{ name: "acct-student", credential: credB() },
-				],
-				active: "acct-student",
-			},
-		],
-	};
-	const file = join(replayDir, "keyrouter.json");
-	writeFileSync(file, `${JSON.stringify(poolConfig, null, 2)}\n`, "utf-8");
+// The pool as it was: four sound accounts, plus slot acct-student last.
+const poolConfig = {
+	providers: [
+		{
+			name: "cline",
+			accounts: [
+				{ name: "acct-user1", credential: credA() },
+				{ name: "acct1", credential: cred({ access: jwt({ email: "acct1@example.com" }), refresh: "r-js", expires: 1 }) },
+				{ name: "acct2", credential: cred({ access: jwt({ email: "acct2@example.com" }), refresh: "r-j2", expires: 1 }) },
+				{ name: "acct3", credential: cred({ access: jwt({ email: "acct3@example.com" }), refresh: "r-jh", expires: 1 }) },
+				{ name: "acct-student", credential: credB() },
+			],
+			active: "acct-student",
+		},
+	],
+};
+const states = poolConfig.providers[0].accounts.map((a) => slot(a.name, a.credential));
+const live = credA("2fa78665"); // pi holds acct-user1's refreshed pair
 
-	const states = poolConfig.providers[0].accounts.map((a) => slot(a.name, a.credential));
-	const live = credA("2fa78665"); // pi holds acct-user1's refreshed pair
+const where = attributeCredential({
+	credential: live,
+	states,
+	activeName: "acct-student",
+	expectedName: "acct-student",
+	installedByUs: true,
+});
+check("replay: the refreshed credential routes to acct-user1", where.kind === "match" && where.name === "acct-user1", `got ${where.kind === "match" ? where.name : where.kind}`);
+check(
+	"replay: acct-student is left holding its own account",
+	checkTripwire({ target: slot("acct-student", credB()), credential: live }).ok === false,
+);
 
-	const where = attributeCredential({
-		credential: live,
-		states,
-		activeName: "acct-student",
-		expectedName: "acct-student",
-		installedByUs: true,
-	});
-	check("replay: the refreshed credential routes to acct-user1", where.kind === "match" && where.name === "acct-user1", `got ${where.kind === "match" ? where.name : where.kind}`);
-	check(
-		"replay: acct-student is left holding its own account",
-		checkTripwire({ target: slot("acct-student", credB()), credential: live }).ok === false,
-	);
-
-	// And the outcome the bug produced, stated as what must NOT happen.
-	const wouldHaveBeen = { ...poolConfig.providers[0].accounts[4], credential: live };
-	const wouldHaveIdentity = detectIdentity(wouldHaveBeen.credential)?.value;
-	check(
-		"replay: stamping it onto acct-student would have made the slot claim acct-user1's login",
-		wouldHaveIdentity === "user@example.com" && wouldHaveBeen.name === "acct-student",
-	);
-} finally {
-	rmSync(replayDir, { recursive: true, force: true });
-}
-
+// And the outcome the bug produced, stated as what must NOT happen.
+const wouldHaveBeen = { ...poolConfig.providers[0].accounts[4], credential: live };
+const wouldHaveIdentity = detectIdentity(wouldHaveBeen.credential)?.value;
+check(
+	"replay: stamping it onto acct-student would have made the slot claim acct-user1's login",
+	wouldHaveIdentity === "user@example.com" && wouldHaveBeen.name === "acct-student",
+);
 console.log(`\n${checks - failures}/${checks} identity checks pass`);
 if (failures > 0) process.exit(1);

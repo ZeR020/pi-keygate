@@ -1,36 +1,8 @@
-// =============================================================================
-// quota-probe.ts — the ONLY networking in the quota feature
-// =============================================================================
+// quota-probe.ts — lazily loaded quota endpoint probing (the only network path).
 //
-// Everything here is lazy by construction. The module is imported with a
-// dynamic `import()` and only from `probeEngine`, which is itself reached only
-// when some pool in the config declares `quota` AND asks for the "endpoint"
-// source — so a config whose pools only read response headers (or declare no
-// quota at all) never evaluates this file and never allocates a fetch closure.
-// Module evaluation is per-process, so one endpoint pool is what pulls this file
-// in for the whole config, and it stays loaded for the rest of the session.
-//
-// Rules this file exists to enforce, in one place:
-//
-//   - ONE request per (provider, entry) at a time. A turn boundary can arrive
-//     while a previous probe is still running; single-flight means the second
-//     call joins the first instead of doubling the load.
-//   - NEVER on the request path. Callers fire-and-forget: a probe result only
-//     influences the NEXT decision. Nothing awaits this from a hook that pi is
-//     waiting on.
-//   - Every attempt is bounded twice: the transport is aborted at the configured
-//     timeout, and the await is raced against that bound plus a small grace, so a
-//     fetch that ignores its signal cannot hold a slot forever either.
-//   - Failures are inert: a probe that throws keeps the previous snapshot and
-//     reports why, so a broken endpoint degrades to the old (reactive) behavior
-//     rather than clearing state.
-//
-// No timers at rest: freshness is decided by comparing `fetchedAt` against the
-// TTL at the moments pi already gives us (`turn_end`, `session_start`,
-// `model_select`). The only timers in this file belong to an in-progress probe —
-// an attempt's own bounds, plus the sleep between attempts of a pool that opted
-// into `endpoint.onerror` — and every one is finished or cleared before the probe
-// returns. That is what keeps an idle pi session at zero cost.
+// Single-flight per entry, never on the request path, every attempt double-bounded
+// (AbortController + timeout race), failures keep the previous snapshot. No timers
+// at rest; freshness is checked by callers at pi lifecycle boundaries.
 
 import {
 	EXHAUSTION_CAP_MS,
@@ -44,9 +16,6 @@ import {
 	type RetryStep,
 } from "./quota.ts";
 
-// Defined in the pure engine (index.ts needs them before this module loads) and
-// re-exported so everything that imports them from here keeps working.
-export { endpointTimeout, endpointTtl, interpolate };
 import type {
 	OAuthCredential,
 	PoolKind,
@@ -85,19 +54,7 @@ export interface ProbeContext {
 	cfg: QuotaConfig;
 }
 
-/**
- * The credential a probe should send, or `undefined` for none.
- *
- * Default source follows the pool kind: an API-key pool has nothing but its key,
- * an OAuth pool has nothing but its access token. Trying the wrong one is a
- * guaranteed 401, so the default is derived rather than guessed per provider.
- *
- * An empty or whitespace-only credential is MISSING, never sent blank: a set-but-
- * empty `authEnv` variable would otherwise go out as `Authorization: Bearer `, a
- * guaranteed 401 that reads as a provider fault instead of a config mistake.
- * `buildRequest` refuses the request in that case, which is what the caller
- * reports as "quota endpoint is not usable (missing url or credential)".
- */
+/** Credential for a probe: default key for "keys", access for "oauth"; blank counts as missing. */
 export function resolveCredential(
 	cfg: QuotaConfig,
 	poolKind: PoolKind,
@@ -118,14 +75,7 @@ export function resolveCredential(
 	return candidate !== undefined && candidate.trim().length > 0 ? candidate : undefined;
 }
 
-/**
- * Build the request for one probe.
- *
- * Returns `undefined` when the config cannot produce a usable request (missing
- * URL, or a credential the pool cannot supply), so the caller reports a config
- * problem instead of sending an anonymous call that would 401 and look like a
- * provider failure.
- */
+/** Build a probe request; undefined when URL or required credential is missing. */
 export function buildRequest(
 	ctx: ProbeContext,
 	env: Record<string, string | undefined>,
@@ -145,18 +95,24 @@ export function buildRequest(
 		env,
 	};
 	const headers: Record<string, string> = {};
-	for (const [name, value] of Object.entries(endpoint.headers ?? {})) {
-		headers[name] = interpolate(value, scope);
-	}
+	// Generated auth comes first so explicit endpoint.headers can override it.
 	if (credential !== undefined) {
 		headers[endpoint.authHeader ?? "Authorization"] =
 			`${endpoint.authPrefix ?? "Bearer "}${credential}`;
+	}
+	for (const [name, value] of Object.entries(endpoint.headers ?? {})) {
+		const lower = name.toLowerCase();
+		for (const existing of Object.keys(headers)) {
+			if (existing !== name && existing.toLowerCase() === lower) delete headers[existing];
+		}
+		headers[name] = interpolate(value, scope);
 	}
 	const method = endpoint.method ?? "GET";
 	let body: string | undefined;
 	if (method === "POST" && endpoint.body !== undefined) {
 		body = JSON.stringify(interpolateDeep(endpoint.body, scope));
-		if (!("Content-Type" in headers)) headers["Content-Type"] = "application/json";
+		const hasContentType = Object.keys(headers).some((name) => name.toLowerCase() === "content-type");
+		if (!hasContentType) headers["Content-Type"] = "application/json";
 	}
 	const url = interpolate(endpoint.url, scope);
 	return { url, init: { method, headers, ...(body !== undefined ? { body } : {}) } };
@@ -176,26 +132,13 @@ export function interpolateDeep(value: unknown, ctx: QuotaInterpolation): unknow
 	return value;
 }
 
-/**
- * How long past the abort the await waits for the transport to reject before the
- * attempt is declared timed out. Only a fetch that ignores its signal needs this,
- * but the caller cannot be the one that bets on that.
- */
+/** Grace after abort for transports that ignore their signal. */
 const TIMEOUT_GRACE_MS = 250;
 
-/**
- * How many recent results are remembered. Diagnostics and the failure throttle
- * only ever ask about the entries a pool is using now, while a long session can
- * name far more than that, so the map is capped and pruned on insert.
- */
+/** Cap on remembered last results (diagnostics + failure throttle). */
 const LAST_RESULT_CAP = 64;
 
-/**
- * Per-process probe bookkeeping: in-flight requests and the last result.
- *
- * Kept as a class so tests can build one with a fake `fetchImpl` and no globals.
- * One instance per extension activation in `index.ts`.
- */
+/** Per-process probe bookkeeping (in-flight, last result, provider cooldowns). */
 export class QuotaProbes {
 	#fetch: FetchLike;
 	#env: Record<string, string | undefined>;
@@ -214,23 +157,7 @@ export class QuotaProbes {
 		this.#env = options.env ?? process.env;
 	}
 
-	/**
-	 * Whether an entry needs a probe now.
-	 *
-	 * In order: an in-flight request is never duplicated; a TTL of 0 means
-	 * "always"; the last ATTEMPT — success or failure alike — throttles the next
-	 * one by that same TTL, so a broken endpoint is retried on the TTL instead of
-	 * turning into one request per turn; and a fresh snapshot FROM THE ENDPOINT
-	 * has the last word.
-	 *
-	 * The snapshot clause is deliberately source-filtered. It answers a different
-	 * question than the throttle above — "do we already have a reading?" rather
-	 * than "has this endpoint been asked recently?" — and one entry carries
-	 * readings from BOTH sources. A header-sourced snapshot stays fresh for as long
-	 * as the pool keeps answering (headers arrive on every response), so letting it
-	 * veto the probe would mean a `from: ["headers", "endpoint"]` pool never asks
-	 * the endpoint at all.
-	 */
+/** Whether an entry needs a probe now (single-flight, cooldown, TTL/last attempt, endpoint snapshot). */
 	shouldProbe(
 		providerId: string,
 		entryName: string,
@@ -252,14 +179,7 @@ export class QuotaProbes {
 		return !isSnapshotFresh(snapshot, ttl, now);
 	}
 
-	/**
-	 * Milliseconds left of a provider-stated delay that should stop a probe, or 0.
-	 *
-	 * A pool whose policy has a "wait" step is exempt: it sleeps the delay out inside
-	 * the probe, so stopping it here would only deny it the chance. Everyone else
-	 * stops, and a FORCED pass (which skips `shouldProbe`) still gets this answer
-	 * from `probe` itself, as an error instead of a request.
-	 */
+/** Remaining provider-stated cooldown ms that blocks probes (0 when waiting retries handle it). */
 	cooldownBlocks(providerId: string, cfg: QuotaConfig, now: number): number {
 		const remaining = (this.#cooldown.get(providerId) ?? 0) - now;
 		if (remaining <= 0) return 0;
@@ -271,12 +191,7 @@ export class QuotaProbes {
 		return this.#cooldown.get(providerId) ?? 0;
 	}
 
-	/**
-	 * Adopt a pause another SESSION saw (read from the shared cache), so this one
-	 * does not walk into the same 429. A pause already over is ignored, and one
-	 * further out than `EXHAUSTION_CAP_MS` is capped — the file is trusted no more
-	 * than a response header is.
-	 */
+/** Adopt another session's cooldown (capped at EXHAUSTION_CAP_MS). */
 	seedCooldown(providerId: string, until: number): void {
 		const ms = until - Date.now();
 		if (Number.isFinite(ms) && ms > 0) this.#coolDown(providerId, Math.min(ms, EXHAUSTION_CAP_MS));
@@ -292,13 +207,7 @@ export class QuotaProbes {
 		return this.#last.get(probeKey(providerId, entryName));
 	}
 
-	/**
-	 * Run one probe, joining an identical in-flight one.
-	 *
-	 * Not `async` on purpose: a joining caller must receive the SAME promise the
-	 * first caller got, not a fresh wrapper around it. The declared type is
-	 * unchanged. Never throws: every failure is folded into `{ error }`.
-	 */
+/** Run one probe, joining an identical in-flight one (same promise; never throws). */
 	probe(ctx: ProbeContext, now: number): Promise<QuotaProbeResult> {
 		const key = probeKey(ctx.providerId, ctx.entry.name);
 		const existing = this.#inFlight.get(key);
@@ -333,14 +242,7 @@ export class QuotaProbes {
 		}
 	}
 
-	/**
-	 * One probe: the first attempt, then the retries the pool's policy allows.
-	 *
-	 * Attempt 0 is always a plain request; `onerror` governs only what follows a
-	 * RETRYABLE failure (429, or a transport error / timeout). Anything else is
-	 * final. Without an `onerror` block the loop never engages and this is one
-	 * attempt, as it always was.
-	 */
+/** One probe: first attempt, then retries allowed by the pool's onerror policy. */
 	async #run(ctx: ProbeContext, now: number): Promise<QuotaProbeResult> {
 		const endpoint = ctx.cfg.endpoint;
 		if (endpoint && (endpoint.method ?? "GET") === "GET" && endpoint.body !== undefined) {
@@ -383,14 +285,7 @@ export class QuotaProbes {
 		return isRetryable(outcome) ? { error: outcome.error, at: now } : outcome;
 	}
 
-	/**
-	 * One request, bounded twice, classified as final or retryable.
-	 *
-	 * Both bounds are cleared on every path in `finally`, so neither outlives the
-	 * attempt. The abort tears a real socket down; the guard is what makes the bound
-	 * definitive, because an injected or broken transport may ignore the signal and
-	 * the caller must still not hang. It bounds the body read too.
-	 */
+/** One request, bounded twice (abort timer + race guard), classified final or retryable. */
 	async #attempt(
 		ctx: ProbeContext,
 		request: NonNullable<ReturnType<typeof buildRequest>>,
@@ -470,19 +365,7 @@ export class QuotaProbes {
 		if (until > (this.#cooldown.get(providerId) ?? 0)) this.#cooldown.set(providerId, until);
 	}
 
-	/**
-	 * Drop cached results on CONFIG RELOAD, so a reconfigured pool does not report
-	 * the previous config's probe errors. Session end has no use for it: the whole
-	 * `QuotaProbes` instance goes away with the extension.
-	 *
-	 * In-flight requests are deliberately NOT cancelled: they clean up after
-	 * themselves (their timers are cleared and their single-flight slot released in
-	 * `finally`), and cancelling them would strand every joiner with a promise that
-	 * never settles. Their result is simply discarded — the refresh that is awaiting
-	 * it holds key state from the runtimes that were just dropped, so nothing live
-	 * is updated. At worst this call's cleared entry is remembered again, which only
-	 * means the next probe of that entry waits out the throttle like any other.
-	 */
+/** Drop cached results/cooldowns on config reload; in-flight probes clean themselves up. */
 	clear(): void {
 		this.#last.clear();
 		// The delay belongs to the config being replaced too (it may point elsewhere).
