@@ -6,8 +6,15 @@
 // while a dialog is open, so the TUI re-mounts with its view state preserved.
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { DynamicBorder } from "@earendil-works/pi-coding-agent";
-import { type Component, decodeKittyPrintable, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import {
+	type Component,
+	decodeKittyPrintable,
+	matchesKey,
+	sliceByColumn,
+	stripTerminalSequences,
+	truncateToWidth,
+	visibleWidth,
+} from "@earendil-works/pi-tui";
 import {
 	defaultConfig,
 	loadBulkKeysFromFile,
@@ -50,34 +57,34 @@ const TRIGGER_LABELS: Record<TriggerKey, string> = {
 	refreshFailed: "OAuth refresh failed",
 };
 const TRIGGER_HINTS: Record<TriggerKey, string> = {
-	quota: "out of credits or balance",
-	rateLimit: "slow down, key still funded",
-	authError: "invalid or revoked credential",
-	refreshFailed: "dead OAuth refresh",
+	quota: "Out of credits",
+	rateLimit: "Too many requests",
+	authError: "Invalid or revoked access",
+	refreshFailed: "Login cannot refresh",
 };
 
 const NOTIFICATION_LEVELS = ["all", "quiet", "silent"] as const;
 const NOTIFICATION_HINTS: Record<NotificationLevel, string> = {
-	all: "every rotation",
-	quiet: "failures only",
-	silent: "none",
+	all: "Every rotation",
+	quiet: "Failures only",
+	silent: "None",
 };
 
 const STRATEGY_ORDER = ["failover", "round-robin", "stalest-first", "random", "quota-first"] as const;
 const STRATEGY_HINTS: Record<string, string> = {
-	failover: "first live entry",
-	"round-robin": "rotate on every use",
-	"stalest-first": "least recently used",
-	random: "random live entry",
-	"quota-first": "most quota left",
+	failover: "First live entry",
+	"round-robin": "Rotate on every use",
+	"stalest-first": "Least recently used",
+	random: "Random live entry",
+	"quota-first": "Most quota left",
 };
 
 export type AuthKind = "api_key" | "oauth" | "dual" | "none";
 const AUTH_LABELS: Record<AuthKind, string> = {
-	api_key: "api key",
-	oauth: "oauth",
-	dual: "api key + oauth",
-	none: "unknown auth",
+	api_key: "API key",
+	oauth: "OAuth",
+	dual: "API key + OAuth",
+	none: "Unknown auth",
 };
 
 export type StatusTone = "success" | "warning" | "error" | "info";
@@ -89,6 +96,8 @@ export interface TuiStatus {
 export interface TuiTheme {
 	fg(color: string, text: string): string;
 	bold?(text: string): string;
+	/** Optional selected-row fill; Pi themes expose `bg("selectedBg", text)`. */
+	bg?(color: "selectedBg", text: string): string;
 }
 
 export interface TuiHost {
@@ -100,6 +109,12 @@ export interface RenderOptions {
 	width: number;
 	height: number;
 	theme: TuiTheme;
+	/** Full frame height when `height` is a body budget; decides between inner cards and one shell. */
+	frameHeight?: number;
+	/** Frame-degradation switches; a body renderer keeps the full layout by default. */
+	headings?: boolean;
+	spacers?: boolean;
+	collapse?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -489,7 +504,7 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 			section: "global",
 			id: "maxRetries",
 			label: "Max retries",
-			hint: "retries per request (0–10)",
+			hint: "Retries per request",
 			value: String(config.maxRetries),
 			tone: "text",
 			action: { type: "number", id: "maxRetries", unit: "count", min: 0, max: 10 },
@@ -498,7 +513,7 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 			section: "global",
 			id: "cooldownMs",
 			label: "Cooldown",
-			hint: "bench after a failed key",
+			hint: "Bench a failed key",
 			value: seconds(config.cooldownMs),
 			tone: "text",
 			action: { type: "number", id: "cooldownMs", unit: "seconds", min: 1, max: 86_400 },
@@ -507,7 +522,7 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 			section: "global",
 			id: "overloadedCooldownMs",
 			label: "Overload cooldown",
-			hint: "provider-wide backoff",
+			hint: "Provider-wide backoff",
 			value: seconds(config.overloadedCooldownMs),
 			tone: "text",
 			action: { type: "number", id: "overloadedCooldownMs", unit: "seconds", min: 1, max: 86_400 },
@@ -528,7 +543,7 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 		section: "global",
 		id: "leases",
 		label: "Multi-window leases",
-		hint: "coordinate with other pi windows",
+		hint: "Coordinate Pi windows",
 		value: config.leases ? "ON" : "OFF",
 		tone: config.leases ? "success" : "muted",
 		action: { type: "toggle-global-leases" },
@@ -552,7 +567,7 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 		section: "provider",
 		id: "leases",
 		label: "Leases",
-		hint: "override for this pool",
+		hint: "Use global setting",
 		value: leases === undefined ? formatTriggerOverride(config.leases, undefined) : leases ? "ON" : "OFF",
 		tone: leases === undefined ? "dim" : leases ? "success" : "muted",
 		action: { type: "cycle-provider-leases" },
@@ -562,7 +577,7 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 		section: "provider",
 		id: "takeoverOAuth",
 		label: "Takeover OAuth",
-		hint: "keys win over a stored OAuth login",
+		hint: "Prefer keys to stored OAuth",
 		value: takeover ? "ON" : "OFF",
 		tone: takeover ? "success" : "muted",
 		action: { type: "toggle-takeover-oauth" },
@@ -572,7 +587,7 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 		section: "provider",
 		id: "quotaFooter",
 		label: "Quota footer",
-		hint: quota ? "usage bar under the editor" : "needs a quota block in config",
+		hint: quota ? "Usage bar under the editor" : "Needs quota configuration",
 		value: !quota ? "—" : quota.footer === true ? "ON" : "OFF",
 		tone: !quota ? "dim" : quota.footer === true ? "success" : "muted",
 		action: quota ? { type: "toggle-quota-footer" } : { type: "none", reason: `${pool.name} has no quota block in pi-keygate.json.` },
@@ -609,21 +624,104 @@ export function formatBulkSummary(counts: { added: number; duplicates: number; i
 // Rendering primitives
 // ---------------------------------------------------------------------------
 
-const GUTTER = "  ";
-const GUTTER_WIDTH = 2;
+const ELLIPSIS = "…";
+const WIDE_PAD = 2;
+const NARROW_PAD = 1;
+/** Below this height the frame keeps one shell and drops its inner cards. */
+const CARDS_MIN_HEIGHT = 18;
+/** Smallest card lane that still holds the compact grid. */
+const CARD_MIN_WIDTH = 52;
+/** Below this card lane the compact grid replaces the wide columns. */
+const MID_GRID_WIDTH = 64;
+const COLUMN_GAP = 2;
+const MARKER_WIDTH = 2;
+/** Strokes kept between a card caption and its note. */
+const MIN_FILL = 3;
 const STATUS_ICON: Record<StatusTone, string> = { success: "✓", warning: "!", error: "✗", info: "›" };
+
+/** Frame geometry in terminal cells: every drawn line is exactly `width` wide. */
+interface Geometry {
+	width: number;
+	pad: number;
+	lane: number;
+	card: number;
+	cards: boolean;
+	compact: boolean;
+}
+
+function geometry(width: number, cardsAllowed: boolean): Geometry {
+	const frame = Math.max(1, Math.floor(width));
+	const pad = frame >= 76 ? WIDE_PAD : NARROW_PAD;
+	const lane = Math.max(0, frame - 2 - pad * 2);
+	const inner = Math.max(0, lane - 2 - pad * 2);
+	const cards = cardsAllowed && inner >= CARD_MIN_WIDTH;
+	return { width: frame, pad, lane, card: cards ? inner : lane, cards, compact: cards && inner < MID_GRID_WIDTH };
+}
 
 function strong(theme: TuiTheme, text: string): string {
 	return theme.bold ? theme.bold(text) : text;
 }
 
-function fit(line: string, width: number): string {
-	return visibleWidth(line) <= width ? line : truncateToWidth(line, Math.max(0, width));
+/** One styled fragment; fragments are measured as plain text before anything is painted. */
+interface Piece {
+	text: string;
+	color?: string;
+	bold?: boolean;
 }
 
-function padTo(text: string, columns: number): string {
-	const missing = columns - visibleWidth(text);
-	return missing > 0 ? `${text}${" ".repeat(missing)}` : text;
+function plain(text: string): Piece {
+	return { text };
+}
+
+function paint(theme: TuiTheme, pieces: readonly Piece[]): string {
+	let out = "";
+	for (const piece of pieces) {
+		if (piece.text === "") continue;
+		const colored = piece.color === undefined ? piece.text : theme.fg(piece.color, piece.text);
+		out += piece.bold === true ? strong(theme, colored) : colored;
+	}
+	return out;
+}
+
+function piecesText(pieces: readonly Piece[]): string {
+	let out = "";
+	for (const piece of pieces) out += piece.text;
+	return out;
+}
+
+/** Untrusted display text: no terminal sequences, no control characters, no stray newlines. */
+function cleanText(value: unknown): string {
+	return stripTerminalSequences(String(value ?? ""))
+		.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+/** Truncate on cell boundaries; Pi closes its ellipsis with a reset, plain text must stay plain. */
+function clipText(text: string, columns: number): string {
+	const clipped = truncateToWidth(text, columns, ELLIPSIS);
+	return text.includes("\u001b") ? clipped : clipped.replaceAll("\u001b[0m", "");
+}
+
+function fitText(text: string, columns: number): string {
+	if (columns <= 0) return "";
+	return visibleWidth(text) <= columns ? text : clipText(text, columns);
+}
+
+/** Keep the visible tail of a query or draft, right beside the caret. */
+function tailText(text: string, columns: number): string {
+	if (columns <= 0) return "";
+	const width = visibleWidth(text);
+	return width <= columns ? text : sliceByColumn(text, width - columns, columns, true);
+}
+
+/** Last line of defence: make a lane exactly `columns` wide. Measured lanes are already exact. */
+function exact(text: string, columns: number): string {
+	if (columns <= 0) return "";
+	const width = visibleWidth(text);
+	if (width === columns) return text;
+	if (width < columns) return `${text}${" ".repeat(columns - width)}`;
+	return clipText(text, columns);
 }
 
 function clamp(value: number, low: number, high: number): number {
@@ -635,553 +733,1650 @@ function wrap(value: number, count: number): number {
 	return count <= 0 ? 0 : ((value % count) + count) % count;
 }
 
-/** Left content with an optional right note; the note disappears before the left is cut. */
-function row(left: string, right: string | undefined, width: number, minGap = 2): string {
-	const avail = width - GUTTER_WIDTH;
-	if (avail <= 0) return "";
-	if (right === undefined || right === "") return fit(`${GUTTER}${left}`, width);
-	const leftWidth = visibleWidth(left);
-	const rightWidth = visibleWidth(right);
-	if (leftWidth + minGap + rightWidth <= avail) {
-		return `${GUTTER}${left}${" ".repeat(avail - leftWidth - rightWidth)}${right}`;
+/** Word-wrap plain text; a word longer than the lane is cut on cell boundaries. */
+function wrapText(text: string, width: number): string[] {
+	if (width <= 0) return [""];
+	const lines: string[] = [];
+	let current = "";
+	for (const word of text.split(/\s+/).filter((part) => part !== "")) {
+		const candidate = current === "" ? word : `${current} ${word}`;
+		if (visibleWidth(candidate) <= width) {
+			current = candidate;
+			continue;
+		}
+		if (current !== "") lines.push(current);
+		let rest = word;
+		while (visibleWidth(rest) > width) {
+			lines.push(sliceByColumn(rest, 0, width, true));
+			rest = sliceByColumn(rest, width, visibleWidth(rest) - width, true);
+		}
+		current = rest;
 	}
-	return fit(`${GUTTER}${left}`, width);
+	if (current !== "") lines.push(current);
+	return lines.length > 0 ? lines : [""];
 }
 
-function sectionTitle(title: string, note: string | undefined, width: number, theme: TuiTheme): string {
-	return row(theme.fg("dim", title.toUpperCase()), note ? theme.fg("dim", note) : undefined, width);
+// ---------------------------------------------------------------------------
+// Shell and cards: rounded outer shell, rounded inner cards, thin inset rules
+// ---------------------------------------------------------------------------
+
+interface RailNote {
+	text: string;
+	pieces: readonly Piece[];
+	/** Provider names and scroll positions survive caption shortening. */
+	keep?: boolean;
 }
 
-/** Marker + label (+ hint) with a right-aligned value that survives narrow widths. */
-function labeledRow(input: {
-	marker: string;
+function dimNote(text: string): RailNote {
+	return { text, pieces: [{ text, color: "dim" }] };
+}
+
+function shellEdge(geo: Geometry, theme: TuiTheme, side: "top" | "bottom"): string {
+	const strokes = "─".repeat(Math.max(0, geo.width - 2));
+	const left = side === "top" ? "╭" : "╰";
+	const right = side === "top" ? "╮" : "╯";
+	return theme.fg("border", `${left}${strokes}${right}`);
+}
+
+/** Shell content: `│` + pad + lane + pad + `│`, exactly `width` cells with both rails. */
+function shellLine(geo: Geometry, theme: TuiTheme, lane: string): string {
+	const pad = " ".repeat(geo.pad);
+	return `${theme.fg("border", "│")}${pad}${exact(lane, geo.lane)}${pad}${theme.fg("border", "│")}`;
+}
+
+function blankLane(geo: Geometry): string {
+	return " ".repeat(Math.max(0, geo.lane));
+}
+
+function cardLine(theme: TuiTheme, color: string, geo: Geometry, content: string): string {
+	const pad = " ".repeat(geo.pad);
+	return `${theme.fg(color, "│")}${pad}${exact(content, geo.card)}${pad}${theme.fg(color, "│")}`;
+}
+
+function fitRail(
+	inner: number,
+	title: string | undefined,
+	note: RailNote | undefined,
+): { title: string; note: RailNote | undefined } {
+	let fitted = title ?? "";
+	if (visibleWidth(fitted) + 3 > inner) fitted = fitText(fitted, Math.max(1, inner - 3));
+	if (note === undefined || note.text === "") return { title: fitted, note: undefined };
+	const leftWidth = (text: string): number => (text === "" ? 1 : visibleWidth(text) + 3);
+	const rightWidth = (candidate: RailNote): number => visibleWidth(candidate.text) + 3;
+	let shown = note;
+	if (leftWidth(fitted) + rightWidth(shown) + MIN_FILL > inner && shown.keep === true) {
+		const room = inner - rightWidth(shown) - MIN_FILL - 3;
+		fitted = room >= 2 ? fitText(fitted, room) : "";
+	}
+	if (leftWidth(fitted) + rightWidth(shown) + MIN_FILL > inner) {
+		const room = inner - leftWidth(fitted) - MIN_FILL - 3;
+		if (room < 2) return { title: fitted, note: undefined };
+		const text = fitText(shown.text, room);
+		shown = { text, pieces: [{ text, color: shown.pieces[0]?.color }], keep: shown.keep };
+	}
+	return { title: fitted, note: shown };
+}
+
+/** `╭─ Title ` + fill + optional ` Note ` + `─╮`, or `╰` + fill + optional note + `╯`. */
+function cardRail(
+	theme: TuiTheme,
+	color: string,
+	side: "top" | "bottom",
+	width: number,
+	title: string | undefined,
+	note: RailNote | undefined,
+): string {
+	const inner = Math.max(0, width - 2);
+	const parts = fitRail(inner, title, note);
+	const leftWidth = parts.title === "" ? 1 : visibleWidth(parts.title) + 3;
+	const rightWidth = parts.note === undefined ? 0 : visibleWidth(parts.note.text) + 3;
+	const pieces: Piece[] = [{ text: side === "top" ? "╭" : "╰", color }];
+	if (parts.title === "") {
+		pieces.push({ text: "─", color });
+	} else {
+		pieces.push({ text: "─", color }, plain(" "), { text: parts.title, color: "text", bold: true }, plain(" "));
+	}
+	pieces.push({ text: "─".repeat(Math.max(0, inner - leftWidth - rightWidth)), color });
+	if (parts.note !== undefined) {
+		pieces.push(plain(" "), ...parts.note.pieces, plain(" "), { text: "─", color });
+	}
+	pieces.push({ text: side === "top" ? "╮" : "╯", color });
+	return exact(paint(theme, pieces), width);
+}
+
+// ---------------------------------------------------------------------------
+// Columns: measured fields, shared grids, narrow single-lane rows
+// ---------------------------------------------------------------------------
+
+interface Field {
+	width: number;
+	build: (width: number) => readonly Piece[];
+	align?: "left" | "right";
+}
+
+function field(width: number, build: (width: number) => readonly Piece[], align?: "left" | "right"): Field {
+	return align === undefined ? { width, build } : { width, build, align };
+}
+
+function textField(width: number, text: string, color?: string, bold = false): Field {
+	return field(width, (available) => [{ text: fitText(text, available), color, bold }]);
+}
+
+/** Marker column plus one field per column; nothing shifts when the cursor moves. */
+function fieldRow(fields: readonly Field[], selected: boolean): Piece[] {
+	const pieces: Piece[] = [{ text: selected ? "▸ " : "  ", color: selected ? "accent" : undefined }];
+	for (const [index, item] of fields.entries()) {
+		if (index > 0) pieces.push(plain(" ".repeat(COLUMN_GAP)));
+		const built = item.build(item.width);
+		const text = piecesText(built);
+		const shown = visibleWidth(text) <= item.width ? built : [{ text: fitText(text, item.width) }];
+		const missing = Math.max(0, item.width - visibleWidth(piecesText(shown)));
+		if (item.align === "right" && missing > 0) pieces.push(plain(" ".repeat(missing)));
+		pieces.push(...shown);
+		if (item.align !== "right" && missing > 0) pieces.push(plain(" ".repeat(missing)));
+	}
+	return pieces;
+}
+
+/** Width of the fields from `from` on, gaps included. */
+function spanWidth(fields: readonly number[], from: number): number {
+	let total = 0;
+	for (const [index, width] of fields.entries()) {
+		if (index < from) continue;
+		total += (index > from ? COLUMN_GAP : 0) + width;
+	}
+	return total;
+}
+
+function fitFields(sum: number, base: readonly number[], shrink: readonly { index: number; max: number }[]): number[] {
+	const widths = [...base];
+	let budget = base.reduce((total, width) => total + width, 0) - sum;
+	for (const step of shrink) {
+		if (budget <= 0) break;
+		const current = widths[step.index] ?? 0;
+		const cut = Math.min(step.max, budget, Math.max(0, current - 1));
+		widths[step.index] = current - cut;
+		budget -= cut;
+	}
+	const last = widths.length - 1;
+	if (budget > 0) widths[last] = Math.max(0, (widths[last] ?? 0) - budget);
+	if (budget < 0) widths[last] = (widths[last] ?? 0) - budget;
+	return widths;
+}
+
+type Grid = "pools" | "detail" | "picker" | "kind" | "form";
+
+/** Column widths for a card lane: the 88-column grid, reclaimed, or the compact grid. */
+function gridFields(grid: Grid, card: number, compact: boolean, oauth = false): number[] {
+	const sum = (count: number): number => card - MARKER_WIDTH - COLUMN_GAP * (count - 1);
+	if (grid === "pools") {
+		return compact
+			? fitFields(sum(3), [13, 5, 28], [])
+			: fitFields(sum(4), [17, 9, 24, 18], [{ index: 3, max: 6 }, { index: 0, max: 4 }, { index: 2, max: 9999 }]);
+	}
+	if (grid === "detail") {
+		if (compact) return fitFields(sum(3), oauth ? [14, 14, 18] : [14, 8, 24], []);
+		return fitFields(sum(3), oauth ? [18, 22, 30] : [18, 14, 38], [{ index: 2, max: 9999 }]);
+	}
+	if (grid === "picker") {
+		return compact ? fitFields(sum(2), [21, 27], []) : fitFields(sum(2), [34, 38], [{ index: 0, max: 10 }, { index: 1, max: 9999 }]);
+	}
+	if (grid === "kind") {
+		return compact ? fitFields(sum(2), [21, 27], []) : fitFields(sum(2), [22, 50], [{ index: 1, max: 9999 }]);
+	}
+	return compact ? fitFields(sum(2), [32, 16], []) : fitFields(sum(3), [24, 30, 16], [{ index: 1, max: 9999 }]);
+}
+
+interface NarrowCell {
+	text: string;
+	pieces?: readonly Piece[];
+	color?: string;
+	bold?: boolean;
+	/** Never truncated: the column drops whole when the lane cannot hold it. */
+	whole?: boolean;
+	/** Smallest width kept while truncating (a status word, a count). */
+	min?: number;
+	/** Higher sheds first when the group does not fit. */
+	sheds?: number;
+}
+
+interface NarrowEntry {
+	selected: boolean;
+	cells: readonly NarrowCell[];
+}
+
+/** One lane-wide row from a fixed column layout; every column start is stable. */
+function narrowRow(widths: readonly number[], entry: NarrowEntry): Piece[] {
+	const pieces: Piece[] = [{ text: entry.selected ? "▸ " : "  ", color: entry.selected ? "accent" : undefined }];
+	let first = true;
+	for (const [index, cell] of entry.cells.entries()) {
+		const width = widths[index] ?? 0;
+		if (width <= 0) continue;
+		if (!first) pieces.push(plain(" "));
+		first = false;
+		const kept = cell.pieces !== undefined && visibleWidth(piecesText(cell.pieces)) <= width;
+		const shown: Piece[] = kept
+			? [...(cell.pieces ?? [])]
+			: [{ text: fitText(cell.text, width), color: cell.pieces?.[0]?.color ?? cell.color, bold: cell.bold }];
+		pieces.push(...shown);
+		const missing = width - visibleWidth(piecesText(shown));
+		if (missing > 0) pieces.push(plain(" ".repeat(missing)));
+	}
+	return pieces;
+}
+
+/** Column widths for a narrow group: weak columns truncate first, whole columns drop last. */
+function narrowWidths(lane: number, entries: readonly NarrowEntry[]): number[] {
+	const columns = entries.reduce((most, entry) => Math.max(most, entry.cells.length), 0);
+	const widths: number[] = [];
+	const floors: number[] = [];
+	const sheds: number[] = [];
+	const whole: boolean[] = [];
+	for (let index = 0; index < columns; index += 1) {
+		let natural = 0;
+		let floor = 1;
+		let order = 0;
+		let fixed = true;
+		for (const entry of entries) {
+			const cell = entry.cells[index];
+			if (cell === undefined) continue;
+			natural = Math.max(natural, visibleWidth(cell.text));
+			floor = Math.max(floor, cell.min ?? 1);
+			order = Math.max(order, cell.sheds ?? 0);
+			if (cell.whole !== true) fixed = false;
+		}
+		widths.push(natural);
+		floors.push(Math.min(floor, Math.max(natural, 1)));
+		sheds.push(order);
+		whole.push(fixed);
+	}
+	const total = (): number => {
+		let sum = MARKER_WIDTH;
+		let first = true;
+		for (const width of widths) {
+			if (width <= 0) continue;
+			sum += (first ? 0 : 1) + width;
+			first = false;
+		}
+		return sum;
+	};
+	const order = widths.map((_, index) => index).sort((a, b) => (sheds[b] ?? 0) - (sheds[a] ?? 0) || a - b);
+	let over = total() - lane;
+	for (const index of order) {
+		if (over <= 0) break;
+		if (whole[index] === true) {
+			widths[index] = 0;
+			over = total() - lane;
+			continue;
+		}
+		const width = widths[index] ?? 0;
+		const cut = Math.min(over, Math.max(0, width - (floors[index] ?? 1)));
+		widths[index] = width - cut;
+		over -= cut;
+	}
+	for (let index = widths.length - 1; index >= 0 && over > 0; index -= 1) {
+		const width = widths[index] ?? 0;
+		const cut = Math.min(over, width);
+		widths[index] = width - cut;
+		over -= cut;
+	}
+	return widths;
+}
+
+/** Rows for a narrow group; a column that drops here drops for every row of the group. */
+function narrowRows(lane: number, entries: readonly NarrowEntry[]): Row[] {
+	const widths = narrowWidths(lane, entries);
+	return entries.map((entry) => ({ selected: entry.selected, pieces: narrowRow(widths, entry) }));
+}
+
+function keycap(key: string, primary = false): Piece[] {
+	return [
+		{ text: "[", color: "border" },
+		{ text: key, color: "accent", bold: primary },
+		{ text: "]", color: "border" },
+	];
+}
+
+function pill(kind: "on" | "off" | "inherit", effective = false): { text: string; pieces: Piece[] } {
+	if (kind === "inherit") {
+		const state = effective ? "ON" : "OFF";
+		return {
+			text: `[inherit → ${state}]`,
+			pieces: [
+				{ text: "[", color: "border" },
+				{ text: "inherit → ", color: "muted" },
+				{ text: state, color: effective ? "success" : "muted" },
+				{ text: "]", color: "border" },
+			],
+		};
+	}
+	const on = kind === "on";
+	return {
+		text: on ? "[ON]" : "[OFF]",
+		pieces: [
+			{ text: "[", color: "border" },
+			{ text: on ? "ON" : "OFF", color: on ? "success" : "muted" },
+			{ text: "]", color: "border" },
+		],
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Body model: groups of logical rows, windowed around the focus
+// ---------------------------------------------------------------------------
+
+interface Row {
+	pieces: readonly Piece[];
+	selected: boolean;
+}
+
+interface Group {
+	title: string;
+	note?: RailNote;
+	heading?: readonly Piece[];
+	/** Content rows drawn above the data rows (a summary line, a search field). */
+	lead?: readonly (readonly Piece[])[];
+	rows: readonly Row[];
+	/** Index of the focused row inside `rows`; `-1` when the group takes no selection. */
+	focus: number;
+	/** True for the group that holds the focus, the one card with the accent rail. */
+	focused: boolean;
+	/** Content rows shown instead of data rows when the group has none. */
+	empty?: readonly (readonly Piece[])[];
+}
+
+interface Context {
+	left: readonly Piece[];
+	right?: readonly Piece[];
+}
+
+interface Board {
+	groups: readonly Group[];
+	context?: Context;
+}
+
+interface BodyFlags {
+	headings: boolean;
+	spacers: boolean;
+	collapse: boolean;
+}
+
+type Surface = "pools" | "detail" | "add" | "kind" | "triggers" | "settings";
+
+function surfaceOf(view: TuiViewState): Surface {
+	if (view.tab === "triggers") return "triggers";
+	if (view.tab === "settings") return "settings";
+	switch (view.poolsMode) {
+		case "detail":
+			return "detail";
+		case "add":
+			return "add";
+		case "kind":
+			return "kind";
+		default:
+			return "pools";
+	}
+}
+
+function isCollapsed(group: Group, collapse: boolean): boolean {
+	return collapse && !group.focused && group.rows.length > 0;
+}
+
+function groupFixed(group: Group, geo: Geometry, headings: boolean, collapse: boolean): number {
+	const collapsed = isCollapsed(group, collapse);
+	const rails = geo.cards ? 2 : 1;
+	const heading = headings && group.heading !== undefined && !collapsed ? 2 : 0;
+	const extras = collapsed ? 0 : (group.lead?.length ?? 0) + (group.rows.length === 0 ? (group.empty?.length ?? 0) : 0);
+	return rails + heading + extras;
+}
+
+/** Body height with the focused group keeping one row and the other panels at their caption. */
+function minimumHeight(groups: readonly Group[], geo: Geometry, headings: boolean, spacers: boolean): number {
+	let total = spacers ? Math.max(0, groups.length - 1) : 0;
+	for (const group of groups) {
+		const collapsed = !group.focused && group.rows.length > 0;
+		total += groupFixed(group, geo, headings, true) + (collapsed ? 0 : Math.min(group.rows.length, 1));
+	}
+	return total;
+}
+
+function allocateRows(groups: readonly Group[], slots: number, collapse: boolean): number[] {
+	const counts = groups.map(() => 0);
+	const order = groups
+		.map((_, index) => index)
+		.sort((a, b) => Number(groups[b]?.focused === true) - Number(groups[a]?.focused === true) || a - b);
+	let remaining = slots;
+	let progress = true;
+	while (remaining > 0 && progress) {
+		progress = false;
+		for (const index of order) {
+			if (remaining <= 0) break;
+			const group = groups[index];
+			if (group === undefined || (collapse && !group.focused)) continue;
+			if ((counts[index] ?? 0) < group.rows.length) {
+				counts[index] = (counts[index] ?? 0) + 1;
+				remaining -= 1;
+				progress = true;
+			}
+		}
+	}
+	return counts;
+}
+
+interface RowWindow {
+	rows: readonly Row[];
+	hiddenAbove: number;
+	hiddenBelow: number;
+}
+
+function windowRows(rows: readonly Row[], focus: number, count: number): RowWindow {
+	const shown = Math.max(0, Math.min(count, rows.length));
+	const start = focus >= 0 ? clamp(focus - Math.floor(shown / 2), 0, Math.max(0, rows.length - shown)) : 0;
+	return { rows: rows.slice(start, start + shown), hiddenAbove: start, hiddenBelow: rows.length - start - shown };
+}
+
+function moreNote(arrow: "↑" | "↓", count: number, tight: boolean): RailNote {
+	const text = tight ? `${arrow}${count}` : `${arrow} ${count} more`;
+	return { text, pieces: [{ text, color: "dim" }] };
+}
+
+function joinNotes(left: RailNote | undefined, right: RailNote | undefined): RailNote | undefined {
+	if (left === undefined) return right;
+	if (right === undefined) return left;
+	return {
+		text: `${left.text}  ${right.text}`,
+		pieces: [...left.pieces, { text: "  ", color: "dim" }, ...right.pieces],
+		keep: left.keep === true || right.keep === true,
+	};
+}
+
+function paintRow(theme: TuiTheme, geo: Geometry, row: Row): string {
+	const content = exact(paint(theme, row.pieces), geo.card);
+	return row.selected ? (theme.bg?.("selectedBg", content) ?? content) : content;
+}
+
+function drawCard(
+	group: Group,
+	geo: Geometry,
+	theme: TuiTheme,
+	shown: RowWindow | undefined,
+	headings: boolean,
+	collapsed: boolean,
+): string[] {
+	const color = group.focused ? "borderAccent" : "borderMuted";
+	const tight = geo.lane < 70;
+	const hiddenAbove = shown?.hiddenAbove ?? 0;
+	const hiddenBelow = shown?.hiddenBelow ?? 0;
+	const topNote = joinNotes(group.note, hiddenAbove > 0 ? moreNote("↑", hiddenAbove, tight) : undefined);
+	const lines: string[] = [cardRail(theme, color, "top", geo.lane, group.title, topNote)];
+	if (!collapsed) {
+		const content: string[] = [];
+		if (headings && group.heading !== undefined) {
+			content.push(exact(paint(theme, group.heading), geo.card));
+			content.push(theme.fg("borderMuted", "─".repeat(Math.max(0, geo.card))));
+		}
+		for (const row of group.lead ?? []) content.push(exact(paint(theme, row), geo.card));
+		if (group.rows.length === 0) for (const row of group.empty ?? []) content.push(exact(paint(theme, row), geo.card));
+		for (const row of shown?.rows ?? []) content.push(paintRow(theme, geo, row));
+		for (const line of content) lines.push(cardLine(theme, color, geo, line));
+	}
+	lines.push(cardRail(theme, color, "bottom", geo.lane, undefined, hiddenBelow > 0 ? moreNote("↓", hiddenBelow, tight) : undefined));
+	return lines;
+}
+
+function drawSection(
+	group: Group,
+	geo: Geometry,
+	theme: TuiTheme,
+	shown: RowWindow | undefined,
+	collapsed: boolean,
+): string[] {
+	const hiddenAbove = shown?.hiddenAbove ?? 0;
+	const hiddenBelow = shown?.hiddenBelow ?? 0;
+	const scroll =
+		hiddenAbove > 0 || hiddenBelow > 0
+			? [hiddenAbove > 0 ? `↑${hiddenAbove}` : "", hiddenBelow > 0 ? `↓${hiddenBelow}` : ""].filter((part) => part !== "").join(" ")
+			: undefined;
+	const caption: Piece[] = [{ text: group.title, color: "muted" }];
+	const noteText = scroll ?? group.note?.text;
+	if (noteText !== undefined && visibleWidth(group.title) + 2 + visibleWidth(noteText) <= geo.lane) {
+		const padCells = geo.lane - visibleWidth(group.title) - visibleWidth(noteText);
+		caption.push(plain(" ".repeat(padCells)), { text: noteText, color: "dim" });
+	}
+	const lines: string[] = [exact(paint(theme, caption), geo.lane)];
+	if (collapsed) return lines;
+	for (const row of group.lead ?? []) lines.push(exact(paint(theme, row), geo.lane));
+	if (group.rows.length === 0) for (const row of group.empty ?? []) lines.push(exact(paint(theme, row), geo.lane));
+	for (const row of shown?.rows ?? []) lines.push(paintRow(theme, geo, row));
+	return lines;
+}
+
+function drawBody(groups: readonly Group[], geo: Geometry, theme: TuiTheme, budget: number, flags: BodyFlags): string[] {
+	if (budget <= 0 || groups.length === 0) return [];
+	let headings = flags.headings;
+	let spacers = flags.spacers;
+	let collapse = flags.collapse;
+	const visible = groups.map(() => true);
+	const fixed = (): number => {
+		let total = spacers ? Math.max(0, visible.filter(Boolean).length - 1) : 0;
+		for (const [index, group] of groups.entries()) {
+			if (visible[index] === true) total += groupFixed(group, geo, headings, collapse);
+		}
+		return total;
+	};
+	while (fixed() > budget) {
+		if (headings) {
+			headings = false;
+			continue;
+		}
+		if (!collapse) {
+			collapse = true;
+			continue;
+		}
+		if (spacers) {
+			spacers = false;
+			continue;
+		}
+		let drop = -1;
+		for (const [index, group] of groups.entries()) if (visible[index] === true && !group.focused) drop = index;
+		if (drop < 0) break;
+		visible[drop] = false;
+	}
+	const kept: Group[] = [];
+	for (const [index, group] of groups.entries()) if (visible[index] === true) kept.push(group);
+	const counts = allocateRows(kept, Math.max(0, budget - fixed()), collapse);
+	const lines: string[] = [];
+	for (const [index, group] of kept.entries()) {
+		if (index > 0 && spacers) lines.push(blankLane(geo));
+		const collapsed = isCollapsed(group, collapse);
+		const shown = collapsed ? undefined : windowRows(group.rows, group.focus, counts[index] ?? group.rows.length);
+		lines.push(...(geo.cards ? drawCard(group, geo, theme, shown, headings, collapsed) : drawSection(group, geo, theme, shown, collapsed)));
+	}
+	return lines.slice(0, budget);
+}
+
+// ---------------------------------------------------------------------------
+// Pools tab boards
+// ---------------------------------------------------------------------------
+
+function poolKindLabel(kind: PoolKind | undefined, compact: boolean): string {
+	if (kind === "oauth") return "OAuth";
+	return compact ? "keys" : "API keys";
+}
+
+function poolCountsPieces(item: DiscoveredProviderItem, available: number): Piece[] {
+	const head = `${item.liveCount} live`;
+	const room = available - visibleWidth(head) - 3;
+	return [
+		{ text: fitText(head, available), color: item.liveCount > 0 ? "success" : "warning" },
+		...(item.exhaustedCount > 0 && room >= 2
+			? [{ text: " · ", color: "dim" }, { text: fitText(`${item.exhaustedCount} exhausted`, room), color: "muted" }]
+			: []),
+	];
+}
+
+/** Narrow columns in the card grid's reading order: name, kind, availability, active. */
+function poolNarrowCells(item: DiscoveredProviderItem, selected: boolean): NarrowCell[] {
+	const name = cleanText(item.providerId);
+	if (!item.hasPool) {
+		return [
+			{ text: name, color: "text", bold: selected, min: 6, sheds: 1 },
+			{ text: AUTH_LABELS[item.authKind], color: "muted", whole: true, sheds: 2 },
+		];
+	}
+	const counts = poolCountsPieces(item, 9999);
+	const active = item.activeName === undefined ? undefined : `● ${cleanText(item.activeName)}`;
+	return [
+		{ text: name, color: "text", bold: selected, min: 6, sheds: 1 },
+		{ text: poolKindLabel(item.poolKind, true), color: "muted", whole: true, sheds: 4 },
+		{ text: piecesText(counts), pieces: counts, min: visibleWidth(`${item.liveCount} live`), sheds: 2 },
+		active === undefined
+			? { text: "", whole: true, sheds: 3 }
+			: { text: active, pieces: [{ text: active, color: "accent" }], whole: true, sheds: 3 },
+	];
+}
+
+function poolCardRow(item: DiscoveredProviderItem, selected: boolean, geo: Geometry): Row {
+	const name = cleanText(item.providerId);
+	const fields = gridFields("pools", geo.card, geo.compact);
+	if (!item.hasPool) {
+		return {
+			selected,
+			pieces: fieldRow(
+				[
+					textField(fields[0] ?? 13, name, "text", selected),
+					textField(spanWidth(fields, 1), AUTH_LABELS[item.authKind], "muted"),
+				],
+				selected,
+			),
+		};
+	}
+	if (geo.compact) {
+		return {
+			selected,
+			pieces: fieldRow(
+				[
+					textField(fields[0] ?? 13, name, "text", selected),
+					textField(fields[1] ?? 5, poolKindLabel(item.poolKind, true), "muted"),
+					field(fields[2] ?? 28, (available) => poolCountsPieces(item, available)),
+				],
+				selected,
+			),
+		};
+	}
+	const active = item.activeName === undefined ? undefined : `● ${cleanText(item.activeName)}`;
+	return {
+		selected,
+		pieces: fieldRow(
+			[
+				textField(fields[0] ?? 17, name, "text", selected),
+				textField(fields[1] ?? 9, poolKindLabel(item.poolKind, false), "muted"),
+				field(fields[2] ?? 24, (available) => poolCountsPieces(item, available)),
+				field(fields[3] ?? 18, (available) =>
+					active === undefined
+						? [{ text: fitText("—", available), color: "dim" }]
+						: [{ text: fitText(active, available), color: "accent" }],
+				),
+			],
+			selected,
+		),
+	};
+}
+
+function poolsHeading(geo: Geometry): Piece[] {
+	const fields = gridFields("pools", geo.card, geo.compact);
+	if (geo.compact) {
+		return fieldRow(
+			[
+				textField(fields[0] ?? 13, "Provider", "muted"),
+				textField(fields[1] ?? 5, "Kind", "muted"),
+				textField(fields[2] ?? 28, "Availability", "muted"),
+			],
+			false,
+		);
+	}
+	return fieldRow(
+		[
+			textField(fields[0] ?? 17, "Provider", "muted"),
+			textField(fields[1] ?? 9, "Kind", "muted"),
+			textField(fields[2] ?? 24, "Availability", "muted"),
+			textField(fields[3] ?? 18, "Active", "muted"),
+		],
+		false,
+	);
+}
+
+function poolsContext(
+	snapshot: TuiSnapshot,
+	items: readonly DiscoveredProviderItem[],
+	selected: DiscoveredProviderItem | undefined,
+	geo: Geometry,
+): Context | undefined {
+	if (snapshot.paused) {
+		return { left: [{ text: "! Routing is paused. Run /keygate reload to resume.", color: "warning" }] };
+	}
+	const pooled = items.filter((item) => item.hasPool);
+	if (pooled.length === 0) return undefined;
+	const live = pooled.reduce((total, item) => total + item.liveCount, 0);
+	const exhausted = pooled.reduce((total, item) => total + item.exhaustedCount, 0);
+	const loggedIn = items.filter((item) => !item.hasPool).length;
+	const left: Piece[] = [{ text: `${pooled.length} pool${pooled.length === 1 ? "" : "s"}`, color: "text" }];
+	left.push({ text: "   ·   ", color: "dim" }, { text: `${live} live`, color: live > 0 ? "success" : "warning" });
+	if (exhausted > 0) left.push({ text: "   ·   ", color: "dim" }, { text: `${exhausted} exhausted`, color: "muted" });
+	const active = selected?.activeName === undefined ? undefined : `● ${cleanText(selected.activeName)}`;
+	const compact = !geo.cards || geo.compact;
+	const right: Piece[] | undefined =
+		compact && active !== undefined
+			? [{ text: active, color: "accent" }]
+			: loggedIn > 0
+				? [{ text: `${loggedIn} signed in`, color: "dim" }]
+				: undefined;
+	return right === undefined ? { left } : { left, right };
+}
+
+function poolsBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): Board {
+	const items = snapshot.pools;
+	const selectedIndex = clamp(view.selected, 0, Math.max(0, items.length - 1));
+	const selectedItem = items[selectedIndex];
+	const context = poolsContext(snapshot, items, selectedItem, geo);
+	if (items.length === 0) {
+		return {
+			context,
+			groups: [
+				{
+					title: "Your first pool",
+					rows: [],
+					focus: -1,
+					focused: true,
+					empty: [
+						[{ text: "No pools yet.", color: "text" }],
+						[
+							{ text: "Press ", color: "muted" },
+							...keycap("a"),
+							{ text: " to add a provider, or run /login and reopen.", color: "muted" },
+						],
+					],
+				},
+			],
+		};
+	}
+	const serve = (group: DiscoveredProviderItem[]): { rows: Row[]; focus: number } => {
+		const rows = geo.cards
+			? group.map((item) => poolCardRow(item, item === selectedItem, geo))
+			: narrowRows(
+					geo.lane,
+					group.map((item) => ({ selected: item === selectedItem, cells: poolNarrowCells(item, item === selectedItem) })),
+				);
+		return { rows, focus: group.findIndex((item) => item === selectedItem) };
+	};
+	const groups: Group[] = [];
+	const pooled = items.filter((item) => item.hasPool);
+	const loggedIn = items.filter((item) => !item.hasPool);
+	if (pooled.length > 0) {
+		const served = serve(pooled);
+		groups.push({
+			title: "Your pools",
+			heading: geo.cards ? poolsHeading(geo) : undefined,
+			rows: served.rows,
+			focus: served.focus,
+			focused: served.focus >= 0,
+		});
+	}
+	if (loggedIn.length > 0) {
+		const served = serve(loggedIn);
+		groups.push({
+			title: "Logged in · no pool yet",
+			rows: served.rows,
+			focus: served.focus,
+			focused: served.focus >= 0,
+		});
+	}
+	const first = groups[0];
+	if (first !== undefined && groups.every((group) => !group.focused)) groups[0] = { ...first, focused: true };
+	return { context, groups };
+}
+
+function entrySignal(entry: EntryView): { text: string; pieces: Piece[] } {
+	if (entry.state === "exhausted") return { text: "× exhausted", pieces: [{ text: "× exhausted", color: "warning" }] };
+	if (entry.state === "cooldown") return { text: "◔ cooldown", pieces: [{ text: "◔ cooldown", color: "warning" }] };
+	if (entry.active) return { text: "● active", pieces: [{ text: "● active", color: "accent", bold: true }] };
+	return { text: "○ live", pieces: [{ text: "○ live", color: "success" }] };
+}
+
+/** One status per row: the signal word stays whole, then its qualifier. */
+function entryStatus(entry: EntryView, width: number): { text: string; pieces: Piece[] } {
+	const signal = entrySignal(entry);
+	const reason = entry.state === "exhausted" || entry.state === "cooldown" ? cleanText(entry.reason) : "";
+	const pinned = entry.state === "live" && entry.active && entry.pinned;
+	const room = width - visibleWidth(signal.text) - 3;
+	if (reason !== "" && room >= 2) {
+		const shown = fitText(reason, room);
+		return {
+			text: `${signal.text} · ${shown}`,
+			pieces: [...signal.pieces, { text: " · ", color: "dim" }, { text: shown, color: "muted" }],
+		};
+	}
+	if (pinned && room >= 6) {
+		return {
+			text: `${signal.text} · pinned`,
+			pieces: [...signal.pieces, { text: " · ", color: "dim" }, { text: "pinned", color: "accent" }],
+		};
+	}
+	return signal;
+}
+
+function entryDetail(entry: EntryView): string {
+	if (entry.kind !== "oauth") return cleanText(entry.masked);
+	return entry.expiry === "" ? "—" : cleanText(entry.expiry);
+}
+
+/** Narrow columns: name, masked key or expiry, one status word with its qualifier. */
+function entryNarrowCells(entry: EntryView, selected: boolean): NarrowCell[] {
+	const signal = entrySignal(entry);
+	const status = entryStatus(entry, 9999);
+	return [
+		{ text: cleanText(entry.name), color: "text", bold: selected, min: 6, sheds: 2 },
+		{ text: entryDetail(entry), color: "muted", whole: true, sheds: 1 },
+		{ text: status.text, pieces: status.pieces, min: visibleWidth(signal.text), sheds: 3 },
+	];
+}
+
+function entryCardRow(entry: EntryView, selected: boolean, geo: Geometry): Row {
+	const oauth = entry.kind === "oauth";
+	const fields = gridFields("detail", geo.card, geo.compact, oauth);
+	return {
+		selected,
+		pieces: fieldRow(
+			[
+				textField(fields[0] ?? 14, cleanText(entry.name), "text", selected),
+				textField(fields[1] ?? 8, entryDetail(entry), "muted"),
+				field(fields[2] ?? 24, (available) => entryStatus(entry, available).pieces),
+			],
+			selected,
+		),
+	};
+}
+
+function detailHeading(geo: Geometry, oauth: boolean): Piece[] {
+	const fields = gridFields("detail", geo.card, geo.compact, oauth);
+	return fieldRow(
+		[
+			textField(fields[0] ?? 14, "Name", "muted"),
+			textField(fields[1] ?? 8, oauth ? "Expiry" : "Masked key", "muted"),
+			textField(fields[2] ?? 24, "Status", "muted"),
+		],
+		false,
+	);
+}
+
+function detailBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): Board {
+	const providerId = view.detailProvider;
+	if (providerId === undefined) {
+		return {
+			groups: [
+				{
+					title: "Keys",
+					rows: [],
+					focus: -1,
+					focused: true,
+					empty: [[{ text: "No provider selected.", color: "muted" }]],
+				},
+			],
+		};
+	}
+	const pool = poolFor(snapshot, providerId);
+	const entries = buildEntryViews(snapshot, providerId, snapshot.now);
+	const kind: PoolKind = pool?.kind ?? snapshot.pools.find((item) => item.providerId === providerId)?.poolKind ?? "keys";
+	const oauth = kind === "oauth";
+	const live = entries.filter((entry) => entry.state === "live").length;
+	const cooldown = entries.filter((entry) => entry.state === "cooldown").length;
+	const exhausted = entries.filter((entry) => entry.exhausted).length;
+	const counts = [`${live} live`, ...(cooldown > 0 ? [`${cooldown} cooldown`] : []), ...(exhausted > 0 ? [`${exhausted} exhausted`] : [])];
+	const selectedIndex = clamp(view.detailSelected, 0, Math.max(0, entries.length - 1));
+	const rows = geo.cards
+		? entries.map((entry, index) => entryCardRow(entry, index === selectedIndex, geo))
+		: narrowRows(
+				geo.lane,
+				entries.map((entry, index) => ({ selected: index === selectedIndex, cells: entryNarrowCells(entry, index === selectedIndex) })),
+			);
+	const left: Piece[] = [
+		{ text: "Pools", color: "muted" },
+		{ text: "  /  ", color: "dim" },
+		{ text: cleanText(providerId), color: "text", bold: true },
+	];
+	const right: Piece[] = [
+		{ text: poolKindLabel(kind, false), color: "muted" },
+		{ text: "   ·   ", color: "dim" },
+		{ text: cleanText(pool?.strategy ?? "failover"), color: "muted" },
+	];
+	if (pool?.quota !== undefined) {
+		const quota: Piece[] = [
+			{ text: "   ·   quota footer ", color: "dim" },
+			{ text: pool.quota.footer === true ? "ON" : "OFF", color: pool.quota.footer === true ? "success" : "muted" },
+		];
+		const room = geo.lane - 2 - visibleWidth(piecesText(left)) - visibleWidth(piecesText(right)) - visibleWidth(piecesText(quota));
+		if (room >= 0) right.push(...quota);
+	}
+	const empty: Piece[][] =
+		oauth && entries.length === 0
+			? [
+					[
+						{ text: "No accounts yet. Use ", color: "muted" },
+						...keycap("n"),
+						{ text: " to capture your current /login.", color: "muted" },
+					],
+				]
+			: entries.length === 0
+				? [
+						[
+							{ text: "No keys yet. Add one with ", color: "muted" },
+							...keycap("n"),
+							{ text: " or bring in a list with ", color: "muted" },
+							...keycap("b"),
+							{ text: ".", color: "muted" },
+						],
+					]
+				: [];
+	return {
+		context: { left, right },
+		groups: [
+			{
+				title: oauth ? "Accounts" : "Keys",
+				note: dimNote(counts.join(" · ")),
+				heading: geo.cards ? detailHeading(geo, oauth) : undefined,
+				rows,
+				focus: entries.length === 0 ? -1 : selectedIndex,
+				focused: true,
+				...(empty.length > 0 ? { empty } : {}),
+			},
+		],
+	};
+}
+
+function breadcrumb(...parts: readonly string[]): Piece[] {
+	const pieces: Piece[] = [];
+	for (const [index, part] of parts.entries()) {
+		if (index > 0) pieces.push({ text: "  /  ", color: "dim" });
+		pieces.push({ text: part, color: index === parts.length - 1 ? "text" : "muted", bold: index === parts.length - 1 });
+	}
+	return pieces;
+}
+
+function addBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): Board {
+	const query = cleanText(view.addFilter);
+	const candidates = addCandidates(snapshot, view.addFilter);
+	const selectedIndex = clamp(view.addSelected, 0, Math.max(0, candidates.length - 1));
+	const width = geo.card;
+	const caret: Piece = { text: "▏", color: "accent" };
+	const search: Piece[] =
+		query === ""
+			? [caret, { text: " Type a provider name…", color: "dim" }]
+			: [{ text: tailText(query, Math.max(1, width - 1)), color: "text" }, caret];
+	const labels = candidates.map((candidate) => ({
+		name: candidate.custom ? `"${cleanText(candidate.providerId)}"` : cleanText(candidate.providerId),
+		note: candidate.custom
+			? "Use as a custom provider ID"
+			: `${AUTH_LABELS[candidate.authKind]}${candidate.loggedIn ? " · logged in" : ""}`,
+	}));
+	const fields = gridFields("picker", width, geo.compact);
+	const rows: Row[] = geo.cards
+		? labels.map((label, index) => ({
+				selected: index === selectedIndex,
+				pieces: fieldRow(
+					[textField(fields[0] ?? 21, label.name, "text", index === selectedIndex), textField(fields[1] ?? 27, label.note, "muted")],
+					index === selectedIndex,
+				),
+			}))
+		: narrowRows(
+				geo.lane,
+				labels.map((label, index) => ({
+					selected: index === selectedIndex,
+					cells: [
+						{ text: label.name, color: "text", bold: index === selectedIndex, min: 6, sheds: 1 },
+						{ text: label.note, color: "muted", min: 4, sheds: 2 },
+					],
+				})),
+			);
+	const matches = candidates.length === 1 ? "1 match" : `${candidates.length} matches`;
+	return {
+		context: { left: breadcrumb("Pools", "Add provider") },
+		groups: [
+			{ title: "Search", lead: [search], rows: [], focus: -1, focused: true },
+			{
+				title: "Providers",
+				...(candidates.length === 0 ? {} : { note: dimNote(query === "" ? `${candidates.length} available` : matches) }),
+				rows,
+				focus: candidates.length === 0 ? -1 : selectedIndex,
+				focused: false,
+				...(candidates.length === 0
+					? { empty: [[{ text: "No matches. Try a shorter name or press [Esc] to go back.", color: "muted" }]] }
+					: {}),
+			},
+		],
+	};
+}
+
+const KIND_LABEL: Record<PoolKind, string> = { keys: "API keys pool", oauth: "OAuth accounts pool" };
+const KIND_HINT: Record<PoolKind, string> = {
+	keys: "Paste keys or import a .txt file",
+	oauth: "Capture the current /login",
+};
+const KIND_HINT_COMPACT: Record<PoolKind, string> = { keys: "Paste or import keys", oauth: "Capture /login" };
+
+function kindBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): Board {
+	const providerId = view.kindProvider;
+	if (providerId === undefined) {
+		return {
+			groups: [
+				{
+					title: "Choose a pool kind",
+					rows: [],
+					focus: -1,
+					focused: true,
+					empty: [[{ text: "No provider selected.", color: "muted" }]],
+				},
+			],
+		};
+	}
+	const choice = poolKindOptions(snapshot, providerId);
+	const selectedIndex = clamp(view.kindSelected, 0, Math.max(0, choice.kinds.length - 1));
+	const compactHints = !geo.cards || geo.compact;
+	const fields = gridFields("kind", geo.card, geo.compact);
+	const rows: Row[] = geo.cards
+		? choice.kinds.map((kind, index) => ({
+				selected: index === selectedIndex,
+				pieces: fieldRow(
+					[
+						textField(fields[0] ?? 21, KIND_LABEL[kind], "text", index === selectedIndex),
+						textField(fields[1] ?? 27, compactHints ? KIND_HINT_COMPACT[kind] : KIND_HINT[kind], "muted"),
+					],
+					index === selectedIndex,
+				),
+			}))
+		: narrowRows(
+				geo.lane,
+				choice.kinds.map((kind, index) => ({
+					selected: index === selectedIndex,
+					cells: [
+						{ text: KIND_LABEL[kind], color: "text", bold: index === selectedIndex, min: 6, sheds: 1 },
+						{ text: compactHints ? KIND_HINT_COMPACT[kind] : KIND_HINT[kind], color: "muted", min: 4, sheds: 2 },
+					],
+				})),
+			);
+	const lead: Piece[][] = [
+		[{ text: fitText(cleanText(choice.summary), width(geo)), color: "muted" }],
+		[plain(" ")],
+	];
+	return {
+		context: { left: breadcrumb("Pools", "Add provider", cleanText(providerId)) },
+		groups: [
+			{
+				title: "Choose a pool kind",
+				lead,
+				rows,
+				focus: choice.kinds.length === 0 ? -1 : selectedIndex,
+				focused: true,
+				...(choice.kinds.length === 0 ? { empty: [[{ text: "No pool kind available.", color: "muted" }]] } : {}),
+			},
+		],
+	};
+}
+
+function width(geo: Geometry): number {
+	return geo.card;
+}
+
+// ---------------------------------------------------------------------------
+// Triggers and settings boards
+// ---------------------------------------------------------------------------
+
+interface FormItem {
+	global: boolean;
 	label: string;
 	hint: string;
-	value: string;
-	labelWidth: number;
-	width: number;
-}): string {
-	const avail = input.width - GUTTER_WIDTH;
-	const head = `${input.marker} `;
-	const headWidth = visibleWidth(head);
-	const valueWidth = visibleWidth(input.value);
-	const layout = (includeHint: boolean): string | undefined => {
-		const label = padTo(truncateToWidth(input.label, input.labelWidth), input.labelWidth);
-		const left = `${head}${label}${includeHint && input.hint !== "" ? `  ${input.hint}` : ""}`;
-		const leftWidth = visibleWidth(left);
-		if (leftWidth + 2 + valueWidth > avail) return undefined;
-		return `${GUTTER}${left}${" ".repeat(avail - leftWidth - valueWidth)}${input.value}`;
+	value: { text: string; pieces: readonly Piece[] };
+	/** Present while the row is being edited: range, unit, saved value and draft. */
+	edit?: { min: number; max: number; unit: "count" | "seconds"; saved: string; buffer: string };
+	/** Provider row with an explicit override: its focused hint may name the pool. */
+	override: boolean;
+}
+
+function triggerItems(rows: readonly TriggerRow[]): FormItem[] {
+	return rows.map((row) => {
+		// A global default is a value, never an override: no arrow on its pill.
+		const value =
+			row.scope === "global"
+				? pill(row.effective ? "on" : "off")
+				: row.override === undefined
+					? pill("inherit", row.effective)
+					: pill(row.override ? "on" : "off");
+		return {
+			global: row.scope === "global",
+			label: row.label,
+			hint: row.hint,
+			value,
+			override: row.scope === "provider" && row.override !== undefined,
+		};
+	});
+}
+
+function settingsItems(rows: readonly SettingsRow[], view: TuiViewState): FormItem[] {
+	return rows.map((row) => {
+		const editing = view.editing !== undefined && view.editing.rowId === `${row.section}.${row.id}`;
+		const inherited = /^Inherit \((ON|OFF)\)$/.exec(row.value);
+		const value =
+			row.value === "ON" || row.value === "OFF"
+				? pill(row.value === "ON" ? "on" : "off")
+				: inherited !== null
+					? pill("inherit", inherited[1] === "ON")
+					: { text: row.value, pieces: [{ text: row.value, color: row.tone === "dim" ? "dim" : "text" }] };
+		const action = row.action.type === "number" ? row.action : undefined;
+		return {
+			global: row.section === "global",
+			label: row.label,
+			hint: row.hint,
+			value,
+			override: row.section === "provider" && inherited === null && (row.value === "ON" || row.value === "OFF"),
+			...(editing && action !== undefined
+				? { edit: { min: action.min, max: action.max, unit: action.unit, saved: row.value, buffer: view.editing?.buffer ?? "" } }
+				: {}),
+		};
+	});
+}
+
+function editValue(buffer: string, unit: "count" | "seconds"): { text: string; pieces: Piece[] } {
+	const draft = `[ ${buffer}▏ ]`;
+	const pieces: Piece[] = [
+		{ text: "[", color: "border" },
+		plain(" "),
+		{ text: buffer, color: "text" },
+		{ text: "▏", color: "accent" },
+		plain(" "),
+		{ text: "]", color: "border" },
+	];
+	if (unit === "seconds") pieces.push({ text: " s", color: "muted" });
+	return { text: unit === "seconds" ? `${draft} s` : draft, pieces };
+}
+
+/** While editing a number the hint carries the range and the saved value, not filler. */
+function editHint(item: FormItem): string {
+	const edit = item.edit;
+	if (edit === undefined) return item.hint;
+	return `${edit.min}–${edit.max}${edit.unit === "seconds" ? " s" : ""} · now ${edit.saved}`;
+}
+
+function providerNote(pools: readonly ProviderConfig[], index: number): RailNote | undefined {
+	const pool = pools[clamp(index, 0, Math.max(0, pools.length - 1))];
+	if (pool === undefined) return undefined;
+	const name = cleanText(pool.name);
+	if (pools.length === 1) return { text: name, pieces: [{ text: name, color: "text" }], keep: true };
+	return {
+		text: `‹ ${name} ›  ${index + 1}/${pools.length}`,
+		pieces: [
+			{ text: "‹ ", color: "accent" },
+			{ text: name, color: "text" },
+			{ text: " ›", color: "accent" },
+			{ text: `  ${index + 1}/${pools.length}`, color: "dim" },
+		],
+		keep: true,
 	};
-	const withHint = layout(true);
-	if (withHint !== undefined) return withHint;
-	const withoutHint = layout(false);
-	if (withoutHint !== undefined) return withoutHint;
-	const labelBudget = avail - headWidth - 2 - valueWidth;
-	if (labelBudget >= 6) {
-		const label = truncateToWidth(input.label, labelBudget);
-		const used = headWidth + visibleWidth(label) + valueWidth;
-		return fit(`${GUTTER}${head}${label}${" ".repeat(Math.max(2, avail - used))}${input.value}`, input.width);
+}
+
+function formValue(item: FormItem, selected: boolean): { text: string; pieces: readonly Piece[] } {
+	return selected && item.edit !== undefined ? editValue(item.edit.buffer, item.edit.unit) : item.value;
+}
+
+function formHint(item: FormItem, selected: boolean, poolName: string | undefined): string {
+	if (selected && item.edit !== undefined) return editHint(item);
+	if (selected && item.override && poolName !== undefined) return `Only for ${poolName}`;
+	return item.global ? item.hint : "";
+}
+
+/** Narrow columns: the label, then a value that is never cut in half. */
+function formNarrowCells(item: FormItem, selected: boolean): NarrowCell[] {
+	const value = formValue(item, selected);
+	return [
+		{ text: item.label, color: "text", bold: selected, min: 6, sheds: 2 },
+		{ text: value.text, pieces: value.pieces, whole: true, sheds: 0 },
+	];
+}
+
+function formCardRow(item: FormItem, selected: boolean, geo: Geometry, poolName: string | undefined): Row {
+	const value = formValue(item, selected);
+	const hint = formHint(item, selected, poolName);
+	const fields = gridFields("form", geo.card, geo.compact);
+	if (geo.compact) {
+		return {
+			selected,
+			pieces: fieldRow(
+				[
+					textField(fields[0] ?? 32, item.label, "text", selected),
+					field(fields[1] ?? 16, () => value.pieces, "right"),
+				],
+				selected,
+			),
+		};
 	}
-	return fit(`${GUTTER}${head}${input.value}`, input.width);
+	return {
+		selected,
+		pieces: fieldRow(
+			[
+				textField(fields[0] ?? 24, item.label, "text", selected),
+				field(fields[1] ?? 30, (available) => (available < 4 || hint === "" ? [] : [{ text: fitText(hint, available), color: "muted" }])),
+				field(fields[2] ?? 16, () => value.pieces, "right"),
+			],
+			selected,
+		),
+	};
+}
+
+function formBoard(surface: "triggers" | "settings", snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): Board {
+	const triggers = surface === "triggers";
+	const pools = providerPools(snapshot);
+	const poolIndex = triggers ? view.triggersProvider : view.settingsProvider;
+	const pool = pools[clamp(poolIndex, 0, Math.max(0, pools.length - 1))];
+	const poolName = pool === undefined ? undefined : cleanText(pool.name);
+	const items = triggers ? triggerItems(triggerRows(snapshot, view)) : settingsItems(settingsRows(snapshot, view), view);
+	const globals = items.filter((item) => item.global);
+	const locals = items.filter((item) => !item.global);
+	const selectedIndex = clamp(triggers ? view.triggersSelected : view.settingsSelected, 0, Math.max(0, items.length - 1));
+	const rowsFor = (items: readonly FormItem[], offset: number): Row[] =>
+		geo.cards
+			? items.map((item, index) => formCardRow(item, offset + index === selectedIndex, geo, poolName))
+			: narrowRows(
+					geo.lane,
+					items.map((item, index) => ({
+						selected: offset + index === selectedIndex,
+						cells: formNarrowCells(item, offset + index === selectedIndex),
+					})),
+				);
+	const globalRows = rowsFor(globals, 0);
+	const localRows = rowsFor(locals, globals.length);
+	const focusedItem = items[selectedIndex];
+	const editingItem = focusedItem !== undefined && focusedItem.edit !== undefined ? focusedItem : undefined;
+	const note = providerNote(pools, poolIndex);
+	const groups: Group[] = [
+		{
+			title: triggers ? "Global defaults" : "Global settings",
+			rows: globalRows,
+			focus: selectedIndex < globals.length ? selectedIndex : -1,
+			focused: selectedIndex < globals.length,
+		},
+		{
+			title: triggers ? "Per-provider overrides" : "Per-provider settings",
+			...(note === undefined ? {} : { note }),
+			rows: localRows,
+			focus: locals.length === 0 ? -1 : selectedIndex - globals.length,
+			focused: selectedIndex >= globals.length && locals.length > 0,
+			...(locals.length === 0
+				? {
+						empty: [
+							[
+								{
+									text: triggers ? "Add a pool in Pools to set its own triggers." : "Add a pool in Pools to adjust its settings.",
+									color: "muted",
+								},
+							],
+						],
+					}
+				: {}),
+		},
+	];
+	const first = groups[0];
+	if (first !== undefined && groups.every((group) => !group.focused)) groups[0] = { ...first, focused: true };
+	// The wide grid keeps the range beside the draft; narrow frames put it on the context line.
+	const context: Context | undefined =
+		editingItem === undefined || (geo.cards && !geo.compact)
+			? undefined
+			: { left: [{ text: editHint(editingItem), color: "muted" }] };
+	return context === undefined ? { groups } : { groups, context };
+}
+
+// ---------------------------------------------------------------------------
+// Header, legend, status and the full frame
+// ---------------------------------------------------------------------------
+
+function tabPieces(tab: TuiTab, active: boolean, wide: boolean): Piece[] {
+	const label = TAB_LABELS[tab];
+	const text = wide ? (active ? `[ ${label} ]` : `  ${label}  `) : active ? `[${label}]` : ` ${label} `;
+	return [{ text, color: active ? "accent" : "muted", bold: active }];
+}
+
+/** Wordmark, three stable tab slots and the tab chips; chips drop before the active tab does. */
+function renderNav(view: TuiViewState, geo: Geometry, theme: TuiTheme, editingLabel: string | undefined): string {
+	const wide = geo.cards && geo.lane >= 70;
+	const slots: Piece[] = [];
+	for (const [index, tab] of TUI_TABS.entries()) {
+		if (index > 0) slots.push(plain(" "));
+		slots.push(...tabPieces(tab, tab === view.tab, wide));
+	}
+	const wordmark: Piece[] = [{ text: "keygate", color: "accent", bold: true }, plain(wide ? "    " : "  ")];
+	const left: Piece[] = [...wordmark, ...slots];
+	const right: Piece[] =
+		editingLabel === undefined
+			? [...keycap("Tab"), plain(" "), ...keycap("Shift+Tab")]
+			: [{ text: `Editing ${editingLabel}`, color: "muted" }];
+	const options: Array<{ left: Piece[]; right: Piece[] }> =
+		editingLabel === undefined
+			? [
+					{ left, right },
+					{ left, right: right.slice(0, 3) },
+					{ left, right: [] },
+					{ left: slots, right: [] },
+					{ left: slots, right },
+				]
+			: [
+					{ left, right },
+					{ left: slots, right },
+				];
+	let chosen = options[options.length - 1] ?? { left: [], right: [] };
+	for (const option of options) {
+		if (visibleWidth(piecesText(option.left)) + 2 + visibleWidth(piecesText(option.right)) <= geo.lane) {
+			chosen = option;
+			break;
+		}
+	}
+	const gap = Math.max(2, geo.lane - visibleWidth(piecesText(chosen.left)) - visibleWidth(piecesText(chosen.right)));
+	return exact(paint(theme, [...chosen.left, plain(" ".repeat(gap)), ...chosen.right]), geo.lane);
+}
+
+function contextLine(geo: Geometry, theme: TuiTheme, context: Context): string {
+	const left = context.left;
+	const right = context.right;
+	if (right === undefined || visibleWidth(piecesText(left)) + 2 + visibleWidth(piecesText(right)) > geo.lane) {
+		return exact(paint(theme, left), geo.lane);
+	}
+	const gap = geo.lane - visibleWidth(piecesText(left)) - visibleWidth(piecesText(right));
+	return exact(paint(theme, [...left, plain(" ".repeat(Math.max(2, gap))), ...right]), geo.lane);
 }
 
 export interface LegendEntry {
 	keys: string;
 	label: string;
+	/** `0` = navigation and primary actions, `1` = the quieter recovery and removal row. */
+	line?: number;
+	/** The primary binding of a row is drawn bold. */
+	primary?: boolean;
 }
 
+function legendPieces(entries: readonly LegendEntry[], gap: number): Piece[] {
+	const pieces: Piece[] = [];
+	for (const [index, entry] of entries.entries()) {
+		if (index > 0) pieces.push(plain(" ".repeat(gap)));
+		pieces.push(...keycap(entry.keys, entry.primary === true), plain(" "), { text: entry.label, color: "muted" });
+	}
+	return pieces;
+}
+
+/** `[key] Verb` chips packed into one or two rows; a chip is never cut in half. */
 export function renderLegend(entries: readonly LegendEntry[], width: number, theme: TuiTheme): string[] {
-	const separator = theme.fg("dim", "  ·  ");
-	const avail = Math.max(8, width - GUTTER_WIDTH);
+	const gap = width >= 70 ? 3 : 2;
 	const lines: string[] = [];
-	let current = "";
-	for (const entry of entries) {
-		const segment = `${theme.fg("accent", entry.keys)} ${theme.fg("muted", entry.label)}`;
-		const candidate = current === "" ? segment : `${current}${separator}${segment}`;
-		if (current !== "" && visibleWidth(candidate) > avail) {
-			lines.push(fit(`${GUTTER}${current}`, width));
-			current = segment;
-		} else {
-			current = candidate;
-		}
+	for (const row of [0, 1]) {
+		let kept = entries.filter((entry) => (entry.line ?? 0) === row);
+		if (kept.length === 0) continue;
+		const widthOf = (list: readonly LegendEntry[]): number => {
+			let total = 0;
+			for (const [index, entry] of list.entries()) {
+				total += (index > 0 ? gap : 0) + visibleWidth(entry.keys) + 3 + visibleWidth(entry.label);
+			}
+			return total;
+		};
+		while (kept.length > 1 && widthOf(kept) > width) kept = kept.slice(0, -1);
+		lines.push(exact(paint(theme, legendPieces(kept, gap)), width));
 	}
-	if (current !== "") lines.push(fit(`${GUTTER}${current}`, width));
 	return lines;
 }
 
-/** Keep the focused line visible; dim "more" markers appear only when there is room for them. */
-function windowLines(lines: string[], focus: number, budget: number, theme: TuiTheme): string[] {
-	if (lines.length <= budget) return lines;
-	const markers = budget >= 8 ? 2 : 0;
-	const room = Math.max(1, budget - markers);
-	const start = clamp(focus - Math.floor(room / 2), 0, Math.max(0, lines.length - room));
-	const end = Math.min(lines.length, start + room);
-	const out: string[] = [];
-	if (markers > 0 && start > 0) out.push(`${GUTTER}${theme.fg("dim", `↑ ${start} more`)}`);
-	out.push(...lines.slice(start, end));
-	if (markers > 0 && end < lines.length) out.push(`${GUTTER}${theme.fg("dim", `↓ ${lines.length - end} more`)}`);
-	return out.slice(0, Math.max(1, budget));
-}
-
-function renderBorder(width: number, theme: TuiTheme, color: string): string {
-	return new DynamicBorder((text) => theme.fg(color, text)).render(Math.max(1, width))[0] ?? "";
-}
-
-function renderHeader(active: TuiTab, width: number, theme: TuiTheme, compact: boolean): string[] {
-	const lines: string[] = [];
-	lines.push(renderBorder(width, theme, "accent"));
-	if (!compact) lines.push("");
-	const title = `🔑 ${strong(theme, theme.fg("accent", "keygate"))}`;
-	const subtitle = theme.fg("muted", "every change saves instantly — no JSON editing");
-	lines.push(fit(`${GUTTER}${title}  ${theme.fg("dim", "·")}  ${subtitle}`, width));
-	if (!compact) lines.push("");
-
-	const gap = 4;
-	const offsets: number[] = [];
-	const chunks: string[] = [];
-	let column = GUTTER_WIDTH;
-	for (const tab of TUI_TABS) {
-		offsets.push(column);
-		column += TAB_LABELS[tab].length + gap;
-		chunks.push(tab === active ? strong(theme, theme.fg("accent", TAB_LABELS[tab])) : theme.fg("muted", TAB_LABELS[tab]));
+function settingsVerb(row: SettingsRow | undefined): string {
+	if (row === undefined) return "Change";
+	switch (row.action.type) {
+		case "number":
+			return "Edit";
+		case "none":
+			return "Why?";
+		case "cycle-notifications":
+		case "cycle-strategy":
+		case "cycle-provider-leases":
+			return "Cycle";
+		default:
+			return "Toggle";
 	}
-	lines.push(row(chunks.join(" ".repeat(gap)), theme.fg("dim", "Tab / Shift+Tab"), width, 4));
-	const offset = offsets[TUI_TABS.indexOf(active)] ?? GUTTER_WIDTH;
-	const label = TAB_LABELS[active];
-	lines.push(fit(`${GUTTER}${" ".repeat(Math.max(0, offset - GUTTER_WIDTH))}${theme.fg("accent", "━".repeat(label.length))}`, width));
-	return lines.map((line) => fit(line, width));
 }
 
-function renderStatus(status: TuiStatus, width: number, theme: TuiTheme): string {
-	const color = status.tone === "info" ? "muted" : status.tone;
-	return fit(`${GUTTER}${theme.fg(color, `${STATUS_ICON[status.tone]} ${status.text}`)}`, width);
-}
-
-// ---------------------------------------------------------------------------
-// Pools tab views
-// ---------------------------------------------------------------------------
-
-function renderPoolRow(
-	item: DiscoveredProviderItem,
-	selected: boolean,
-	nameWidth: number,
-	width: number,
-	theme: TuiTheme,
-): string {
-	const marker = selected ? theme.fg("accent", "▸") : " ";
-	const name = selected ? strong(theme, theme.fg("accent", item.providerId)) : theme.fg("text", item.providerId);
-	if (!item.hasPool) {
-		const left = `${marker} ${padTo(truncateToWidth(name, nameWidth), nameWidth)}  ${theme.fg("muted", AUTH_LABELS[item.authKind])}`;
-		return row(left, theme.fg("dim", "Enter starts a pool"), width, 3);
-	}
-	const tag = item.poolKind === "oauth" ? "oauth" : "keys";
-	const counts = item.exhaustedCount > 0 ? `${item.liveCount} live · ${item.exhaustedCount} exhausted` : `${item.liveCount} live`;
-	const left = `${marker} ${padTo(truncateToWidth(name, nameWidth), nameWidth)}  ${padTo(theme.fg("muted", tag), 5)}  ${theme.fg(
-		item.exhaustedCount > 0 && item.liveCount === 0 ? "warning" : "text",
-		counts,
-	)}`;
-	const right = item.activeName ? theme.fg("dim", `active ${item.activeName}`) : undefined;
-	return row(left, right, width, 3);
-}
-
-export function renderPoolsList(snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
-	const { width, theme } = opts;
+function poolsLegend(snapshot: TuiSnapshot, view: TuiViewState): LegendEntry[] {
 	const items = snapshot.pools;
-	if (items.length === 0) {
+	const item = items[clamp(view.selected, 0, Math.max(0, items.length - 1))];
+	const legend: LegendEntry[] = [];
+	if (items.length > 0) {
+		legend.push({ keys: "↑↓", label: "Move" });
+		legend.push(
+			item?.hasPool === false
+				? { keys: "Enter", label: "Start pool", primary: true }
+				: { keys: "Enter", label: "Open pool", primary: true },
+		);
+	}
+	legend.push({ keys: "a", label: "Add provider" }, { keys: "q", label: "Close" });
+	return legend;
+}
+
+function detailLegend(snapshot: TuiSnapshot, view: TuiViewState): LegendEntry[] {
+	const providerId = view.detailProvider;
+	const pool = providerId === undefined ? undefined : poolFor(snapshot, providerId);
+	const entries = providerId === undefined ? [] : buildEntryViews(snapshot, providerId, snapshot.now);
+	const selected = entries[clamp(view.detailSelected, 0, Math.max(0, entries.length - 1))];
+	const oauth = pool?.kind === "oauth" || (pool === undefined && entries.some((entry) => entry.kind === "oauth"));
+	const legend: LegendEntry[] = [];
+	if (entries.length > 0) legend.push({ keys: "↑↓", label: "Move" }, { keys: "Enter", label: "Switch / pin", primary: true });
+	legend.push(oauth ? { keys: "n", label: "Capture login" } : { keys: "n", label: "Add key" });
+	if (!oauth) legend.push({ keys: "b", label: "Bulk add" });
+	legend.push({ keys: "Esc", label: "Back" });
+	if (selected?.exhausted === true) legend.push({ keys: "r", label: "Re-enable", line: 1 });
+	if (entries.some((entry) => entry.exhausted)) legend.push({ keys: "R", label: "Re-enable all", line: 1 });
+	if (entries.length > 0) legend.push({ keys: "d", label: "Remove", line: 1 });
+	return legend;
+}
+
+function addLegend(snapshot: TuiSnapshot, view: TuiViewState): LegendEntry[] {
+	const candidates = addCandidates(snapshot, view.addFilter);
+	const legend: LegendEntry[] = [{ keys: "↑↓", label: "Move" }];
+	if (candidates.length > 0) legend.push({ keys: "Enter", label: "Choose", primary: true });
+	if (view.addFilter !== "") legend.push({ keys: "Backspace", label: "Edit search" });
+	legend.push({ keys: "Esc", label: "Cancel" });
+	return legend;
+}
+
+function formLegend(snapshot: TuiSnapshot, view: TuiViewState, triggers: boolean): LegendEntry[] {
+	const pools = providerPools(snapshot);
+	const selected = clamp(triggers ? view.triggersSelected : view.settingsSelected, 0, Number.MAX_SAFE_INTEGER);
+	let verb = "Toggle";
+	if (triggers) {
+		const row = triggerRows(snapshot, view)[selected];
+		if (row !== undefined && row.scope === "provider") verb = "Cycle override";
+	} else {
+		verb = settingsVerb(settingsRows(snapshot, view)[selected]);
+	}
+	const legend: LegendEntry[] = [{ keys: "↑↓", label: "Move" }];
+	if (pools.length > 1) legend.push({ keys: "←→", label: "Provider" });
+	legend.push({ keys: "Enter", label: verb, primary: true }, { keys: "q", label: "Close" });
+	return legend;
+}
+
+/** Footer chips for the current screen: the snapshot decides which bindings are relevant. */
+function legendFor(snapshot: TuiSnapshot, view: TuiViewState): LegendEntry[] {
+	if (view.editing !== undefined) {
 		return [
-			fit(`${GUTTER}${theme.fg("muted", "No pools yet.")}`, width),
-			fit(`${GUTTER}${theme.fg("dim", "Press a to add a provider, or run /login and reopen.")}`, width),
+			{ keys: "0–9", label: "Type" },
+			{ keys: "Backspace", label: "Erase" },
+			{ keys: "Enter", label: "Save", primary: true },
+			{ keys: "Esc", label: "Cancel" },
 		];
 	}
-	const pooled = items.filter((item) => item.hasPool);
-	const loggedIn = items.filter((item) => !item.hasPool);
-	const nameWidth = clamp(
-		items.reduce((max, item) => Math.max(max, visibleWidth(item.providerId)), 0),
-		8,
-		26,
-	);
-	const selected = clamp(view.selected, 0, items.length - 1);
-	const lines: string[] = [];
-	let focus = 0;
-	if (snapshot.paused) {
-		lines.push(fit(`${GUTTER}${theme.fg("warning", "! Routing is paused — run /keygate reload to resume.")}`, width));
+	switch (surfaceOf(view)) {
+		case "pools":
+			return poolsLegend(snapshot, view);
+		case "detail":
+			return detailLegend(snapshot, view);
+		case "add":
+			return addLegend(snapshot, view);
+		case "kind":
+			return [
+				{ keys: "↑↓", label: "Move" },
+				{ keys: "Enter", label: "Choose", primary: true },
+				{ keys: "Esc", label: "Cancel" },
+			];
+		case "triggers":
+			return formLegend(snapshot, view, true);
+		default:
+			return formLegend(snapshot, view, false);
 	}
-	const pushSection = (title: string, note: string, group: DiscoveredProviderItem[]) => {
-		if (group.length === 0) return;
-		if (lines.length > 0) lines.push("");
-		lines.push(sectionTitle(title, note, width, theme));
-		for (const item of group) {
-			if (item === items[selected]) focus = lines.length;
-			lines.push(renderPoolRow(item, item === items[selected], nameWidth, width, theme));
-		}
-	};
-	pushSection("keygate pools", `${pooled.length} configured`, pooled);
-	pushSection("logged in · no pool yet", loggedIn.length > 0 ? `${loggedIn.length} ready` : "", loggedIn);
-	return windowLines(lines, focus, Math.max(1, opts.height), theme);
 }
 
-function renderEntryStatus(entry: EntryView, theme: TuiTheme): string {
-	if (entry.state === "exhausted") {
-		return theme.fg("error", entry.reason !== "" ? `exhausted — ${entry.reason}` : "exhausted");
-	}
-	if (entry.state === "cooldown") {
-		return theme.fg("warning", entry.reason !== "" ? `cooldown ${entry.reason}` : "cooldown");
-	}
-	if (entry.active) return strong(theme, theme.fg("accent", entry.pinned ? "active · pinned" : "active"));
-	return theme.fg("success", "live");
+function statusColor(tone: StatusTone): string {
+	return tone === "info" ? "muted" : tone;
 }
 
-function renderEntryRow(entry: EntryView, selected: boolean, nameWidth: number, width: number, theme: TuiTheme): string {
-	const marker = selected ? theme.fg("accent", "▸") : " ";
-	const glyph =
-		entry.state === "exhausted"
-			? theme.fg("error", "✗")
-			: entry.state === "cooldown"
-				? theme.fg("warning", "◔")
-				: entry.active
-					? theme.fg("accent", "●")
-					: theme.fg("success", "○");
-	const name = selected ? strong(theme, theme.fg("accent", entry.name)) : theme.fg("text", entry.name);
-	const detail = theme.fg("muted", entry.masked !== "" ? entry.masked : entry.expiry);
-	const status = renderEntryStatus(entry, theme);
-
-	const head = `${marker} ${glyph} `;
-	const avail = width - GUTTER_WIDTH - visibleWidth(head);
-	if (avail <= 0) return fit(`${GUTTER}${head}${status}`, width);
-	const gap = 2;
-	const detailWidth = visibleWidth(detail);
-	const statusWidth = visibleWidth(status);
-	// Name and masked value keep their columns; the status/reason yields first.
-	const statusFloor = Math.min(statusWidth, 24);
-	const nameColumns = clamp(avail - detailWidth - statusFloor - gap * 2, 6, nameWidth);
-	const statusColumns = avail - nameColumns - detailWidth - gap * 2;
-	const statusShown = statusColumns >= statusWidth ? status : truncateToWidth(status, Math.max(0, statusColumns));
-	const line = `${GUTTER}${head}${padTo(truncateToWidth(name, nameColumns), nameColumns)}${" ".repeat(gap)}${detail}${" ".repeat(gap)}${statusShown}`;
-	return fit(line, width);
+/** One inset receipt row: icon in its own colour, message in text. */
+function renderStatus(status: TuiStatus, width: number, theme: TuiTheme): string {
+	const pieces: Piece[] = [
+		{ text: STATUS_ICON[status.tone], color: statusColor(status.tone), bold: status.tone === "error" },
+		{ text: ` ${fitText(cleanText(status.text), Math.max(0, width - 2))}`, color: "text" },
+	];
+	return exact(paint(theme, pieces), width);
 }
 
-export function renderDetailView(snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
-	const { width, theme } = opts;
-	const providerId = view.detailProvider;
-	if (providerId === undefined) {
-		return [fit(`${GUTTER}${theme.fg("muted", "No provider selected.")}`, width)];
-	}
-	const pool = poolFor(snapshot, providerId);
-	const kind: PoolKind = pool?.kind ?? snapshot.pools.find((item) => item.providerId === providerId)?.poolKind ?? "keys";
-	const entries = buildEntryViews(snapshot, providerId, snapshot.now);
-	const live = entries.filter((entry) => entry.state === "live").length;
-	const exhausted = entries.filter((entry) => entry.exhausted).length;
-	const meta = [
-		kind === "oauth" ? "accounts pool" : "keys pool",
-		`strategy ${pool?.strategy ?? "failover"}`,
-		`${live} live`,
-		...(exhausted > 0 ? [`${exhausted} exhausted`] : []),
-	].join(" · ");
-
-	const lines: string[] = [];
-	lines.push(fit(`${GUTTER}${strong(theme, theme.fg("accent", providerId))}  ${theme.fg("dim", meta)}`, width));
-	lines.push("");
-	if (entries.length === 0) {
-		lines.push(
-			fit(
-				`${GUTTER}${theme.fg("muted", kind === "oauth" ? "No accounts yet." : "No keys yet.")}`,
-				width,
-			),
-		);
-		lines.push(
-			fit(
-				`${GUTTER}${theme.fg("dim", kind === "oauth" ? "Press n to capture your current /login." : "Press n to add one key, or b to bulk add.")}`,
-				width,
-			),
-		);
-		return lines;
-	}
-	const nameWidth = clamp(
-		entries.reduce((max, entry) => Math.max(max, visibleWidth(entry.name)), 0),
-		6,
-		28,
-	);
-	const selected = clamp(view.detailSelected, 0, entries.length - 1);
-	let focus = 0;
-	entries.forEach((entry, index) => {
-		if (index === selected) focus = lines.length;
-		lines.push(renderEntryRow(entry, index === selected, nameWidth, width, theme));
-	});
-	if (pool?.quota) lines.push(fit(`${GUTTER}${theme.fg("dim", "quota footer " + (pool.quota.footer === true ? "ON" : "OFF"))}`, width));
-	return windowLines(lines, focus, Math.max(1, opts.height), theme);
+/** Receipt rows: continuation lines align under the first letter of the message. */
+function resultRows(status: TuiStatus, width: number): Piece[][] {
+	return wrapText(cleanText(status.text), Math.max(1, width - 2)).map((line, index) => [
+		...(index === 0
+			? [{ text: STATUS_ICON[status.tone], color: statusColor(status.tone), bold: status.tone === "error" }]
+			: [plain("  ")]),
+		{ text: index === 0 ? ` ${line}` : line, color: "text" },
+	]);
 }
 
-export function renderAddProvider(snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
-	const { width, theme } = opts;
-	const candidates = addCandidates(snapshot, view.addFilter);
-	const query = view.addFilter;
-	const lines: string[] = [];
-	lines.push(
-		sectionTitle(
-			"add provider",
-			query === "" ? `${candidates.length} available` : `${candidates.length} matching "${query.trim()}"`,
-			width,
-			theme,
-		),
-	);
-	const cursor = theme.fg("accent", "▏");
-	const search =
-		query === ""
-			? `${cursor} ${theme.fg("dim", "type a provider name…")}`
-			: `${theme.fg("text", query)}${cursor}`;
-	lines.push(row(`${theme.fg("muted", "Search")}  ${search}`, undefined, width));
-	lines.push("");
-
-	if (candidates.length === 0) {
-		lines.push(fit(`${GUTTER}${theme.fg("muted", "No provider matches — press Esc and try another name.")}`, width));
-		return lines;
-	}
-	const nameWidth = clamp(
-		candidates.reduce((max, candidate) => Math.max(max, visibleWidth(candidate.providerId)), 0),
-		8,
-		28,
-	);
-	const selected = clamp(view.addSelected, 0, candidates.length - 1);
-	let focus = 0;
-	candidates.forEach((candidate, index) => {
-		const isSelected = index === selected;
-		if (isSelected) focus = lines.length;
-		const marker = isSelected ? theme.fg("accent", "▸") : " ";
-		const label = candidate.custom ? `"${candidate.providerId}"` : candidate.providerId;
-		const name = isSelected ? strong(theme, theme.fg("accent", label)) : theme.fg("text", label);
-		const tag = candidate.custom
-			? "use as a custom provider id"
-			: `${AUTH_LABELS[candidate.authKind]}${candidate.loggedIn ? " · logged in" : ""}`;
-		const left = `${marker} ${padTo(truncateToWidth(name, nameWidth + 2), nameWidth + 2)}  ${theme.fg("dim", tag)}`;
-		lines.push(fit(`${GUTTER}${left}`, width));
-	});
-	return windowLines(lines, focus, Math.max(1, opts.height), theme);
+function resultLines(status: TuiStatus, geo: Geometry, theme: TuiTheme, strip: boolean): string[] {
+	if (strip) return [renderStatus(status, geo.lane, theme)];
+	if (!geo.cards) return resultRows(status, geo.lane).map((pieces) => exact(paint(theme, pieces), geo.lane));
+	const content = resultRows(status, geo.card).map((pieces) => cardLine(theme, "borderMuted", geo, exact(paint(theme, pieces), geo.card)));
+	return [
+		cardRail(theme, "borderMuted", "top", geo.lane, "Result", undefined),
+		...content,
+		cardRail(theme, "borderMuted", "bottom", geo.lane, undefined, undefined),
+	];
 }
 
-const KIND_LABEL: Record<PoolKind, string> = { keys: "API keys pool", oauth: "OAuth accounts pool" };
-const KIND_HINT: Record<PoolKind, string> = {
-	keys: "rotate several API keys — paste or import in bulk",
-	oauth: "pool the accounts you sign in with via /login",
-};
+function editingLabel(snapshot: TuiSnapshot, view: TuiViewState): string | undefined {
+	const editing = view.editing;
+	if (editing === undefined) return undefined;
+	const row = settingsRows(snapshot, view).find((candidate) => `${candidate.section}.${candidate.id}` === editing.rowId);
+	return row === undefined ? undefined : row.label.toLowerCase();
+}
 
-export function renderKindChooser(snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
-	const { width, theme } = opts;
-	const providerId = view.kindProvider;
-	if (providerId === undefined) return [fit(`${GUTTER}${theme.fg("muted", "No provider selected.")}`, width)];
-	const choice = poolKindOptions(snapshot, providerId);
-	const lines: string[] = [];
-	lines.push(sectionTitle("new pool", undefined, width, theme));
-	lines.push(fit(`${GUTTER}${theme.fg("muted", choice.summary)}`, width));
-	lines.push("");
-	const selected = clamp(view.kindSelected, 0, choice.kinds.length - 1);
-	choice.kinds.forEach((kind, index) => {
-		const isSelected = index === selected;
-		const marker = isSelected ? theme.fg("accent", "▸") : " ";
-		const label = isSelected ? strong(theme, theme.fg("accent", KIND_LABEL[kind])) : theme.fg("text", KIND_LABEL[kind]);
-		const left = `${marker} ${padTo(label, 20)}  ${theme.fg("dim", KIND_HINT[kind])}`;
-		lines.push(fit(`${GUTTER}${left}`, width));
-	});
+/** Navigation plus the optional context line, both measured to the shell lane. */
+function renderHeader(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry, theme: TuiTheme, board: Board): string[] {
+	const lines = [renderNav(view, geo, theme, editingLabel(snapshot, view))];
+	if (board.context !== undefined) lines.push(contextLine(geo, theme, board.context));
 	return lines;
 }
 
-// ---------------------------------------------------------------------------
-// Triggers and settings tabs
-// ---------------------------------------------------------------------------
-
-function renderTriggerValue(item: TriggerRow, theme: TuiTheme): string {
-	if (item.scope === "global") return theme.fg(item.effective ? "success" : "muted", item.effective ? "ON" : "OFF");
-	if (item.override === undefined) {
-		return `${theme.fg("dim", "Inherit")} ${theme.fg("muted", `(${item.effective ? "ON" : "OFF"})`)}`;
+function buildBoard(surface: Surface, snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): Board {
+	switch (surface) {
+		case "pools":
+			return poolsBoard(snapshot, view, geo);
+		case "detail":
+			return detailBoard(snapshot, view, geo);
+		case "add":
+			return addBoard(snapshot, view, geo);
+		case "kind":
+			return kindBoard(snapshot, view, geo);
+		case "triggers":
+			return formBoard("triggers", snapshot, view, geo);
+		default:
+			return formBoard("settings", snapshot, view, geo);
 	}
-	return theme.fg(item.override ? "success" : "muted", item.override ? "ON" : "OFF");
 }
 
-function providerSwitcher(pools: readonly ProviderConfig[], index: number, theme: TuiTheme): string | undefined {
-	const pool = pools[clamp(index, 0, Math.max(0, pools.length - 1))];
-	if (!pool) return undefined;
-	const position = pools.length > 1 ? `  ${index + 1}/${pools.length}` : "";
-	return `${theme.fg("accent", "‹")} ${pool.name} ${theme.fg("accent", "›")}${theme.fg("dim", position)}`;
-}
-
-export function renderTriggersTab(snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
-	const { width, theme } = opts;
-	const rows = triggerRows(snapshot, view);
-	const pools = providerPools(snapshot);
-	const selected = clamp(view.triggersSelected, 0, Math.max(0, rows.length - 1));
-	const labelWidth = rows.reduce((max, item) => Math.max(max, visibleWidth(item.label)), 0);
-
-	const lines: string[] = [];
-	let focus = 0;
-	const pushRow = (item: TriggerRow, index: number) => {
-		const isSelected = index === selected;
-		if (isSelected) focus = lines.length;
-		lines.push(
-			labeledRow({
-				marker: isSelected ? theme.fg("accent", "▸") : " ",
-				label: isSelected ? strong(theme, theme.fg("accent", item.label)) : theme.fg("text", item.label),
-				hint: theme.fg("dim", item.hint),
-				value: renderTriggerValue(item, theme),
-				labelWidth,
-				width,
-			}),
-		);
-	};
-
-	lines.push(sectionTitle("global defaults", "applies to every pool", width, theme));
-	rows.filter((item) => item.scope === "global").forEach((item, index) => pushRow(item, index));
-	lines.push("");
-	lines.push(sectionTitle("per-provider overrides", providerSwitcher(pools, view.triggersProvider, theme), width, theme));
-	const providerRows = rows.filter((item) => item.scope === "provider");
-	if (providerRows.length === 0) {
-		lines.push(fit(`${GUTTER}${theme.fg("muted", "No pools yet — add one in the Pools tab to override triggers.")}`, width));
-	} else {
-		providerRows.forEach((item, index) => pushRow(item, TRIGGER_KEYS.length + index));
-	}
-	return windowLines(lines, focus, Math.max(1, opts.height), theme);
-}
-
-const TONE_COLOR: Record<ValueTone, string> = { success: "success", muted: "muted", dim: "dim", text: "text" };
-
-export function renderSettingsTab(snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
-	const { width, theme } = opts;
-	const rows = settingsRows(snapshot, view);
-	const pools = providerPools(snapshot);
-	const selected = clamp(view.settingsSelected, 0, Math.max(0, rows.length - 1));
-	const labelWidth = rows.reduce((max, item) => Math.max(max, visibleWidth(item.label)), 0);
-
-	const lines: string[] = [];
-	let focus = 0;
-	const pushRow = (item: SettingsRow, index: number) => {
-		const isSelected = index === selected;
-		if (isSelected) focus = lines.length;
-		const editing = view.editing !== undefined && view.editing.rowId === `${item.section}.${item.id}`;
-		const value = editing
-			? `${theme.fg("accent", `${view.editing?.buffer ?? ""}▏`)}${view.editing?.buffer ? "" : theme.fg("dim", ` ${item.value} now`)}`
-			: theme.fg(TONE_COLOR[item.tone], item.value);
-		lines.push(
-			labeledRow({
-				marker: isSelected ? theme.fg("accent", "▸") : " ",
-				label: isSelected ? strong(theme, theme.fg("accent", item.label)) : theme.fg("text", item.label),
-				hint: theme.fg("dim", item.hint),
-				value,
-				labelWidth,
-				width,
-			}),
-		);
-	};
-
-	lines.push(sectionTitle("global settings", "applies to every pool", width, theme));
-	const globalRows = rows.filter((item) => item.section === "global");
-	globalRows.forEach((item, index) => pushRow(item, index));
-	lines.push("");
-	lines.push(sectionTitle("per-provider settings", providerSwitcher(pools, view.settingsProvider, theme), width, theme));
-	const providerRows = rows.filter((item) => item.section === "provider");
-	if (providerRows.length === 0) {
-		lines.push(fit(`${GUTTER}${theme.fg("muted", "No pools yet — add one in the Pools tab to configure it.")}`, width));
-	} else {
-		providerRows.forEach((item, index) => pushRow(item, globalRows.length + index));
-	}
-	return windowLines(lines, focus, Math.max(1, opts.height), theme);
-}
-
-// ---------------------------------------------------------------------------
-// Full frame
-// ---------------------------------------------------------------------------
-
-function legendFor(view: TuiViewState): LegendEntry[] {
-	const tabs: LegendEntry[] = [
-		{ keys: "Tab", label: "next tab" },
-		{ keys: "Shift+Tab", label: "previous tab" },
-	];
-	const close: LegendEntry = { keys: "q", label: "close" };
-	if (view.editing) {
-		return [
-			{ keys: "0-9", label: "type value" },
-			{ keys: "Enter", label: "save" },
-			{ keys: "Esc", label: "cancel" },
-		];
-	}
-	if (view.tab === "pools") {
-		switch (view.poolsMode) {
-			case "detail":
-				return [
-					{ keys: "↑↓", label: "move" },
-					{ keys: "Enter", label: "switch / pin" },
-					{ keys: "n", label: "add" },
-					{ keys: "b", label: "bulk add" },
-					{ keys: "r / R", label: "re-enable" },
-					{ keys: "d", label: "remove" },
-					{ keys: "Esc", label: "back" },
-					...tabs,
-				];
-			case "add":
-				return [
-					{ keys: "type", label: "filter" },
-					{ keys: "↑↓", label: "move" },
-					{ keys: "Enter", label: "choose" },
-					{ keys: "Esc", label: "cancel" },
-				];
-			case "kind":
-				return [
-					{ keys: "↑↓", label: "move" },
-					{ keys: "Enter", label: "choose" },
-					{ keys: "Esc", label: "cancel" },
-				];
-			default:
-				return [
-					{ keys: "↑↓", label: "move" },
-					{ keys: "Enter", label: "open" },
-					{ keys: "a", label: "add provider" },
-					...tabs,
-					close,
-				];
-		}
-	}
-	return [
-		{ keys: "↑↓", label: "move" },
-		{ keys: "←→", label: "provider" },
-		{ keys: "Enter", label: view.tab === "triggers" ? "toggle" : "change" },
-		...tabs,
-		close,
-	];
+/** Body lines for one screen, each exactly the shell content lane and within the budget. */
+function renderBoard(surface: Surface, snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
+	const geo = geometry(opts.width, (opts.frameHeight ?? opts.height) >= CARDS_MIN_HEIGHT);
+	const board = buildBoard(surface, snapshot, view, geo);
+	return drawBody(board.groups, geo, opts.theme, Math.max(0, Math.floor(opts.height)), {
+		headings: opts.headings ?? true,
+		spacers: opts.spacers ?? true,
+		collapse: opts.collapse ?? false,
+	});
 }
 
 function renderBody(snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
-	if (view.tab === "triggers") return renderTriggersTab(snapshot, view, opts);
-	if (view.tab === "settings") return renderSettingsTab(snapshot, view, opts);
-	switch (view.poolsMode) {
-		case "detail":
-			return renderDetailView(snapshot, view, opts);
-		case "add":
-			return renderAddProvider(snapshot, view, opts);
-		case "kind":
-			return renderKindChooser(snapshot, view, opts);
-		default:
-			return renderPoolsList(snapshot, view, opts);
-	}
+	return renderBoard(surfaceOf(view), snapshot, view, opts);
 }
 
-/** Render one full frame; every line is guaranteed to fit `width`. */
-export function renderTui(snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
-	const width = Math.max(1, Math.floor(opts.width));
-	const theme = opts.theme;
-	const compact = opts.height < 18;
-	const header = renderHeader(view.tab, width, theme, compact);
-	// Short terminals keep list rows: the legend may use at most a sixth of the height.
-	const legendLimit = clamp(Math.floor(opts.height / 6), 2, 4);
-	const legend = renderLegend(legendFor(view), width, theme).slice(0, legendLimit);
-	const statusRows = view.status ? 1 : 0;
-	const budget = Math.max(2, Math.floor(opts.height) - header.length - legend.length - statusRows - 3);
-	const body = renderBody(snapshot, view, { width, height: budget, theme });
+function clampFrame(lines: readonly string[], height: number): string[] {
+	if (lines.length <= height) return [...lines];
+	if (height <= 0) return [];
+	if (height === 1) return [lines[0] ?? ""];
+	return [...lines.slice(0, 1), ...lines.slice(1, height - 1), ...lines.slice(-1)];
+}
 
-	const lines: string[] = [...header, ""];
-	lines.push(...body);
-	while (lines.length < header.length + 1 + budget) lines.push("");
-	lines.push("");
-	if (view.status) lines.push(renderStatus(view.status, width, theme));
-	lines.push(...legend);
-	lines.push(renderBorder(width, theme, "border"));
-	return lines.map((line) => fit(line, width));
+/** Render one full frame: every line is exactly `width` cells wide and the frame fits `height`. */
+export function renderTui(snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
+	const theme = opts.theme;
+	const frameWidth = Math.max(1, Math.floor(opts.width));
+	const frameHeight = Math.max(1, Math.floor(opts.height));
+	// Rails cannot fit: emit bounded text instead of a broken frame.
+	if (frameWidth < 4) return [exact(theme.fg("accent", "keygate"), frameWidth)];
+	const geo = geometry(frameWidth, frameHeight >= CARDS_MIN_HEIGHT);
+	const surface = surfaceOf(view);
+	const board = buildBoard(surface, snapshot, view, geo);
+	const header = renderHeader(snapshot, view, geo, theme, board);
+	const legend = renderLegend(legendFor(snapshot, view), geo.lane, theme);
+	const status = view.status;
+	const full = status === undefined ? [] : resultLines(status, geo, theme, false);
+	const strip = status === undefined ? [] : resultLines(status, geo, theme, true);
+
+	const flags = { strip: false, spacers: true, headings: true, context: true, rule: true, footer: legend.length };
+	const bodyFlags = (): BodyFlags => ({ headings: flags.headings, spacers: flags.spacers, collapse: false });
+	const fixed = (): number =>
+		2 +
+		1 +
+		(flags.spacers ? (status === undefined ? 2 : 3) : 0) +
+		(flags.context ? Math.max(0, header.length - 1) : 0) +
+		(flags.rule ? 1 : 0) +
+		Math.min(flags.footer, legend.length) +
+		(status === undefined ? 0 : flags.strip ? strip.length : full.length);
+	// Keep at least three real rows on screen before spending rows on decoration.
+	let logicalRows = 0;
+	for (const group of board.groups) logicalRows += group.rows.length;
+	const wantedRows = Math.max(0, Math.min(3, logicalRows) - 1);
+	const fits = (): boolean =>
+		fixed() + minimumHeight(board.groups, geo, flags.headings, flags.spacers) + wantedRows <= frameHeight;
+	// Rows are windowed first; the frame sheds decoration only when they need the room.
+	const reductions: Array<(current: typeof flags) => void> = [
+		(current) => {
+			current.strip = true;
+		},
+		(current) => {
+			current.spacers = false;
+		},
+		(current) => {
+			current.headings = false;
+		},
+		(current) => {
+			current.context = false;
+		},
+		(current) => {
+			current.footer = Math.max(1, current.footer - 1);
+		},
+		(current) => {
+			current.rule = false;
+		},
+	];
+	for (const reduce of reductions) {
+		if (fits()) break;
+		reduce(flags);
+	}
+
+	const body = drawBody(board.groups, geo, theme, Math.max(0, frameHeight - fixed()), bodyFlags());
+
+	const lines: string[] = [shellEdge(geo, theme, "top")];
+	lines.push(shellLine(geo, theme, header[0] ?? ""));
+	if (flags.spacers) lines.push(shellLine(geo, theme, blankLane(geo)));
+	if (flags.context) for (const line of header.slice(1)) lines.push(shellLine(geo, theme, line));
+	for (const line of body) lines.push(shellLine(geo, theme, line));
+	if (status !== undefined) {
+		if (flags.spacers) lines.push(shellLine(geo, theme, blankLane(geo)));
+		for (const line of flags.strip ? strip : full) lines.push(shellLine(geo, theme, line));
+	}
+	if (flags.spacers) lines.push(shellLine(geo, theme, blankLane(geo)));
+	if (flags.rule) lines.push(shellLine(geo, theme, theme.fg("borderMuted", "─".repeat(Math.max(0, geo.lane)))));
+	for (const line of legend.slice(0, flags.footer)) lines.push(shellLine(geo, theme, line));
+	lines.push(shellEdge(geo, theme, "bottom"));
+	return clampFrame(lines, frameHeight);
+}
+
+export function renderPoolsList(snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
+	return renderBoard("pools", snapshot, view, opts);
+}
+
+export function renderDetailView(snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
+	return renderBoard("detail", snapshot, view, opts);
+}
+
+export function renderAddProvider(snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
+	return renderBoard("add", snapshot, view, opts);
+}
+
+export function renderKindChooser(snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
+	return renderBoard("kind", snapshot, view, opts);
+}
+
+export function renderTriggersTab(snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
+	return renderBoard("triggers", snapshot, view, opts);
+}
+
+export function renderSettingsTab(snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
+	return renderBoard("settings", snapshot, view, opts);
 }
 
 // ---------------------------------------------------------------------------

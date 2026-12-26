@@ -6,7 +6,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { sliceByColumn, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 
 const {
 	TUI_TABS,
@@ -918,6 +918,90 @@ try {
 			mountedOnce && remounted && mounts.length === 2,
 			`${mounts.length} mounts, ${local.calls.addKeysBulk.length} bulk calls`,
 		);
+	}
+
+	// ------------------------------------------------------------------------
+	// 9. Frame geometry: exact cell widths, aligned rails, height budget
+	// ------------------------------------------------------------------------
+	{
+		const local = createController();
+		const session = new KeyGateTuiSession(local);
+		session.refresh(createCtx());
+		const shapes = [
+			{ tab: "pools", poolsMode: "list" },
+			{ tab: "pools", poolsMode: "detail", detailProvider: "fireworks", detailSelected: 2 },
+			{ tab: "pools", poolsMode: "add", addFilter: "riv" },
+			{ tab: "pools", poolsMode: "kind", kindProvider: "groq" },
+			{ tab: "triggers", triggersSelected: 5 },
+			{ tab: "settings", settingsSelected: 1, editing: { rowId: "global.cooldownMs", buffer: "90" } },
+		];
+		const snapshots = [
+			session.snapshot,
+			{ ...session.snapshot, pools: [], runtimes: new Map() },
+		];
+		const statuses = [
+			undefined,
+			{ tone: "success", text: "Added 2 keys · 1 duplicate skipped · 1 invalid" },
+			{ tone: "error", text: "Import failed: cannot read /very/long/path/that/does/not/exist.txt" },
+		];
+		const SHELL_OPEN = new Set(["╭", "│", "╰"]);
+		const SHELL_CLOSE = new Set(["╮", "│", "╯"]);
+		let widthProblems = 0;
+		let railProblems = 0;
+		let heightProblems = 0;
+		let escapeLeaks = 0;
+		let frames = 0;
+		let drawn = 0;
+		for (const [themeName, theme] of [
+			["plain", plainTheme],
+			["ansi", ansiTheme],
+		]) {
+			for (const width of [60, 80, 84, 88, 100]) {
+				for (const height of [12, 23, 40]) {
+					for (const snapshot of snapshots) {
+						for (const shape of shapes) {
+							for (const status of statuses) {
+								const view = { ...session.view, ...shape, status };
+								const lines = renderTui(snapshot, view, { width, height, theme });
+								frames += 1;
+								drawn += lines.length;
+								const pad = width >= 76 ? 2 : 1;
+								if (lines.length > height) heightProblems += 1;
+								for (const line of lines) {
+									if (visibleWidth(line) !== width) widthProblems += 1;
+									const bare = stripTerminalSequences(line);
+									const cell = (column) => sliceByColumn(bare, column, 1, true);
+									if (!SHELL_OPEN.has(cell(0)) || !SHELL_CLOSE.has(cell(width - 1))) railProblems += 1;
+									const left = cell(1 + pad);
+									const right = cell(width - 2 - pad);
+									if (SHELL_OPEN.has(left) !== SHELL_CLOSE.has(right)) railProblems += 1;
+									if (themeName === "plain" && line.includes("\u001b")) escapeLeaks += 1;
+								}
+								const last = lines[lines.length - 1] ?? "";
+								if (sliceByColumn(stripTerminalSequences(lines[0] ?? ""), 0, 1, true) !== "╭") heightProblems += 1;
+								if (sliceByColumn(stripTerminalSequences(last), 0, 1, true) !== "╰") heightProblems += 1;
+							}
+						}
+					}
+				}
+			}
+		}
+		check(
+			"every framed line is exactly the terminal width (60/80/84/88/100 cols, 12/23/40 rows, plain + ANSI)",
+			widthProblems === 0,
+			`${widthProblems} bad lines in ${drawn} lines`,
+		);
+		check(
+			"shell and card rails stay on their own columns in every frame",
+			railProblems === 0,
+			`${railProblems} rail problems in ${frames} frames`,
+		);
+		check(
+			"frames stay inside the height budget and close with a bottom rail",
+			heightProblems === 0,
+			`${heightProblems} frames`,
+		);
+		check("plain-theme frames never carry terminal escapes", escapeLeaks === 0, `${escapeLeaks} leaks`);
 	}
 } finally {
 	rmSync(root, { recursive: true, force: true });
