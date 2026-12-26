@@ -1,41 +1,20 @@
-// =============================================================================
-// oauth.ts — install/capture OAuth credentials through pi's credential store
-// =============================================================================
+// oauth.ts — install/capture OAuth credentials through Pi's credential store.
 //
-// keyrouter does NOT implement any part of OAuth. pi owns the flow, the storage,
-// the refresh schedule and `/login`. This module only *copies blobs* between a
-// pool entry and pi's credential store, so the pool can hold accounts 2..N —
-// something pi cannot express, because `auth.json` is
-// `Record<providerId, Credential>` with exactly one credential per provider id.
+// Pi owns OAuth flows, storage, refresh, and /login. We only copy credential
+// blobs through `modify` (serialized + cached); writing auth.json out of band
+// would clobber concurrent logins and bypass Pi's revision cache.
 //
-// Why not the runtime api_key overlay?
-//   `RuntimeCredentials.setRuntimeApiKey` stores a *string*, and pi's resolver
-//   returns early on any override. For an OAuth-only provider that means the
-//   request resolves to NO auth at all; for a dual-auth provider it means the
-//   OAuth credential is frozen out and pi never refreshes it. Verified in
-//   test/verify-runtime-credentials.mjs against pi 1.0.0 (openai-codex: with an
-//   overlay, `getAuth()` returns undefined while `getProviderAuthStatus()` still
-//   cheerfully says source=runtime).
-//
-// Why go through `modify` rather than writing auth.json with fs?
-//   pi's AuthStorage serializes writes with a lockfile, does a whole-file
-//   read-modify-write, and caches parsed data in a shared `readState` keyed by
-//   the file's revision. Writing the file out of band can clobber a concurrent
-//   login and will not be seen by that cache. `modify` keeps all of it coherent.
+// Do NOT use the runtime api_key overlay for OAuth: verified against Pi 1.0.0
+// that on openai-codex an overlay makes getAuth() return undefined while
+// getProviderAuthStatus() still says source=runtime, and on dual-auth providers
+// it freezes Pi's OAuth refresh.
 
 import { readStoredCredential } from "@earendil-works/pi-coding-agent";
 import type { OAuthCredential } from "./types.ts";
 
 export type { OAuthCredential };
 
-/**
- * The subset of pi's credential store that keyrouter uses.
- *
- * Structurally typed on purpose: pi does not export `CredentialStore` from the
- * package root, and the extension must not depend on an unexported class
- * identity. If a future pi renames or reshapes these, the capability check in
- * `credentialStore()` degrades keyrouter to inert instead of crashing it.
- */
+/** Structural view of Pi's credential store; capability-checked so field moves degrade inert. */
 export interface CredentialStoreApi {
 	read(providerId: string, options?: { signal?: AbortSignal }): Promise<unknown>;
 	modify(
@@ -45,15 +24,7 @@ export interface CredentialStoreApi {
 	): Promise<unknown>;
 }
 
-/**
- * Reach pi's live credential store through the `ModelRegistry` facade.
- *
- * `ModelRegistry` is a "synchronous compatibility facade" and deliberately does
- * not expose credentials; the underlying `ModelRuntime` holds them in a plain
- * `runtime` field, and `RuntimeCredentials.modify` delegates to the real store.
- * Capability-checked so a build that moves these fields leaves keyrouter inert
- * with one warning rather than breaking startup.
- */
+/** Reach Pi's live credential store through the ModelRegistry.runtime facade. */
 export function credentialStore(registry: unknown): CredentialStoreApi | undefined {
 	const runtime = (registry as { runtime?: { credentials?: Partial<CredentialStoreApi> } } | undefined)
 		?.runtime;
@@ -77,13 +48,7 @@ export function isOAuthCredential(value: unknown): value is OAuthCredential {
 	);
 }
 
-/**
- * Install a credential blob. Returns false instead of throwing so callers can
- * degrade to inert on a read-only store or a synchronization failure.
- *
- * `modify` returning the object is what writes it; returning `undefined` would
- * mean "no change", which is why the callback ignores `current` entirely.
- */
+/** Install a credential blob (modify's return value is what writes it). */
 export async function installCredential(
 	store: CredentialStoreApi,
 	providerId: string,
@@ -97,13 +62,7 @@ export async function installCredential(
 	}
 }
 
-/**
- * Read the live credential back, so pi's refreshed tokens are not lost.
- *
- * pi rotates refresh tokens in place, so the copy in the pool must be updated
- * whenever we leave an account. Otherwise returning to it later would install a
- * consumed refresh token and fail — burning an account that was perfectly fine.
- */
+/** Read the live credential back so Pi's in-place refresh token rotation is not lost. */
 export async function captureCredential(
 	store: CredentialStoreApi,
 	providerId: string,
@@ -116,29 +75,16 @@ export async function captureCredential(
 	}
 }
 
-/**
- * True when a stored OAuth login exists for this provider.
- *
- * Uses pi's own `readStoredCredential` so auth.json parsing and location stay
- * pi's business. Reads only — never writes.
- */
+/** True when a stored OAuth login exists (read-only, via Pi's own reader). */
 export function hasStoredOAuthLogin(providerId: string): boolean {
 	try {
 		return readStoredCredential(providerId)?.type === "oauth";
 	} catch {
-		// Unreadable auth.json is pi's problem, not ours: treat as no login.
 		return false;
 	}
 }
 
-/**
- * Remove a runtime api_key overlay so it cannot shadow the OAuth credential.
- *
- * A leftover override from an earlier API-key configuration is the one way an
- * OAuth pool could silently break: on an OAuth-only provider it makes auth
- * resolve to nothing, and on a dual-auth provider it freezes the token. The
- * runtime API is passed in rather than imported so this module stays testable.
- */
+/** Remove a runtime api_key overlay so it cannot shadow/freeze the OAuth credential. */
 export async function clearOverlay(
 	removeRuntimeApiKey: ((providerId: string) => Promise<void>) | undefined,
 	providerId: string,
@@ -147,6 +93,6 @@ export async function clearOverlay(
 	try {
 		await removeRuntimeApiKey(providerId);
 	} catch {
-		// Best effort: nothing persisted means nothing corrupted.
+		// Best effort.
 	}
 }

@@ -1,27 +1,5 @@
-// =============================================================================
-// quota.ts — declarative quota reading and formatting
-// =============================================================================
-//
-// PURE. No I/O, no timers, no pi API, no side effects beyond the values it
-// returns. Everything that touches the network lives in `quota-probe.ts`, and
-// everything that touches a session lives in `index.ts`. This split is what lets
-// the whole quota feature be tested from plain objects, and what keeps the
-// header path (the cheap one) free of any scheduling machinery.
-//
-// Two entry points read a document and produce the same normalized
-// `QuotaSnapshot`:
-//
-//   readSnapshotFromHeaders  a response header map  (`after_provider_response`)
-//   readSnapshotFromBody     a parsed JSON usage body (an endpoint probe)
-//
-// Both walk the SAME `QuotaBucketConfig[]`, so a provider that exposes both
-// sources does not need two configurations.
-//
-// COST DISCIPLINE: `index.ts` imports this module STATICALLY — it does no
-// top-level work, so loading it costs nothing — while the PROBE module
-// (`quota-probe.ts`) is the one dynamically imported, because that is where the
-// network lives.
-
+// quota.ts — pure quota reading, parsing, and formatting (no I/O or timers).
+// `readSnapshotFromHeaders` and `readSnapshotFromBody` share QuotaBucketConfig.
 import type { QuotaInterpolation } from "./types.ts";
 import type {
 	QuotaBucket,
@@ -46,14 +24,7 @@ export const DEFAULT_CONCURRENCY = 8;
 /** Most entries a pass may probe at once, whatever the config asks for. */
 export const MAX_CONCURRENCY = 32;
 
-/**
- * Effective probe concurrency for a pool, 1..`MAX_CONCURRENCY`.
- *
- * Lives here, not in quota-probe.ts, because `refreshQuota` needs the number
- * before deciding whether to load the probe engine at all. The config loader
- * already clamps; this clamps again so a config built in code (tests) cannot ask
- * for an unbounded pool of workers.
- */
+/** Effective probe concurrency (1..MAX_CONCURRENCY); defined here so quota-probe stays lazy. */
 export function endpointConcurrency(cfg: QuotaConfig): number {
 	const value = cfg.endpoint?.concurrency;
 	if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_CONCURRENCY;
@@ -66,19 +37,7 @@ export const CLOCK_SKEW_MS = 60_000;
 /** Between two forced session-start passes, a reading younger than this is not re-read. */
 export const FORCED_PASS_FLOOR_MS = 15_000;
 
-/**
- * Replace `{{key}}`, `{{credential.<path>}}` and `{{env.<NAME>}}` in a string.
- *
- * Credential interpolation is what makes the OAuth providers expressible:
- * Gemini's quota call needs a project id that lives in the credential blob, and
- * without this the config could not describe it.
- *
- * An unresolved token is replaced with an EMPTY string, never left literal — a
- * literal `{{credential.x}}` in a URL would be sent to the provider.
- *
- * Lives here (re-exported by quota-probe.ts) because `refreshQuota` needs it to
- * name an endpoint's origin before deciding whether the probe module has to load.
- */
+/** Replace `{{key}}`, `{{credential.<path>}}`, `{{env.NAME}}`; unresolved tokens become "". */
 export function interpolate(template: string, ctx: QuotaInterpolation): string {
 	return template.replace(/\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g, (_match, token: string) => {
 		if (token === "key") return ctx.key ?? "";
@@ -115,23 +74,7 @@ function withinWindow(at: number | undefined, now: number, windowMs: number): bo
 /** What the shared cache says about one entry. */
 export type CacheVerdict = "probe" | "skip-fresh" | "skip-attempted" | "skip-floor";
 
-/**
- * Whether an entry needs the network, judged only from what is already known —
- * its reading (this process's, after seeding from the cache) and the last attempt
- * ANY session made (from the cache file, so it works across processes).
- *
- *   - not forced: an attempt within the TTL throttles (success or failure alike,
- *     which is what keeps a broken endpoint on the TTL instead of one request per
- *     turn); a fresh reading FROM THE ENDPOINT also skips, while a header reading
- *     never vetoes the probe (see `shouldProbe`). TTL 0 always probes.
- *   - forced (session start, `--all`): the TTL is bypassed — the owner asked for
- *     numbers — but a forced session-start pass still honours a short FLOOR, so N
- *     sessions opened in the same minute do not stampede one bucket. `--all` is an
- *     explicit request and bypasses the floor too.
- *
- * Cooldowns and live claims are not decided here: the first belongs to the probe
- * engine, the second is an IO question answered at dispatch.
- */
+/** Decide from TTL/attempt/snapshot state whether one entry needs a network probe. */
 export function cacheVerdict(input: {
 	force: boolean;
 	all: boolean;
@@ -285,61 +228,19 @@ export interface QuotaRow {
 	error?: string | undefined;
 }
 
-/**
- * The sources a config asks for, normalized to a list.
- *
- * Returned in a fixed order — "headers" first — so callers do not need to care
- * how the user wrote the field. The order is also the freshness preference:
- * a header map describes the response that just happened, so it always wins over
- * an older endpoint body.
- */
+/** Configured quota sources in fixed order (headers before endpoint). */
 export function quotaSources(cfg: QuotaConfig): QuotaSource[] {
 	return (["headers", "endpoint"] as const).filter((source) => quotaHasSource(cfg, source));
 }
 
-/**
- * Whether a config asks for one source.
- *
- * The same membership test `quotaSources` makes, without the two arrays it
- * allocates: this is what the response path asks (`captureHeaderQuota`), on
- * every provider response, where the answer is a boolean and the allocation is
- * pure overhead. `quotaSources` delegates here so the normalisation of `from`
- * still lives in exactly one place.
- */
+/** Whether a config asks for one source. */
 export function quotaHasSource(cfg: QuotaConfig, source: QuotaSource): boolean {
 	const wanted = cfg.from;
 	return typeof wanted === "string" ? wanted === source : wanted.includes(source);
 }
 
-/**
- * Resolve one path against a document.
- *
- * Grammar, deliberately tiny:
- *
- *   "a.b"          nested property
- *   "a.b[0].c"     array index (also works on objects with numeric keys)
- *   ["a.b", "c"]   fallbacks: the first path that RESOLVES wins, even if the
- *                  value is falsy but valid (0, false, "") — "resolves" means
- *                  the walk reached a non-undefined value
- *
- * Returns `undefined` when nothing resolves. Never throws: a malformed path or a
- * null in the middle of the chain is a miss, not an error, because this runs on
- * user-supplied header maps and provider payloads.
- *
- * This is the no-narrowing form of `resolveMetric`: one walker serves both, so the
- * fallback-list and array-index rules cannot drift between the exported predicate
- * and the code that actually reads buckets.
- */
-export function pickValue(root: unknown, path: QuotaPath | undefined): unknown {
-	return resolveMetric(root, path, undefined);
-}
 
-/**
- * Split a dotted path into segments, dropping the brackets of `[n]` so the walk
- * above is a plain property lookup on the current value.
- *
- * `"a.b[0].c"` -> `["a", "b", "0", "c"]`. Exported for tests.
- */
+// Split "a.b[0].c" -> ["a", "b", "0", "c"].
 export function splitPath(path: string): string[] {
 	return path
 		.replace(/\[(\d+)\]/g, ".$1")
@@ -384,22 +285,7 @@ export function toNumber(value: unknown): number | undefined {
 	return undefined;
 }
 
-/**
- * Normalize a provider's reset field to an absolute epoch-ms instant.
- *
- * This is where most of the provider zoo collapses into one number. With
- * `"auto"` the formats are tried most-specific-first:
- *
- *   number           > 1e11 is epoch ms, otherwise epoch seconds
- *   "1789..."        the same, as a string
- *   "6m0s", "20ms"   a Go duration — a DELTA, so it is added to `now`
- *   "2026-01-15"     a bare date — local midnight. Tried BEFORE ISO, because
- *                    Date.parse accepts it and some providers send only a day.
- *   ISO 8601         `Date.parse`
- *
- * Returns `undefined` for "no reset" (a balance), not 0: `0` is a real instant
- * and would read as "1970" in a formatter.
- */
+/** Normalize a reset field to epoch ms; undefined means "no reset" (not 0). */
 export function normalizeReset(
 	value: unknown,
 	format: QuotaResetFormat | undefined,
@@ -417,15 +303,16 @@ export function normalizeReset(
 	return autoEpoch(value) ?? parseDuration(value, now) ?? parseDateOnly(value) ?? parseIso(value);
 }
 
-/** Parse a Go-style duration ("1h30m", "20ms", "1m2.4s") as a DELTA, returning `now + delta`. */
+/** Parse an anchored Go-style duration ("1h30m", "20ms", "1m2.4s") as a DELTA. */
 export function parseDuration(value: unknown, now: number): number | undefined {
 	if (typeof value === "number") return Number.isFinite(value) ? now + value * 1000 : undefined;
 	if (typeof value !== "string") return undefined;
 	const trimmed = value.trim();
 	if (trimmed.length === 0) return undefined;
-	// Bare number as a string means seconds, not a duration literal.
-	if (/^-?\d+(\.\d+)?$/.test(trimmed)) return now + Number(trimmed) * 1000;
+	// Bare non-negative number as a string means seconds.
+	if (/^\d+(?:\.\d+)?$/.test(trimmed)) return now + Number(trimmed) * 1000;
 	const pattern = /(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h|d)/g;
+	if (!new RegExp(`^(?:${pattern.source})+$`).test(trimmed)) return undefined;
 	const scales: Record<string, number> = {
 		ns: 1e-6,
 		us: 1e-3,
@@ -437,18 +324,15 @@ export function parseDuration(value: unknown, now: number): number | undefined {
 		d: 86_400_000,
 	};
 	let total = 0;
-	let matched = false;
 	for (const match of trimmed.matchAll(pattern)) {
-		matched = true;
 		const amount = Number(match[1]);
 		const unit = match[2] as string;
 		const scale = scales[unit];
 		if (scale === undefined) return undefined;
 		total += amount * scale;
 	}
-	// ns/us scale to fractions of a millisecond; rounding keeps a real 1500us
-	// from truncating to "no time at all".
-	return matched ? now + Math.round(total) : undefined;
+	// ns/us scale to fractions of a millisecond; round so 1500us doesn't vanish.
+	return now + Math.round(total);
 }
 
 /** Parse `Date.parse`-able absolute strings (ISO 8601 and friends). */
@@ -495,20 +379,7 @@ export function coerceEpoch(value: unknown, divisor: number): number | undefined
 	return divisor === 1 ? numeric * 1000 : numeric;
 }
 
-/**
- * Build a snapshot from ONE bucket config and a document.
- *
- * Returns `undefined` when the document says nothing this bucket can use, so a
- * header map that omits every rate-limit header produces "no reading" instead of
- * a snapshot full of zeroes. A zero would be indistinguishable from "0% used",
- * which is the one wrong answer that could skew ordering.
- *
- * `usedPct` is derived in this precedence order:
- *   explicit `usedPct` field   (scaled by `scale`)
- *   `used` + `limit`           (percentage)
- *   `limit` + `remaining`      (percentage)
- *   `remaining` alone          (kept as `remaining`; no percentage is invented)
- */
+/** Read one bucket from a document; undefined when nothing usable resolved. */
 export function readBucket(
 	bucket: QuotaBucketConfig,
 	root: unknown,
@@ -522,7 +393,9 @@ export function readBucket(
 	const remaining = toNumber(resolveMetric(root, bucket.remaining, pick));
 
 	const rawUsedPct = toNumber(resolveMetric(root, bucket.usedPct, pick));
-	let usedPct = rawUsedPct === undefined ? undefined : scalePercent(rawUsedPct, bucket, unit);
+	const rawScale = bucket.scale ?? (unit === "ratio" ? "ratio" : "percent");
+	let usedPct =
+		rawUsedPct === undefined ? undefined : rawScale === "ratio" ? rawUsedPct * 100 : rawUsedPct;
 	if (usedPct === undefined && limit !== undefined && limit > 0) {
 		// A lone `remaining` deliberately produces no percentage: without a cap
 		// there is no denominator, and inventing one would order entries wrong.
@@ -569,7 +442,7 @@ export function readBucket(
 		id: bucket.id,
 		kind,
 		unit,
-		...(usedPct !== undefined ? { usedPct: clampPercent(usedPct) } : {}),
+		...(usedPct !== undefined ? { usedPct: Math.min(100, Math.max(0, usedPct)) } : {}),
 		...(used !== undefined ? { used } : {}),
 		...(limit !== undefined ? { limit } : {}),
 		...(remaining !== undefined ? { remaining } : {}),
@@ -580,13 +453,7 @@ export function readBucket(
 	};
 }
 
-/**
- * Read a bucket's `fields` map.
- *
- * Returns `undefined` when nothing resolved, so the bucket carries no empty map:
- * an absent field and a field that resolved to nothing are the same thing to a
- * template, and `renderToken` already treats them identically.
- */
+/** Read declared custom `fields`; undefined when none resolved. */
 function readFields(
 	paths: Record<string, QuotaPath> | undefined,
 	root: unknown,
@@ -604,16 +471,7 @@ function readFields(
 	return any ? fields : undefined;
 }
 
-/**
- * Coerce a document value into something a template can print.
- *
- * Only shapes with an obvious rendering survive: scalars, and arrays of scalars.
- * An object, a `null` or a non-finite number is dropped rather than stringified,
- * so no template can dump raw JSON into the footer. An array whose every element
- * was unprintable is likewise a miss rather than an empty list — "we could not
- * read this" and "the provider sent an empty list" are different answers, and
- * only the second is worth printing as nothing.
- */
+/** Coerce a document value to a printable scalar/array; objects and non-finite numbers are dropped. */
 export function toFieldValue(value: unknown): QuotaFieldValue | undefined {
 	if (typeof value === "string") return value;
 	if (typeof value === "boolean") return value;
@@ -645,28 +503,8 @@ function formatScalar(value: string | number): string {
 	return Number.isInteger(value) ? String(value) : String(Math.round(value * 100) / 100);
 }
 
-/** Apply `scale` (or the unit's default) to a raw percentage/ratio. */
-export function scalePercent(value: number, bucket: QuotaBucketConfig, unit: string): number {
-	const scale = bucket.scale ?? (unit === "ratio" ? "ratio" : "percent");
-	return scale === "ratio" ? value * 100 : value;
-}
 
-/** Clamp a percentage into 0-100. Providers occasionally report 101 or -1. */
-export function clampPercent(value: number): number {
-	return Math.min(100, Math.max(0, value));
-}
-
-/**
- * True when the reading itself says the allowance is spent.
- *
- * Only a SPENT READING counts: 100% used, or a remaining of zero or below, and
- * only when that number is actually present. A `limit` of zero or below is
- * deliberately NOT a spent reading: in this domain a zero limit means "no cap
- * configured" (OpenRouter sends `null`, providers without a budget commonly send
- * 0), so treating it as exhaustion would bench a perfectly healthy credential.
- * `limit` stays in the signature because every caller already passes it, but it
- * is a denominator, never a verdict.
- */
+/** Spent reading: usedPct >= 100 or remaining <= 0 (a limit of 0 means "no cap", never a verdict). */
 export function derivedExhausted(
 	usedPct: number | undefined,
 	limit: number | undefined,
@@ -697,20 +535,7 @@ function toFlag(value: unknown): boolean | undefined {
 	return undefined;
 }
 
-/**
- * Resolve ONE metric path, applying the bucket's `pick` to every array the walk
- * crosses.
- *
- * This is what makes one bucket definition serve both sources and both shapes:
- * OpenAI's header map is flat, while DeepSeek's `balance_infos` and Gemini's
- * `buckets` are arrays of objects keyed by `currency` / `modelId`. Narrowing is
- * applied per METRIC, so `used` and `remaining` may each point into a different
- * array, and it happens at the point the walk enters the array — a path such as
- * `"balance_infos.total_balance"` reaches into the picked element rather than
- * stopping at the array itself.
- *
- * A `pick` that matches nothing yields `undefined`: "no reading", never zero.
- */
+/** Resolve one metric path, applying `pick` at arrays; fallback lists use first non-undefined. */
 function resolveMetric(
 	root: unknown,
 	path: QuotaPath | undefined,
@@ -747,15 +572,7 @@ export function readSnapshotFromBody(
 	return assembleSnapshot(cfg, body, "endpoint", now);
 }
 
-/**
- * Read every bucket in `cfg` from a RESPONSE HEADER MAP.
- *
- * Header names are matched case-insensitively: the config names the header as the
- * provider documents it, and the map may be any casing. The result is projected
- * onto the config's aliases so buckets reference `"fiveHourUsed"`, not the long
- * provider header name — and so one bucket can read from either source with the
- * same path.
- */
+/** Read buckets from a header map (case-insensitive headers, projected onto configured aliases). */
 export function readSnapshotFromHeaders(
 	cfg: QuotaConfig,
 	headers: Record<string, string> | undefined,
@@ -810,19 +627,7 @@ function assembleSnapshot(
 	};
 }
 
-/**
- * Whether a reading says this allowance is spent.
- *
- * The ONE definition, because getting it wrong in any copy benches a healthy
- * credential: `unlimited` outranks every numeric signal, since providers report
- * the flag beside legacy fields that read as exhausted (Copilot's
- * `premium_interactions` does exactly that). `exhausted` is authoritative when
- * present; otherwise a percentage at 100 or nothing remaining will do.
- *
- * Not used by `exhaustionDeadline`, which deliberately demands an explicit
- * `exhausted` AND a known reset instant before it removes an entry — a policy
- * this predicate cannot express.
- */
+/** Whether a reading says the allowance is spent; unlimited always outranks numeric exhaustion. */
 export function isBucketSpent(bucket: QuotaBucket | undefined): boolean {
 	if (!bucket) return false;
 	if (bucket.unlimited === true) return false;
@@ -832,24 +637,7 @@ export function isBucketSpent(bucket: QuotaBucket | undefined): boolean {
 	return bucket.exhausted === true || derivedExhausted(bucket.usedPct, bucket.limit, bucket.remaining);
 }
 
-/**
- * Whether a reading is something an ordering can actually rank.
- *
- * The one definition, because two callers ask this question and a disagreement
- * between them would show a table in an order the picker would never take: the
- * quota table decides with it whether it has an order to show at all, and
- * `compareQuotaUrgency` (rotation.ts) delegates its tiers to it.
- *
- *   - a spent allowance cannot be ranked: there is nothing left to spend;
- *   - a `balance` is ranked by what is left, so it needs `remaining`;
- *   - a window is ranked by when it refills, so it needs a `resetAt` still
- *     in the FUTURE. A reset instant at or before `now` belongs to a window
- *     that has already rolled over; its reading is stale and must not sort
- *     ahead of fresh windows as if it were the most urgent.
- *
- * False for an absent bucket as well: "no reading" is the least rankable state
- * there is, and saying so here keeps every caller from spelling that case out.
- */
+/** Whether an ordering can rank this reading: unspent, with remaining (balance) or future reset (window). */
 export function isRankableBucket(bucket: QuotaBucket | undefined, now: number = Date.now()): boolean {
 	if (!bucket) return false;
 	if (isBucketSpent(bucket)) return false;
@@ -872,27 +660,7 @@ export function bucketById(snapshot: QuotaSnapshot | undefined, id: string): Quo
 	return snapshot?.buckets.find((bucket) => bucket.id === id);
 }
 
-/**
- * Merge a newer reading into an older one, bucket by bucket.
- *
- * A pool may declare BOTH sources, and they answer different questions: the
- * header map describes the response that just happened but only carries the few
- * allowances the provider puts in headers, while the endpoint knows every bucket
- * the provider has but was asked minutes ago. Replacing wholesale (which is what
- * a plain assignment does) throws away whichever half is not in hand: the first
- * header response would erase every bucket only the endpoint could see, and a
- * partial header map would erase buckets a fuller one had already reported.
- *
- * The rule is per BUCKET ID:
- *   - a bucket the newer reading contains REPLACES that id entirely;
- *   - a bucket only the older reading knows is KEPT, with its own `source` and
- *     its own age left intact so a reader can tell how old it is;
- *   - ids are the join key, which is why a bucket id must stay stable.
- *
- * `snapshot.source` becomes the newer reading's source — it answers "what did we
- * learn most recently", not "where did every bucket come from" — and the
- * declared `primary` survives a newer reading that declined to name one.
- */
+/** Merge readings by bucket id: newer replaces matching ids, older-only buckets keep their source/age. */
 export function mergeSnapshots(
 	previous: QuotaSnapshot | undefined,
 	next: QuotaSnapshot,
@@ -933,25 +701,7 @@ export function isSnapshotFresh(
 	return now - snapshot.fetchedAt < ttlMs;
 }
 
-/**
- * The epoch-ms deadline until which an entry should be treated as having no
- * quota, or 0 when it should not be excluded.
- *
- * This is the ONLY place a reading is allowed to remove an entry, so the policy
- * is in one readable spot:
- *
- *   - only the PRIMARY bucket counts (a spent secondary window must not bench an
- *     entry that still has its primary allowance);
- *   - only the DECLARED primary is consulted: when the snapshot names a primary
- *     and that bucket has no reading, the snapshot makes NO claim and nothing is
- *     benched. The positional fallback `primaryBucket` applies to display only —
- *     see the asymmetry note below;
- *   - only an explicit `exhausted`, and only while a reset instant is known —
- *     an entry excluded forever with no way back is worse than a 429;
- *   - the deadline is capped at `now + capMs`, so a provider that reports a reset
- *     a week out cannot bench an entry for a week on a stale reading;
- *   - an `unlimited` bucket never excludes.
- */
+/** Deadline an entry is benched: only declared primary, explicit exhausted, known reset, capped, never unlimited. */
 export function exhaustionDeadline(
 	snapshot: QuotaSnapshot | undefined,
 	now: number,
@@ -980,7 +730,7 @@ export function exhaustionDeadline(
 /** Render a percentage as a filled/empty bar of `width` cells. */
 export function formatBar(pct: number | undefined, width: number = BAR_WIDTH): string {
 	if (pct === undefined) return "░".repeat(width);
-	const clamped = clampPercent(pct);
+	const clamped = Math.min(100, Math.max(0, pct));
 	const filled = Math.round((clamped / 100) * width);
 	return "█".repeat(filled) + "░".repeat(width - filled);
 }
@@ -1013,14 +763,7 @@ export function formatAmount(value: number | undefined, unit: string): string {
 	return String(Math.round(value * 100) / 100);
 }
 
-/**
- * Choose the default footer template from the primary bucket's SHAPE.
- *
- * The usedPct default assumes a percentage exists. A remaining-only bucket — a
- * plain balance, or a provider that reports a balance and no cap — would render a
- * dangling percent (`███░░  % · 3h`), so that shape gets the amount instead. An
- * explicit template is never touched: the user asked for those tokens verbatim.
- */
+/** Choose the default footer template from the primary bucket's shape. */
 function defaultFooterTemplate(primary: QuotaBucket | undefined): string {
 	if (primary?.usedPct === undefined && primary?.remaining !== undefined) {
 		return "{{primary.bar}} {{primary.remaining}} left · {{primary.resetIn}} · {{primary.exhausted}}";
@@ -1034,33 +777,7 @@ function defaultFooterTemplate(primary: QuotaBucket | undefined): string {
 	return "{{primary.bar}} {{primary.usedPct}}% · {{primary.requests}} · {{primary.resetIn}} · {{primary.exhausted}}";
 }
 
-/**
- * Render the footer template for a snapshot.
- *
- * Template grammar is a closed set of tokens — no expressions, no conditionals.
- * Every token is `{{head.field}}`, where `head` is `primary` or a bucket id:
- *
- *   usedPct   bar       used        limit      remaining
- *   resetIn   resetAt   id          unit       kind
- *   exhausted unlimited
- *
- * plus any name the bucket declared in its `fields` map, which is how a pool
- * shows a provider number no metric uses — `{{primary.requests}}`,
- * `{{primary.models}}`. `{{count}}` (no head) is the number of buckets with a
- * reading.
- *
- * A token that resolves to nothing renders as an empty string rather than echoing
- * `{{...}}` at the user, and SEGMENTS ARE DROPPED WHOLE: the template is split on
- * `·` and a segment left empty is removed with its separator, so an optional
- * token can sit in the line without leaving a dangling `·`. That is why the
- * default template puts `requests` and `exhausted` in segments of their own.
- * A token wrapped in literals (`({{primary.requests}})`) does NOT vanish when it
- * is missing — the parentheses remain — so the default avoids that form even
- * though the original tokenharbor footer used it.
- *
- * Returns `undefined` when nothing renders, so the caller clears the status line
- * instead of printing an empty one.
- */
+/** Render a footer template; unresolved tokens become empty, empty `·` segments are dropped. */
 export function formatQuotaFooter(
 	snapshot: QuotaSnapshot | undefined,
 	template: string | undefined,
@@ -1136,13 +853,7 @@ export function renderToken(
 	}
 }
 
-/**
- * Render the `/keyrouter quota` table.
- *
- * One line per entry, the active one marked `▶` — the same shape `/keyrouter
- * status` uses, so the two read alike. A failed probe prints its reason rather
- * than an empty row, because "we asked and it broke" is information.
- */
+/** Render the `/keygate quota` table rows (active marker, primary reading, extras, source). */
 export function formatQuotaTable(rows: readonly QuotaRow[], now: number): string[] {
 	const lines: string[] = [];
 	const width = rows.reduce((max, row) => Math.max(max, row.name.length), 0);

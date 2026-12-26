@@ -1,72 +1,19 @@
-// =============================================================================
-// identity.ts — decide WHICH pool account a credential belongs to
-// =============================================================================
+// identity.ts — decide which pool account a credential belongs to.
 //
-// WHY THIS EXISTS
+// Attribution is a SEARCH, not an assumption: after a /login under a stale
+// `active` slot, stamping the live credential onto the wrong slot would alias
+// two accounts and orphan the other slot's refresh token.
 //
-// keyrouter writes pi's refreshed credential back into a pool slot. The original
-// implementation assumed that slot was "the active one", and that assumption is
-// wrong the moment pi's store holds a credential keyrouter did not install — for
-// instance after the user runs /login for account A while the persisted `active`
-// still names slot B.
+// Signal order (descending):
+//   1. user `identityPath` (authoritative)
+//   2. claims decoded from token fields
+//   3. known per-account fields on the credential blob
+//   4. exact refresh-token equality (least stable when tokens rotate)
+//   5. the `active` pointer, only when provably the right slot
 //
-// The consequence is silent and destructive: A's refresh is written into B, so B
-// is aliased onto A and B's own login is orphaned. B's refresh token is then
-// stale, and the next time the pool reaches B it fails with invalid_grant even
-// though nothing was wrong with it. Two of five accounts were lost this way
-// before the cause was found.
-//
-// So attribution is a SEARCH, not an assumption.
-//
-// =============================================================================
-// `identityPath` — the user's override
-// =============================================================================
-//
-// OAuth credentials do not agree on where an account's identity lives. Rather
-// than guess and hope, the user may name it:
-//
-//     "identityPath": "level1:level2"
-//
-// `level1`  a key of the credential object (`access`, `refresh`, `accountId`, or
-//           a dotted path for a nested field).
-// `level2`  a path into `level1`'s value AFTER it has been decoded. Optional:
-//           with no colon, `level1`'s own value is compared as-is, which is the
-//           "compare the refresh token and nothing else" case.
-//
-// The decoding of `level1` is automatic and best-effort, because a credential can
-// carry JSON, a JWT, a base64-wrapped blob, or nothing encoded at all:
-//
-//     "refresh"                 compare the refresh token; no decoding
-//     "access:email"            decode `access`, read its `email`
-//     "access:user.email"       decode `access`, read a nested claim
-//     "accountId:sub"           decode `accountId`, read its `sub`
-//     "projectId"               compare `projectId` directly
-//
-// Decoding is ordered JWT -> JSON -> base64-wrapped-JSON and STOPS at the first
-// form that yields structure. Two consequences worth knowing:
-//
-//   - A plain string that merely happens to be base64-decodable is NOT decoded.
-//     Most opaque tokens are base64-ish, and decoding one would produce mojibake
-//     that would then be reported as an "identity". Only a decode that produces
-//     real JSON is accepted.
-//   - JSON itself is only attempted on a value that starts with `{` or `[`, so a
-//     bare token can never be misread as JSON.
-//
-// =============================================================================
-// Signal order (descending)
-// =============================================================================
-//
-//   1. the user's `identityPath`      authoritative; beats every guess
-//   2. exact refresh-token equality   exact, works on opaque credentials
-//   3. a claim decoded from a token field
-//   4. a known per-account field on the blob
-//   5. the `active` pointer           only when provably the right slot
-//
-// 2 is tried after 3 and 4 rather than before them because a refresh token loses
-// its identity once it rotates: Cline does not rotate refresh tokens, but RFC 9700
-// providers generally do, which makes exact equality the least STABLE signal, not
-// the least reliable one.
-
+// `identityPath` is "field" or "field:claim.path". The field value is decoded
+// best-effort JWT -> JSON -> base64-wrapped JSON, accepting only decodes that
+// yield real JSON (so opaque base64-ish tokens are never misread).
 import type { KeyState, OAuthCredential } from "./types.ts";
 
 /** Where an identity value came from. Reported so a decision can be explained. */
@@ -143,41 +90,20 @@ function tryJson(text: string): unknown {
 
 function tryJwt(text: string): unknown {
 	if (text.split(".").length !== 3) return undefined;
-	try {
-		const payload = Buffer.from(text.split(".")[1] ?? "", "base64url").toString("utf-8");
-		if (!isText(payload)) return undefined;
-		const parsed = tryJson(payload);
-		return typeof parsed === "object" && parsed !== null ? parsed : undefined;
-	} catch {
-		return undefined;
-	}
+	const payload = Buffer.from(text.split(".")[1] ?? "", "base64url").toString("utf-8");
+	if (!isText(payload)) return undefined;
+	const parsed = tryJson(payload);
+	return typeof parsed === "object" && parsed !== null ? parsed : undefined;
 }
 
-/**
- * Accept a base64 payload ONLY when it decodes to JSON.
- *
- * Deliberately strict. Most opaque tokens are base64-ish, so a permissive decode
- * would turn a perfectly good token into mojibake and then report that mojibake as
- * the account's identity. Requiring real JSON on the far side means the only
- * values ever reinterpreted are ones that were genuinely encoded structure.
- */
+/** Accept a base64 payload only when it decodes to JSON (never mojibake). */
 function tryBase64Json(text: string): unknown {
-	try {
-		const decoded = Buffer.from(text, "base64url").toString("utf-8");
-		if (!isText(decoded)) return undefined;
-		return tryJson(decoded);
-	} catch {
-		return undefined;
-	}
+	const decoded = Buffer.from(text, "base64url").toString("utf-8");
+	if (!isText(decoded)) return undefined;
+	return tryJson(decoded);
 }
 
-/**
- * Peel one layer of encoding off a value.
- *
- * Non-strings are returned unchanged — a credential field that is already an
- * object needs no decoding, and one that is a number or boolean is a scalar
- * identity in its own right.
- */
+/** Peel one encoding layer; non-strings pass through unchanged. */
 export function decodeValue(value: unknown): unknown {
 	if (typeof value !== "string") return value;
 	const text = value.trim();
@@ -209,13 +135,7 @@ function normalize(value: unknown): string | undefined {
 // Resolving a path
 // -----------------------------------------------------------------------------
 
-/**
- * Check an `identityPath` for obvious malformation, at config load.
- *
- * Only structurally impossible forms are rejected here. Whether a path actually
- * resolves depends on a credential that may not exist yet, so that check happens
- * at use time and falls through with a warning.
- */
+/** Structural validation of a configured identityPath at config load. */
 export function validateIdentityPath(value: unknown): { ok: true; path: string } | { ok: false; reason: string } {
 	if (typeof value !== "string") return { ok: false, reason: "must be a string" };
 	const spec = value.trim();
@@ -226,13 +146,7 @@ export function validateIdentityPath(value: unknown): { ok: true; path: string }
 	return { ok: true, path: spec };
 }
 
-/**
- * Resolve an `identityPath` against one credential.
- *
- * Returns undefined when the path does not resolve on this credential — an
- * absent field, an opaque token with no claims, or a claim that is not there.
- * The caller reports that once and then falls through to the built-in signals.
- */
+/** Resolve a configured identityPath against one credential; undefined when absent. */
 export function resolveUserPath(credential: OAuthCredential, identityPath: string): Identity | undefined {
 	const spec = identityPath.trim();
 	if (!spec) return undefined;
@@ -274,15 +188,7 @@ function identityVia(credential: OAuthCredential, via: string): string | undefin
 // Automatic detection
 // -----------------------------------------------------------------------------
 
-/**
- * The best identity obtainable with no configuration at all.
- *
- * Decoded token fields are checked before blob fields because a claim names the
- * authentication subject directly, whereas a blob field can be a coarser or
- * shared value — a GCP `projectId`, for instance, may cover more than one login,
- * which is why an ambiguous match is treated as a distinct outcome rather than a
- * silent win.
- */
+/** Best identity obtainable with no configuration: decoded claims, then blob fields. */
 export function detectIdentity(credential: OAuthCredential): Identity | undefined {
 	for (const field of DECODED_FIELDS) {
 		const raw = credential[field];
@@ -346,14 +252,7 @@ export type Attribution =
 	| { kind: "active-fallback"; index: number; name: string | undefined }
 	| { kind: "none"; reason: string };
 
-/**
- * Decide which pool slot a live credential belongs to.
- *
- * `expectedName` is the slot the caller believes the credential came from (the
- * entry it is capturing into). It is used ONLY to validate the final fallback — it
- * never short-circuits the search, because trusting the caller's belief is the
- * original bug.
- */
+/** Decide which pool slot a live credential belongs to; expectedName only validates the fallback. */
 export function attributeCredential(args: {
 	credential: OAuthCredential;
 	states: ReadonlyArray<Pick<KeyState, "name" | "credential">>;
@@ -429,19 +328,7 @@ export function attributeCredential(args: {
 	};
 }
 
-/**
- * Refuse to overwrite a slot that holds a DIFFERENT account.
- *
- * The last line of defence. Even if attribution picks a slot, a mismatch between
- * what is already stored there and what is about to be written means one of the
- * two would be destroyed — and it is the stored one that holds an unrecoverable
- * refresh token. Refusing leaves the file consistent and makes the problem loud,
- * which is strictly better than silently aliasing two accounts.
- *
- * Only stable identifiers are compared. The refresh token is deliberately NOT
- * used: it rotates on refresh, so including it would make every legitimate write
- * look like a conflict.
- */
+/** Refuse to overwrite a slot holding a different account (stable identifiers only; refresh rotates). */
 export function checkTripwire(args: {
 	target: KeyState;
 	credential: OAuthCredential;

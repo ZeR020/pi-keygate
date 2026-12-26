@@ -1,33 +1,12 @@
-// =============================================================================
-// quota-cache.ts — what concurrent pi sessions learn about quota, shared on disk
-// =============================================================================
+// quota-cache.ts — shared on-disk quota readings across pi sessions.
 //
-// WHY: every pi process used to probe on its own, so N sessions meant N bursts
-// against the same provider bucket. A session that finds another one's reading
-// on disk can use it and ask nobody — which is the whole point of this file.
-//
-// WHERE: the credential-leases folder, named exactly like the leases (same
-// `safeName`: name-keyed, so a renamed entry starts fresh). Two files per entry:
-//
-//   <provider>.<entry>.quota-cache.json   what the last attempt learned
-//   <provider>.<entry>.quota-claim        "this process is asking right now"
-//
-// RULES, in one place:
-//   - IO ONLY, and best-effort: every call is wrapped so a broken disk costs the
-//     cache, never a probe and never a session. Nothing here throws.
-//   - NO CREDENTIALS BY CONSTRUCTION: a record holds the endpoint's ORIGIN (never
-//     the resolved URL, which may have interpolated `{{key}}`), the numbers, and
-//     timestamps. A record whose origin, provider or entry does not match what the
-//     reader expects is ignored — the endpoint was reconfigured.
-//   - A claim is the lease pattern: exclusive create, a pid payload, stale when its
-//     owner is gone or it is older than ITS OWN ttl (a probe's, not a lease's).
-//     Only the holder writes the record; a loser skips the network and reads.
-//   - Writes go to a temp file and are renamed over the record, so a reader never
-//     sees half a file. No timers: old files are pruned opportunistically.
-
+// Two files per entry in the leases dir (name-keyed via safeName; no secrets):
+//   <provider>.<entry>.quota-cache.json   last attempt / snapshot
+//   <provider>.<entry>.quota-claim        exclusive probe claim
+// IO only and best-effort; records hold the endpoint origin (never resolved URL).
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { isStale, pidAlive, readOwner, safeName } from "./lease.ts";
+import { claimFile, releaseFile, pidAlive, readOwner, safeName, type ClaimResult } from "./lease.ts";
 import { CLOCK_SKEW_MS, endpointTimeout, retryPolicy } from "./quota.ts";
 import type { QuotaConfig, QuotaSnapshot } from "./types.ts";
 
@@ -48,8 +27,7 @@ export interface QuotaCacheRecord {
 	retryAfterUntil?: number;
 }
 
-/** "unavailable" means no usable directory: the caller proceeds as if there were no claims. */
-export type ClaimResult = "acquired" | "held" | "unavailable";
+export type { ClaimResult };
 
 const RECORD_VERSION = 1;
 const RECORD_SUFFIX = ".quota-cache.json";
@@ -190,49 +168,12 @@ export class QuotaCacheStore {
 	 * "held" and reads the cache). A claim already ours is refreshed.
 	 */
 	claim(providerId: string, entry: string, ttlMs: number): ClaimResult {
-		const file = this.claimFile(providerId, entry);
-		const payload = `${this.#pid}\n`;
-		try {
-			fs.mkdirSync(this.#dir, { recursive: true, mode: 0o700 });
-		} catch {
-			return "unavailable";
-		}
-		try {
-			fs.writeFileSync(file, payload, { encoding: "utf-8", flag: "wx", mode: 0o600 });
-			return "acquired";
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") return "unavailable";
-		}
-		const owner = readOwner(file);
-		if (owner === this.#pid) {
-			try {
-				const now = new Date();
-				fs.utimesSync(file, now, now);
-			} catch {
-				// Best effort: the claim itself is intact.
-			}
-			return "acquired";
-		}
-		if (!isStale(file, owner, ttlMs)) return "held";
-		try {
-			fs.rmSync(file, { force: true });
-			fs.writeFileSync(file, payload, { encoding: "utf-8", flag: "wx", mode: 0o600 });
-			return "acquired";
-		} catch {
-			return "held";
-		}
+		return claimFile(this.claimFile(providerId, entry), ttlMs, { pid: this.#pid });
 	}
 
 	/** Release a claim this process holds. Another process's claim is never removed. */
 	release(providerId: string, entry: string): void {
-		const file = this.claimFile(providerId, entry);
-		const owner = readOwner(file);
-		if (owner !== undefined && owner !== this.#pid) return;
-		try {
-			fs.rmSync(file, { force: true });
-		} catch {
-			// Best effort: a leftover claim is reclaimed once its owner is gone.
-		}
+		releaseFile(this.claimFile(providerId, entry), { pid: this.#pid });
 	}
 
 	/**
