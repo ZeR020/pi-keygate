@@ -1,0 +1,871 @@
+#!/usr/bin/env node
+// Focused unit tests for Task 7 (commands.ts): parsing, completions, planners, handler fixes.
+
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const {
+	SUBCOMMANDS,
+	commandCompletions,
+	commandHelpText,
+	handleKeyGateCommand,
+	matchEntry,
+	parseCommandArgs,
+	planKeyAddition,
+	planOAuthAddition,
+} = await import("../commands.ts");
+const { DEFAULT_TRIGGERS } = await import("../config.ts");
+
+let checks = 0;
+let failures = 0;
+const check = (label, ok, detail) => {
+	checks += 1;
+	const pass = Boolean(ok);
+	if (!pass) failures += 1;
+	console.log(`${pass ? "PASS" : "FAIL"}  ${label}${!pass && detail !== undefined ? `  (${detail})` : ""}`);
+};
+const same = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
+const eqCase = (label, actual, expected) => {
+	check(label, same(actual, expected), `got ${JSON.stringify(actual)} want ${JSON.stringify(expected)}`);
+};
+
+// ---------------------------------------------------------------------------
+// 1. parseCommandArgs / SUBCOMMANDS
+// ---------------------------------------------------------------------------
+
+eqCase(
+	"SUBCOMMANDS lists every Task 7 subcommand in order",
+	[...SUBCOMMANDS],
+	["status", "account", "add", "import", "enable", "remove", "strategy", "triggers", "quota", "notifications", "reset", "reload", "help"],
+);
+
+const parseCases = [
+	["", "tui", [], ""],
+	["   ", "tui", [], ""],
+	["help", "help", [], "help"],
+	["--help", "help", [], "help"],
+	["status", "status", [], "status [provider]"],
+	["status fireworks", "status", ["fireworks"], "status [provider]"],
+	["account fireworks 2", "account", ["fireworks", "2"], "account <provider> [name|index]"],
+	["ADD fireworks key-2", "add", ["fireworks", "key-2"], "add <provider> [name]"],
+	["import fireworks ./keys.txt", "import", ["fireworks", "./keys.txt"], "import <provider> <filePath>"],
+	["enable fireworks --all", "enable", ["fireworks", "--all"], "enable <provider> [name|--all]"],
+	["enable fireworks key-1", "enable", ["fireworks", "key-1"], "enable <provider> [name|--all]"],
+	["remove fireworks key-1", "remove", ["fireworks", "key-1"], "remove <provider> <name|index>"],
+	["strategy fireworks round-robin", "strategy", ["fireworks", "round-robin"], "strategy <provider> [strategy]"],
+	["triggers", "triggers", [], "triggers [provider] [quota|rateLimit|authError|refreshFailed] [on|off|inherit]"],
+	["triggers fireworks rateLimit off", "triggers", ["fireworks", "rateLimit", "off"], "triggers [provider] [quota|rateLimit|authError|refreshFailed] [on|off|inherit]"],
+	["triggers global quota on", "triggers", ["global", "quota", "on"], "triggers [provider] [quota|rateLimit|authError|refreshFailed] [on|off|inherit]"],
+	["quota fireworks --all", "quota", ["fireworks", "--all"], "quota [provider] [--all]"],
+	["notifications quiet", "notifications", ["quiet"], "notifications [all|quiet|silent]"],
+	["reset", "reset", [], "reset"],
+	["reload", "reload", [], "reload"],
+	["fireworks", "status", ["fireworks"], "status [provider]"],
+	["  STATUS   fireworks  ", "status", ["fireworks"], "status [provider]"],
+];
+for (const [input, sub, args, usage] of parseCases) {
+	const parsed = parseCommandArgs(input);
+	check(
+		`parseCommandArgs(${JSON.stringify(input)})`,
+		parsed?.sub === sub && same(parsed.args, args) && parsed.usage === usage,
+		JSON.stringify(parsed),
+	);
+}
+
+// ---------------------------------------------------------------------------
+// 2. matchEntry — exact, unique case-insensitive, ambiguous refusal, ordinal
+// ---------------------------------------------------------------------------
+
+const entries = [{ name: "alpha" }, { name: "Beta" }, { name: "beta" }, { name: "Gamma" }];
+const matchCases = [
+	["exact match", "alpha", "alpha"],
+	["unique case-insensitive match", "GAMMA", "Gamma"],
+	["exact match wins over a case-insensitive sibling", "beta", "beta"],
+	["ambiguous case-insensitive match is refused", "BETA", undefined],
+	["1-based ordinal", "1", "alpha"],
+	["1-based ordinal picks the second entry", "2", "Beta"],
+	["ordinal out of range 0 is refused", "0", undefined],
+	["ordinal out of range is refused", "5", undefined],
+	["missing entry", "nope", undefined],
+	["empty label", "", undefined],
+];
+for (const [label, input, expected] of matchCases) {
+	const matched = matchEntry(entries, input);
+	check(
+		`matchEntry: ${label}`,
+		(expected === undefined ? matched === undefined : matched?.name === expected),
+		matched?.name,
+	);
+}
+
+// ---------------------------------------------------------------------------
+// 3. planKeyAddition
+// ---------------------------------------------------------------------------
+
+const keyEntries = [
+	{ name: "key-1", value: "sk-one1111" },
+	{ name: "Key-Two", value: "sk-two2222" },
+];
+const keyPlanCases = [
+	["explicit exact name updates existing", { value: "new", requestedName: "key-1", entries: keyEntries }, { kind: "update", name: "key-1" }],
+	["explicit case-insensitive name updates existing", { value: "new", requestedName: "KEY-TWO", entries: keyEntries }, { kind: "update", name: "Key-Two" }],
+	["explicit target wins over a duplicate value", { value: "sk-one1111", requestedName: "Key-Two", entries: keyEntries }, { kind: "update", name: "Key-Two" }],
+	["ambiguous explicit name is refused", { value: "new", requestedName: "DUP", entries: [{ name: "Dup", value: "a" }, { name: "dup", value: "b" }] }, { kind: "ambiguous", names: ["Dup", "dup"] }],
+	["same key under another name is a duplicate", { value: "sk-two2222", requestedName: undefined, entries: keyEntries }, { kind: "duplicate", name: "Key-Two" }],
+	["duplicate value is detected even with a fresh explicit name", { value: "sk-one1111", requestedName: "fresh", entries: keyEntries }, { kind: "duplicate", name: "key-1" }],
+	["fresh name adds", { value: "sk-fresh", requestedName: "fresh", entries: keyEntries }, { kind: "add", name: "fresh" }],
+	["default generated name", { value: "sk-fresh", requestedName: undefined, entries: keyEntries }, { kind: "add", name: "key-3" }],
+];
+const matchesShape = (actual, expected) =>
+	actual !== undefined &&
+	Object.entries(expected).every(([key, value]) => {
+		if (key === "targetName") return actual.target?.name === value;
+		return same(actual[key], value);
+	});
+for (const [label, input, expected] of keyPlanCases) {
+	const plan = planKeyAddition(input);
+	check(`planKeyAddition: ${label}`, matchesShape(plan, expected), JSON.stringify(plan));
+}
+
+// ---------------------------------------------------------------------------
+// 4. planOAuthAddition
+// ---------------------------------------------------------------------------
+
+const b64 = (obj) => Buffer.from(JSON.stringify(obj), "utf8").toString("base64url");
+const jwt = (claims) => `${b64({ alg: "RS256", typ: "JWT" })}.${b64(claims)}.signature`;
+const oauthCred = (email, overrides = {}) => ({
+	type: "oauth",
+	access: jwt({ email }),
+	refresh: `refresh-${email}`,
+	expires: 9_000_000_000_000,
+	...overrides,
+});
+const aliceCred = oauthCred("alice@example.com");
+const aliceCredSameEmail = oauthCred("alice@example.com", { refresh: "refresh-alice-new", expires: 9_000_000_000_001 });
+const bobCred = oauthCred("bob@example.com");
+const aliceAccounts = [{ name: "alice", credential: aliceCred }];
+const oauthPlanCases = [
+	[
+		"explicit exact name updates existing",
+		{ credential: bobCred, accounts: aliceAccounts, requestedName: "alice", identityPath: undefined },
+		{ kind: "update", targetName: "alice" },
+	],
+	[
+		"explicit case-insensitive name updates existing",
+		{ credential: bobCred, accounts: aliceAccounts, requestedName: "ALICE", identityPath: undefined },
+		{ kind: "update", targetName: "alice" },
+	],
+	[
+		"ambiguous explicit name is refused",
+		{
+			credential: bobCred,
+			accounts: [{ name: "Alice", credential: aliceCred }, { name: "alice", credential: aliceCred }],
+			requestedName: "ALICE",
+			identityPath: undefined,
+		},
+		{ kind: "ambiguous", names: ["Alice", "alice"] },
+	],
+	[
+		"exact credential duplicate is detected",
+		{ credential: aliceCred, accounts: aliceAccounts, requestedName: undefined, identityPath: undefined },
+		{ kind: "duplicate", name: "alice" },
+	],
+	[
+		"same identity prompts update vs add",
+		{ credential: aliceCredSameEmail, accounts: aliceAccounts, requestedName: undefined, identityPath: undefined },
+		{
+			kind: "prompt",
+			targetName: "alice",
+			updateOption: 'Update existing account "alice"',
+			addOption: "Add current login as a new account",
+			cancelOption: "Cancel",
+			addName: undefined,
+		},
+	],
+	[
+		"ambiguous identity attribution is refused",
+		{
+			credential: oauthCred("alice@example.com", { refresh: "refresh-a3" }),
+			accounts: [
+				{ name: "alice-1", credential: oauthCred("alice@example.com", { refresh: "refresh-a1" }) },
+				{ name: "alice-2", credential: oauthCred("alice@example.com", { refresh: "refresh-a2" }) },
+			],
+			requestedName: undefined,
+			identityPath: undefined,
+		},
+		{ kind: "ambiguous", names: ["alice-1", "alice-2"] },
+	],
+	[
+		"identityPath drives identity attribution",
+		{
+			credential: oauthCred("new@example.com", { accountId: "acct-1", refresh: "r-new", expires: 2 }),
+			accounts: [{ name: "slot", credential: oauthCred("old@example.com", { accountId: "acct-1", refresh: "r-old", expires: 1 }) }],
+			requestedName: undefined,
+			identityPath: "accountId",
+		},
+		{ kind: "prompt", targetName: "slot", addName: undefined },
+	],
+	[
+		"without identityPath the distinct email is a new account",
+		{
+			credential: oauthCred("new@example.com", { accountId: "acct-1", refresh: "r-new", expires: 2 }),
+			accounts: [{ name: "slot", credential: oauthCred("old@example.com", { accountId: "acct-1", refresh: "r-old", expires: 1 }) }],
+			requestedName: undefined,
+			identityPath: undefined,
+		},
+		{ kind: "add", name: undefined },
+	],
+	[
+		"new identity with explicit name adds",
+		{ credential: bobCred, accounts: aliceAccounts, requestedName: "bob", identityPath: undefined },
+		{ kind: "add", name: "bob" },
+	],
+	[
+		"new identity without a name adds unnamed",
+		{ credential: bobCred, accounts: aliceAccounts, requestedName: undefined, identityPath: undefined },
+		{ kind: "add", name: undefined },
+	],
+];
+for (const [label, input, expected] of oauthPlanCases) {
+	const plan = planOAuthAddition(input);
+	check(`planOAuthAddition: ${label}`, matchesShape(plan, expected), JSON.stringify(plan));
+}
+
+// ---------------------------------------------------------------------------
+// 5. commandCompletions
+// ---------------------------------------------------------------------------
+
+const pools = [
+	{ name: "fireworks", kind: "keys", keys: [{ name: "key-1", value: "sk-1" }, { name: "key-2", value: "sk-2" }] },
+	{ name: "openai-codex", kind: "oauth", accounts: [{ name: "alice" }, { name: "bob" }] },
+	{ name: "openai", kind: "keys", keys: [{ name: "sk-a", value: "sk-a" }], quota: { from: "headers", quotas: [] } },
+];
+const labels = (prefix) => commandCompletions(prefix, pools)?.map((item) => item.label) ?? null;
+const values = (prefix) => commandCompletions(prefix, pools)?.map((item) => item.value) ?? null;
+const hasAll = (actual, expected) => actual !== null && expected.every((item) => actual.includes(item));
+
+check("completions: empty prefix offers every subcommand", hasAll(labels(""), [...SUBCOMMANDS]));
+check("completions: subcommand prefix filters", same(labels("sta"), ["status"]), JSON.stringify(labels("sta")));
+check("completions: subcommand value echoes trailing space", same(values("sta"), ["status "]), JSON.stringify(values("sta")));
+check("completions: status offers pool names", same(labels("status "), ["fireworks", "openai-codex", "openai"]), JSON.stringify(labels("status ")));
+check("completions: status filters pools by prefix", same(labels("status fire"), ["fireworks"]), JSON.stringify(labels("status fire")));
+check("completions: completed status token stops suggesting", labels("status fireworks ") === null);
+check("completions: notifications offers levels", same(labels("notifications "), ["all", "quiet", "silent"]), JSON.stringify(labels("notifications ")));
+check("completions: notifications filters levels", same(values("notifications qu"), ["notifications quiet"]), JSON.stringify(values("notifications qu")));
+check("completions: import offers pool names", same(labels("import "), ["fireworks", "openai-codex", "openai"]), JSON.stringify(labels("import ")));
+check("completions: import second operand is a file path (no suggestions)", labels("import fireworks ") === null);
+check("completions: enable offers pool names", same(labels("enable "), ["fireworks", "openai-codex", "openai"]), JSON.stringify(labels("enable ")));
+check("completions: enable offers entries and --all", same(labels("enable fireworks "), ["key-1", "key-2", "--all"]), JSON.stringify(labels("enable fireworks ")));
+check("completions: enable filters --all", same(values("enable fireworks --"), ["enable fireworks --all"]), JSON.stringify(values("enable fireworks --")));
+check("completions: enable oauth entries", hasAll(labels("enable openai-codex "), ["alice", "bob", "--all"]));
+check("completions: account offers entries", same(labels("account fireworks "), ["key-1", "key-2"]), JSON.stringify(labels("account fireworks ")));
+check("completions: account value echoes full command", same(values("account fireworks k"), ["account fireworks key-1", "account fireworks key-2"]), JSON.stringify(values("account fireworks k")));
+check("completions: remove filters entries", same(labels("remove openai-codex a"), ["alice"]), JSON.stringify(labels("remove openai-codex a")));
+check("completions: add offers existing entries", same(labels("add fireworks key"), ["key-1", "key-2"]), JSON.stringify(labels("add fireworks key")));
+check("completions: strategy values filtered for keys pool without quota", same(labels("strategy fireworks "), ["failover", "round-robin", "random"]), JSON.stringify(labels("strategy fireworks ")));
+check("completions: strategy allows quota-first when pool has quota", same(labels("strategy openai "), ["failover", "round-robin", "random", "quota-first"]), JSON.stringify(labels("strategy openai ")));
+check("completions: strategy allows stalest-first on oauth pool", hasAll(labels("strategy openai-codex "), ["stalest-first", "random"]));
+check("completions: triggers offers global and pool names", same(labels("triggers "), ["global", "fireworks", "openai-codex", "openai"]), JSON.stringify(labels("triggers ")));
+check("completions: triggers offers trigger keys", same(labels("triggers global "), ["quota", "rateLimit", "authError", "refreshFailed"]), JSON.stringify(labels("triggers global ")));
+check("completions: triggers filters trigger keys case-insensitively", same(labels("triggers fireworks r"), ["rateLimit", "refreshFailed"]), JSON.stringify(labels("triggers fireworks r")));
+check("completions: triggers offers on/off/inherit", same(labels("triggers fireworks rateLimit "), ["on", "off", "inherit"]), JSON.stringify(labels("triggers fireworks rateLimit ")));
+check("completions: triggers filters values", same(values("triggers fireworks rateLimit o"), ["triggers fireworks rateLimit on", "triggers fireworks rateLimit off"]), JSON.stringify(values("triggers fireworks rateLimit o")));
+check("completions: completed trigger command stops suggesting", labels("triggers fireworks rateLimit on ") === null);
+check("completions: quota offers --all", same(labels("quota fireworks "), ["--all"]), JSON.stringify(labels("quota fireworks ")));
+check("completions: unknown prefix yields null", labels("bogus ") === null);
+
+// ---------------------------------------------------------------------------
+// 6. Handler fixture helpers
+// ---------------------------------------------------------------------------
+
+const root = mkdtempSync(join(tmpdir(), "kg-unit-commands-"));
+let scenarioCounter = 0;
+const makeConfig = (providers, overrides = {}) => ({
+	providers,
+	triggers: { ...DEFAULT_TRIGGERS },
+	maxRetries: 3,
+	cooldownMs: 60_000,
+	overloadedCooldownMs: 30_000,
+	leases: true,
+	notifications: "all",
+	...overrides,
+});
+const setupScenario = (config) => {
+	scenarioCounter += 1;
+	const dir = join(root, `s${scenarioCounter}`);
+	mkdirSync(join(dir, "agent"), { recursive: true });
+	const file = join(dir, "pi-keygate.json");
+	const state = join(dir, "pi-keygate-state.json");
+	const agentDir = join(dir, "agent");
+	writeFileSync(file, JSON.stringify(config, null, 2));
+	process.env.PI_KEYGATE_CONFIG = file;
+	process.env.PI_KEYGATE_STATE = state;
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	return { dir, file, state, agentDir, read: () => JSON.parse(readFileSync(file, "utf8")) };
+};
+const makeCtx = (opts = {}) => {
+	const notifications = [];
+	const stored = new Map(Object.entries(opts.stored ?? {}));
+	const providers = opts.providers ?? {};
+	const registry = {
+		runtime: {
+			credentials: {
+				async read(id) {
+					return stored.get(id);
+				},
+				async modify(id, fn) {
+					const next = await fn(stored.get(id));
+					if (next !== undefined) stored.set(id, next);
+					return next;
+				},
+			},
+		},
+		getProvider(id) {
+			return providers[id];
+		},
+		getRegisteredProviderIds() {
+			return Object.keys(providers);
+		},
+		getAll() {
+			return Object.keys(providers).map((provider) => ({ provider, id: "m" }));
+		},
+		getProviderAuthStatus(id) {
+			return opts.statuses?.[id] ?? { configured: false, source: "none" };
+		},
+	};
+	const ctx = {
+		ui: {
+			notify(message, kind) {
+				notifications.push({ message: String(message), kind: kind ?? "info" });
+			},
+			async input(title, placeholder) {
+				return typeof opts.input === "function" ? opts.input(title, placeholder) : opts.input;
+			},
+			async select(title, options) {
+				return typeof opts.select === "function" ? opts.select(title, options) : opts.select;
+			},
+			async confirm(title, message) {
+				return typeof opts.confirm === "function" ? opts.confirm(title, message) : (opts.confirm ?? false);
+			},
+			async editor() {
+				return undefined;
+			},
+			async custom() {
+				return undefined;
+			},
+			setStatus() {},
+			theme: { fg: (_color, text) => text },
+		},
+		mode: opts.mode ?? "tui",
+		hasUI: opts.hasUI ?? true,
+		cwd: opts.cwd ?? process.cwd(),
+		modelRegistry: registry,
+		model: { provider: opts.activeProvider ?? "fireworks", id: "m1" },
+	};
+	return { ctx, notifications, stored, registry };
+};
+const makeController = (opts = {}) => {
+	let config = opts.config ? structuredClone(opts.config) : undefined;
+	const runtimes = opts.runtimes ?? new Map();
+	const calls = {
+		prepare: 0,
+		reloadAll: 0,
+		resetAll: 0,
+		findPool: [],
+		pinEntry: [],
+		enableExhausted: [],
+		setStrategy: [],
+		setTrigger: [],
+		setNotifications: [],
+		addKeysBulk: [],
+		captureOAuthAccount: [],
+		removeEntry: [],
+		refreshQuota: [],
+	};
+	const reloadFromDisk = () => {
+		const file = process.env.PI_KEYGATE_CONFIG;
+		if (!file || !existsSync(file)) return;
+		try {
+			config = JSON.parse(readFileSync(file, "utf8"));
+		} catch {
+			// keep previous config on parse failure
+		}
+	};
+	const controller = {
+		async prepare(ctx) {
+			calls.prepare += 1;
+			if (opts.prepare) await opts.prepare(ctx);
+		},
+		getConfig() {
+			return config;
+		},
+		getState() {
+			return { version: 1, providers: {} };
+		},
+		getRuntimes() {
+			return runtimes;
+		},
+		isPaused() {
+			return opts.paused ?? false;
+		},
+		findPool(ctx, provider) {
+			const wanted = String(provider ?? "").trim();
+			calls.findPool.push(wanted);
+			if (opts.findPool) return opts.findPool(ctx, provider);
+			if (!config || !wanted) return undefined;
+			const pool =
+				config.providers.find((candidate) => candidate.name === wanted) ??
+				config.providers.find((candidate) => candidate.name.toLowerCase() === wanted.toLowerCase());
+			return pool ? { providerId: pool.name, pool } : undefined;
+		},
+		async reloadAll(ctx) {
+			calls.reloadAll += 1;
+			if (opts.reloadAll) return opts.reloadAll(ctx);
+			reloadFromDisk();
+		},
+		async resetAll(ctx) {
+			calls.resetAll += 1;
+			if (opts.resetAll) return opts.resetAll(ctx);
+			return { ok: true, providers: opts.resetProviders ?? config?.providers.length ?? 0 };
+		},
+		async pinEntry(ctx, provider, label) {
+			calls.pinEntry.push({ provider, label });
+			if (opts.pinEntry) return opts.pinEntry(ctx, provider, label);
+			return { ok: true, entryName: label, previousName: undefined, alreadyUsing: false, kind: "keys" };
+		},
+		async enableExhausted(ctx, provider, name) {
+			calls.enableExhausted.push({ provider, name });
+			if (opts.enableExhausted) return opts.enableExhausted(ctx, provider, name);
+			return { ok: true, cleared: opts.cleared ?? 0 };
+		},
+		async setStrategy(ctx, provider, strategy) {
+			calls.setStrategy.push({ provider, strategy });
+			if (opts.setStrategy) return opts.setStrategy(ctx, provider, strategy);
+			return { ok: true, previous: "failover", effective: strategy, warnings: [], updated: 1 };
+		},
+		async setTrigger(ctx, provider, key, value) {
+			calls.setTrigger.push({ provider, key, value });
+			if (opts.setTrigger) return opts.setTrigger(ctx, provider, key, value);
+			return { ok: true, updated: 1 };
+		},
+		async setNotifications(ctx, level) {
+			calls.setNotifications.push({ level });
+			if (opts.setNotifications) return opts.setNotifications(ctx, level);
+			return { ok: true, updated: 1 };
+		},
+		async setGlobalSetting() {
+			return { ok: true, updated: 1 };
+		},
+		async setProviderSetting() {
+			return { ok: true, updated: 1 };
+		},
+		async addKeysBulk(ctx, provider, keys) {
+			calls.addKeysBulk.push({ provider, keys });
+			if (opts.addKeysBulk) return opts.addKeysBulk(ctx, provider, keys);
+			return { ok: true, added: keys.length };
+		},
+		async captureOAuthAccount(ctx, provider, name) {
+			calls.captureOAuthAccount.push({ provider, name });
+			if (opts.captureOAuthAccount) return opts.captureOAuthAccount(ctx, provider, name);
+			return { ok: true, action: "added", name: name ?? "account", updated: 1 };
+		},
+		async removeEntry(ctx, provider, name) {
+			calls.removeEntry.push({ provider, name });
+			if (opts.removeEntry) return opts.removeEntry(ctx, provider, name);
+			return { ok: true, name, updated: 1 };
+		},
+		async refreshQuota(ctx, refreshOpts) {
+			calls.refreshQuota.push(refreshOpts);
+			if (opts.refreshQuota) return opts.refreshQuota(ctx, refreshOpts);
+		},
+		discoverProviders() {
+			return [];
+		},
+		listAllRegisteredProviders() {
+			return config?.providers.map((pool) => pool.name) ?? [];
+		},
+	};
+	return { controller, calls, getConfig: () => config };
+};
+const keyState = (name, value, extra = {}) => ({
+	name,
+	value,
+	lastStatus: "untried",
+	cooldownUntil: 0,
+	overloadedUntil: 0,
+	uses: 0,
+	failures: 0,
+	...extra,
+});
+const runtimeState = (providerId, kind, keys, extra = {}) => ({
+	providerId,
+	configName: providerId,
+	kind,
+	triggers: { ...DEFAULT_TRIGGERS },
+	rotationTriggers: [],
+	leases: true,
+	strategy: "failover",
+	quotaFooter: false,
+	keys,
+	currentIndex: 0,
+	resumeIndex: 0,
+	injecting: false,
+	pinned: false,
+	pendingContinue: false,
+	continuations: 0,
+	claimedName: undefined,
+	busy: [],
+	...extra,
+});
+
+// ---------------------------------------------------------------------------
+// 7. Bare /keygate, help, and openTui fallback
+// ---------------------------------------------------------------------------
+
+{
+	setupScenario(makeConfig([]));
+	const { ctx, notifications } = makeCtx();
+	const { controller } = makeController({ config: makeConfig([]) });
+	const tuiCalls = [];
+	const openTui = async (c, k) => {
+		tuiCalls.push({ ctx: c, controller: k });
+	};
+	await handleKeyGateCommand("", ctx, controller, openTui);
+	check("bare /keygate opens TUI when interactive and callback is provided", tuiCalls.length === 1 && tuiCalls[0].ctx === ctx && tuiCalls[0].controller === controller);
+	check("bare /keygate TUI path emits no help notification", notifications.length === 0);
+
+	const interactiveNoTui = makeCtx();
+	await handleKeyGateCommand("", interactiveNoTui.ctx, controller);
+	check(
+		"bare /keygate without openTui falls back to help",
+		interactiveNoTui.notifications.some((entry) => entry.message.includes("command help")) &&
+			interactiveNoTui.notifications.some((entry) => entry.message.includes("/keygate")),
+	);
+
+	const headless = makeCtx({ mode: "print", hasUI: false });
+	tuiCalls.length = 0;
+	await handleKeyGateCommand("", headless.ctx, controller, openTui);
+	check("bare /keygate headless stays headless (no TUI callback)", tuiCalls.length === 0);
+	check("bare /keygate headless prints help", headless.notifications.some((entry) => entry.message === commandHelpText()));
+
+	const helpWithTui = makeCtx();
+	tuiCalls.length = 0;
+	await handleKeyGateCommand("help", helpWithTui.ctx, controller, openTui);
+	await handleKeyGateCommand("--help", helpWithTui.ctx, controller, openTui);
+	check("explicit help never opens TUI", tuiCalls.length === 0);
+	check(
+		"explicit help prints commandHelpText",
+		helpWithTui.notifications.filter((entry) => entry.message === commandHelpText()).length === 2,
+	);
+}
+
+// ---------------------------------------------------------------------------
+// 8. account: ambiguity refusal and pinEntry delegation (lease-before-install)
+// ---------------------------------------------------------------------------
+
+{
+	const config = makeConfig([
+		{
+			name: "fireworks",
+			kind: "keys",
+			keys: [
+				{ name: "Alpha", value: "sk-alpha-1111" },
+				{ name: "alpha", value: "sk-alpha2-2222" },
+			],
+		},
+	]);
+	setupScenario(config);
+	const { ctx, notifications } = makeCtx();
+	const runtimes = new Map([
+		[
+			"fireworks",
+			runtimeState("fireworks", "keys", [
+				keyState("Alpha", "sk-alpha-1111"),
+				keyState("alpha", "sk-alpha2-2222"),
+			]),
+		],
+	]);
+	const { controller, calls } = makeController({ config, runtimes });
+	await handleKeyGateCommand("account fireworks ALPHA", ctx, controller);
+	check(
+		"account refuses an ambiguous case-insensitive entry name",
+		calls.pinEntry.length === 0 &&
+			notifications.some((entry) => /ambiguous/.test(entry.message) && /Alpha/.test(entry.message) && /alpha/.test(entry.message)),
+	);
+	await handleKeyGateCommand("account fireworks 2", ctx, controller);
+	check(
+		"account delegates to controller.pinEntry with the matched entry",
+		calls.pinEntry.length === 1 &&
+			calls.pinEntry[0].provider === "fireworks" &&
+			calls.pinEntry[0].label === "alpha",
+		JSON.stringify(calls.pinEntry),
+	);
+	check(
+		"account reports the switched key",
+		notifications.some((entry) => /now using key alpha/.test(entry.message)),
+	);
+}
+
+// ---------------------------------------------------------------------------
+// 9. add: keys update/add and OAuth add/update share the write/reload helper
+// ---------------------------------------------------------------------------
+
+{
+	const config = makeConfig([
+		{
+			name: "fireworks",
+			kind: "keys",
+			keys: [{ name: "key-1", value: "sk-old-1111" }],
+		},
+	]);
+	setupScenario(config);
+	const inputs = ["sk-new-2222", "sk-fresh-3333"];
+	const { ctx, notifications } = makeCtx({ input: () => inputs.shift() });
+	const { controller, calls } = makeController({ config });
+	await handleKeyGateCommand("add fireworks key-1", ctx, controller);
+	const afterUpdate = JSON.parse(readFileSync(process.env.PI_KEYGATE_CONFIG, "utf8"));
+	check(
+		"add keys: explicit name updates the existing entry",
+		afterUpdate.providers[0].keys[0].value === "sk-new-2222" && calls.reloadAll === 1,
+		JSON.stringify(afterUpdate.providers[0].keys),
+	);
+	check("add keys: update notification", notifications.some((entry) => /updated key-1 in fireworks/.test(entry.message)));
+	await handleKeyGateCommand("add fireworks", ctx, controller);
+	const afterAdd = JSON.parse(readFileSync(process.env.PI_KEYGATE_CONFIG, "utf8"));
+	check(
+		"add keys: new key is appended with generated name",
+		afterAdd.providers[0].keys.length === 2 &&
+			afterAdd.providers[0].keys[1].name === "key-2" &&
+			afterAdd.providers[0].keys[1].value === "sk-fresh-3333" &&
+			calls.reloadAll === 2,
+		JSON.stringify(afterAdd.providers[0].keys),
+	);
+	check("add keys: add notification", notifications.some((entry) => /added key-2 to fireworks/.test(entry.message)));
+	check("add keys: no stray Usage toast", !notifications.some((entry) => /Usage:/.test(entry.message)));
+}
+
+{
+	const workCred = oauthCred("work@example.com", { refresh: "r-work-1", expires: 9_000_000_000_000 });
+	const config = makeConfig([{ name: "openai-codex", kind: "oauth", accounts: [] }]);
+	setupScenario(config);
+	const ctxEnv = makeCtx({
+		providers: { "openai-codex": { id: "openai-codex", auth: { oauth: {} } } },
+		stored: { "openai-codex": workCred },
+	});
+	const { controller, calls } = makeController({ config });
+	await handleKeyGateCommand("add openai-codex work", ctxEnv.ctx, controller);
+	const afterAdd = JSON.parse(readFileSync(process.env.PI_KEYGATE_CONFIG, "utf8"));
+	check(
+		"add OAuth: new account is written and reloaded",
+		afterAdd.providers[0].accounts.length === 1 &&
+			afterAdd.providers[0].accounts[0].name === "work" &&
+			afterAdd.providers[0].accounts[0].credential.refresh === "r-work-1" &&
+			calls.reloadAll === 1,
+		JSON.stringify(afterAdd.providers[0].accounts),
+	);
+	check(
+		"add OAuth: returns cleanly without a stray Usage toast",
+		ctxEnv.notifications.some((entry) => /added work to openai-codex/.test(entry.message)) &&
+			!ctxEnv.notifications.some((entry) => /Usage:/.test(entry.message)),
+	);
+	ctxEnv.stored.set("openai-codex", { ...workCred, refresh: "r-work-2", expires: 9_000_000_000_100 });
+	await handleKeyGateCommand("add openai-codex work", ctxEnv.ctx, controller);
+	const afterUpdate = JSON.parse(readFileSync(process.env.PI_KEYGATE_CONFIG, "utf8"));
+	check(
+		"add OAuth: existing account updates through the shared helper",
+		afterUpdate.providers[0].accounts[0].credential.refresh === "r-work-2" && calls.reloadAll === 2,
+		JSON.stringify(afterUpdate.providers[0].accounts),
+	);
+	check(
+		"add OAuth: update notification",
+		ctxEnv.notifications.some((entry) => /updated work in openai-codex/.test(entry.message)) &&
+			!ctxEnv.notifications.some((entry) => /Usage:/.test(entry.message)),
+	);
+}
+
+// ---------------------------------------------------------------------------
+// 10. status: single capability warning, masked keys, exhausted reasons
+// ---------------------------------------------------------------------------
+
+{
+	const config = makeConfig([
+		{
+			name: "fireworks",
+			kind: "keys",
+			keys: [
+				{ name: "key-1", value: "sk-secret-1234" },
+				{ name: "key-2", value: "sk-secret-5678" },
+			],
+		},
+	]);
+	setupScenario(config);
+	const ctxEnv = makeCtx({
+		providers: { fireworks: { id: "fireworks", auth: { apiKey: {} } } },
+		statuses: { fireworks: { configured: true, source: "runtime", label: "runtime" } },
+	});
+	const runtimes = new Map([
+		[
+			"fireworks",
+			runtimeState("fireworks", "keys", [
+				keyState("key-1", "sk-secret-1234", { lastStatus: "ok", uses: 2 }),
+				keyState("key-2", "sk-secret-5678", {
+					lastStatus: "exhausted",
+					failures: 1,
+					exhausted: { at: 1, reason: "402 credits depleted", status: 402 },
+				}),
+			]),
+		],
+	]);
+	const capabilityWarning =
+		"🔑 keygate: this pi build does not expose runtime credential overrides to extensions — keygate is inert and provider auth is untouched.";
+	const { controller } = makeController({
+		config,
+		runtimes,
+		prepare: async (ctx) => {
+			ctx.ui.notify(capabilityWarning, "warning");
+		},
+	});
+	await handleKeyGateCommand("status", ctxEnv.ctx, controller);
+	const capabilityWarnings = ctxEnv.notifications.filter((entry) => entry.message === capabilityWarning);
+	check("status avoids duplicate capability warnings", capabilityWarnings.length === 1, String(capabilityWarnings.length));
+	const statusNote = ctxEnv.notifications.find((entry) => entry.message.includes("active ("));
+	const text = statusNote?.message ?? "";
+	check(
+		"status prints masked API keys",
+		text.includes("••••1234") && text.includes("••••5678") && !text.includes("sk-secret-1234") && !text.includes("sk-secret-5678"),
+		text,
+	);
+	check("status prints exhausted reason", text.includes("exhausted (402 credits depleted)"), text);
+	check("status shows active pool metadata", text.includes("fireworks (keys, active: key-1"), text);
+}
+
+// ---------------------------------------------------------------------------
+// 11. import / enable / triggers / strategy / notifications / reset / reload
+// ---------------------------------------------------------------------------
+
+{
+	const config = makeConfig([{ name: "fireworks", kind: "keys", keys: [{ name: "existing", value: "sk-existing-1" }] }]);
+	const scenario = setupScenario(config);
+	const keysFile = join(scenario.dir, "keys.txt");
+	writeFileSync(
+		keysFile,
+		["# imported keys", "key-1=sk-imported-1111", "sk-imported-2222", "sk-imported-1111", "short"].join("\n"),
+	);
+	const { ctx, notifications } = makeCtx();
+	const { controller, calls } = makeController({ config });
+	await handleKeyGateCommand(`import fireworks ${keysFile}`, ctx, controller);
+	const bulk = calls.addKeysBulk[0];
+	check(
+		"import forwards parsed keys to controller.addKeysBulk",
+		calls.addKeysBulk.length === 1 &&
+			bulk.provider === "fireworks" &&
+			same(bulk.keys.map((entry) => entry.value), ["sk-imported-1111", "sk-imported-2222"]) &&
+			same(bulk.keys.map((entry) => entry.name), ["key-1", "key-2"]),
+		JSON.stringify(bulk),
+	);
+	check(
+		"import reports added, duplicate, and invalid counts",
+		notifications.some((entry) => /imported 2/.test(entry.message)) &&
+			notifications.some((entry) => /1 duplicate/.test(entry.message)) &&
+			notifications.some((entry) => /1 invalid/.test(entry.message)),
+	);
+
+	const enableEnv = makeCtx();
+	const { controller: enableController, calls: enableCalls } = makeController({ config, cleared: 2 });
+	await handleKeyGateCommand("enable fireworks --all", enableEnv.ctx, enableController);
+	await handleKeyGateCommand("enable fireworks key-2", enableEnv.ctx, enableController);
+	check(
+		"enable --all passes undefined and a named enable passes the name",
+		enableCalls.enableExhausted.length === 2 &&
+			enableCalls.enableExhausted[0].provider === "fireworks" &&
+			enableCalls.enableExhausted[0].name === undefined &&
+			enableCalls.enableExhausted[1].name === "key-2",
+		JSON.stringify(enableCalls.enableExhausted),
+	);
+	check("enable reports cleared count", enableEnv.notifications.some((entry) => /cleared 2/.test(entry.message)));
+
+	const triggerEnv = makeCtx();
+	const { controller: triggerController, calls: triggerCalls } = makeController({ config });
+	await handleKeyGateCommand("triggers fireworks rateLimit off", triggerEnv.ctx, triggerController);
+	await handleKeyGateCommand("triggers global quota inherit", triggerEnv.ctx, triggerController);
+	check(
+		"triggers forwards provider, canonical key, and boolean/undefined values",
+		triggerCalls.setTrigger.length === 2 &&
+			same(triggerCalls.setTrigger[0], { provider: "fireworks", key: "rateLimit", value: false }) &&
+			triggerCalls.setTrigger[1].provider === "global" &&
+			triggerCalls.setTrigger[1].key === "quota" &&
+			triggerCalls.setTrigger[1].value === undefined,
+		JSON.stringify(triggerCalls.setTrigger),
+	);
+	check(
+		"triggers reports the applied setting",
+		triggerEnv.notifications.some((entry) => /fireworks trigger rateLimit: off/.test(entry.message)) &&
+			triggerEnv.notifications.some((entry) => /global trigger quota: inherit/.test(entry.message)),
+	);
+	await handleKeyGateCommand("triggers fireworks nope on", triggerEnv.ctx, triggerController);
+	check(
+		"triggers rejects an unknown trigger key without calling the controller",
+		triggerCalls.setTrigger.length === 2 &&
+			triggerEnv.notifications.some((entry) => /not a trigger/.test(entry.message)),
+	);
+
+	const miscEnv = makeCtx();
+	const { controller: miscController, calls: miscCalls } = makeController({ config });
+	await handleKeyGateCommand("strategy fireworks round-robin", miscEnv.ctx, miscController);
+	await handleKeyGateCommand("notifications quiet", miscEnv.ctx, miscController);
+	await handleKeyGateCommand("reset", miscEnv.ctx, miscController);
+	await handleKeyGateCommand("reload", miscEnv.ctx, miscController);
+	check(
+		"strategy forwards to controller.setStrategy",
+		miscCalls.setStrategy.length === 1 &&
+			miscCalls.setStrategy[0].provider === "fireworks" &&
+			miscCalls.setStrategy[0].strategy === "round-robin" &&
+			miscEnv.notifications.some((entry) => /round-robin/.test(entry.message)),
+	);
+	check(
+		"notifications forwards to controller.setNotifications",
+		miscCalls.setNotifications.length === 1 &&
+			miscCalls.setNotifications[0].level === "quiet" &&
+			miscEnv.notifications.some((entry) => /notification level: quiet/.test(entry.message)),
+	);
+	check(
+		"reset and reload delegate to controller",
+		miscCalls.resetAll === 1 &&
+			miscCalls.reloadAll === 1 &&
+			miscEnv.notifications.some((entry) => /overrides cleared/.test(entry.message)) &&
+			miscEnv.notifications.some((entry) => /reloaded/.test(entry.message)),
+	);
+
+	const quotaConfig = makeConfig([{ name: "fireworks", kind: "keys", keys: [{ name: "key-1", value: "sk-1111" }] }]);
+	setupScenario(quotaConfig);
+	const quotaEnv = makeCtx();
+	const snapshot = {
+		buckets: [{ id: "credits", kind: "balance", unit: "usd", remaining: 12.5, source: "headers" }],
+		primary: "credits",
+		source: "headers",
+		fetchedAt: Date.now(),
+	};
+	const quotaRuntime = runtimeState(
+		"fireworks",
+		"keys",
+		[keyState("key-1", "sk-1111", { quota: snapshot })],
+		{ quota: { from: "headers", quotas: [{ id: "credits", kind: "balance", unit: "usd", remaining: "x" }] } },
+	);
+	const { controller: quotaController, calls: quotaCalls } = makeController({
+		config: quotaConfig,
+		runtimes: new Map([["fireworks", quotaRuntime]]),
+	});
+	await handleKeyGateCommand("quota fireworks --all", quotaEnv.ctx, quotaController);
+	check(
+		"quota --all requests a forced all-entry refresh and prints readings",
+		quotaCalls.refreshQuota.length === 1 &&
+			quotaCalls.refreshQuota[0]?.force === true &&
+			quotaCalls.refreshQuota[0]?.all === true &&
+			quotaEnv.notifications.some((entry) => /quota/.test(entry.message) && /12\.50/.test(entry.message)),
+		JSON.stringify(quotaCalls.refreshQuota),
+	);
+}
+
+console.log(`\n${checks - failures}/${checks} checks passed`);
+if (failures > 0) process.exit(1);
