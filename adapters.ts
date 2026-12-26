@@ -1,0 +1,281 @@
+// Provider adapter registry and trigger-gated error classification.
+import type {
+	ErrorAction,
+	ErrorClassification,
+	PoolKind,
+	ProviderAdapter,
+	RotationTriggerReason,
+	TriggerPolicy,
+} from "./types.ts";
+
+interface ClassifiedError {
+	action: ErrorAction;
+	status: number;
+	reason: string;
+	cooldownMs?: number;
+	persistentExhaust: boolean;
+}
+
+const OVERLOADED_RE = /\boverloaded\b|\b529\b/i;
+const REFRESH_FAILED_RE = /OAuth refresh failed|token refresh failed|OAuth token request failed|re-?authenticate|invalid_grant|token has been revoked|refresh token/i;
+const BILLING_DEPLETED_RE = /insufficient_quota|insufficient_credits|credit_balance_exhausted|available balance|out of budget|insufficient budget|payment required|billing/i;
+const OAUTH_USAGE_LIMIT_RE = /quota exceeded|usage limit/i;
+const RATE_LIMITED_RE = /\b429\b|rate.?limit|too many requests/i;
+const UNAUTHORIZED_RE = /\b40[13]\b|unauthorized|forbidden|invalid_api_key/i;
+const STATUS_RE = /\b(400|401|402|403|404|408|409|412|413|422|429|500|502|503|504|529)\b/;
+
+const NW_IGNORE_RE = /economic_hold_exceeded|X-Economic-Hold-Exceeded\s*:\s*true|reserved by in-flight requests|session allowance exhausted|exceeds request allowance/i;
+const NW_QUOTA_RE = /credit_balance_exhausted|insufficient budget|api key allowance reached|payment required/i;
+const FW_SUSPENDED_RE = /Account (?:\S+ )?is suspended/i;
+const CODEX_USAGE_LIMIT_RE = /usage_limit_reached|spend_limit_reached|usage_not_included|credit_balance_exhausted|organization_usage_limit_exceeded|You have hit your ChatGPT usage limit/i;
+const OPENAI_SUBSCRIPTION_LIMIT_RE = /subscription_sharing_(?:workplace_individual_)?usage_limit_exceeded/i;
+const OPENAI_INSUFFICIENT_QUOTA_RE = /insufficient_quota|exceeded your current quota/i;
+
+const parseStatus = (msg: string): number => {
+	const match = msg.match(STATUS_RE);
+	return match ? Number(match[1]) : 0;
+};
+
+const makeResult = (
+	action: ErrorAction,
+	status: number,
+	reason: string,
+	poolKind: PoolKind,
+	cooldownMs?: number,
+): ClassifiedError => ({
+	action,
+	status,
+	reason,
+	...(cooldownMs !== undefined ? { cooldownMs } : {}),
+	persistentExhaust: action === "quota" && poolKind === "keys",
+});
+
+const parseCodexCooldown = (msg: string): number | undefined => {
+	const now = Date.now();
+	let cooldown: number | undefined;
+	const bump = (candidate: number | undefined) => {
+		if (candidate !== undefined && Number.isFinite(candidate) && candidate > 0) {
+			cooldown = cooldown === undefined ? candidate : Math.max(cooldown, candidate);
+		}
+	};
+
+	const resetsAt = msg.match(/resets_at"?\s*[:=]\s*"?([^",}\s]+)/i);
+	if (resetsAt?.[1]) {
+		const raw = resetsAt[1];
+		if (/^\d+$/.test(raw)) {
+			const value = Number(raw);
+			bump((raw.length >= 13 || value > 1e12 ? value : value * 1000) - now);
+		} else {
+			const parsed = Date.parse(raw);
+			if (Number.isFinite(parsed)) bump(parsed - now);
+		}
+	}
+
+	const resetsIn = msg.match(/resets_in_seconds"?\s*[:=]\s*"?(\d+(?:\.\d+)?)/i);
+	if (resetsIn?.[1]) bump(Number(resetsIn[1]) * 1000);
+
+	const retry = msg.match(/Try again in\s*~?\s*(\d+(?:\.\d+)?)\s*(milliseconds?|ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\b/i);
+	if (retry?.[1] && retry[2]) {
+		const unit = retry[2].toLowerCase();
+		const unitMs =
+			unit.startsWith("ms") || unit.startsWith("milli")
+				? 1
+				: unit.startsWith("h")
+					? 3_600_000
+					: unit.startsWith("m")
+						? 60_000
+						: 1_000;
+		bump(Number(retry[1]) * unitMs);
+	}
+	return cooldown;
+};
+
+const RIVER: ProviderAdapter = {
+	id: "river",
+	allowKeysOverStoredOAuth: true,
+	classifyError(msg, poolKind) {
+		const status = parseStatus(msg);
+		if (status === 402) return makeResult("quota", 402, "402 credits depleted", poolKind);
+		if (status === 429 || status === 503) return makeResult("rate-limited", status, `${status} rate limited`, poolKind);
+		if (status === 401 || status === 403) return makeResult("unauthorized", status, `${status} unauthorized`, poolKind);
+		return undefined;
+	},
+};
+
+const NEURALWATT: ProviderAdapter = {
+	id: "neuralwatt",
+	classifyError(msg, poolKind) {
+		const status = parseStatus(msg);
+		if (status === 429 || status === 503) return makeResult("rate-limited", status, `${status} rate limited`, poolKind);
+		if (status === 401 || status === 403) return makeResult("unauthorized", status, `${status} unauthorized`, poolKind);
+		// 429 always wins above; holds and session/request caps are temporary, not dead keys.
+		if (status === 402) {
+			if (NW_IGNORE_RE.test(msg)) return makeResult("ignore", 402, "temporary hold or scoped allowance", poolKind);
+			return makeResult("quota", 402, "402 credit balance exhausted", poolKind);
+		}
+		if (NW_IGNORE_RE.test(msg)) return makeResult("ignore", status, "temporary hold or scoped allowance", poolKind);
+		if (NW_QUOTA_RE.test(msg)) return makeResult("quota", status || 402, "credit balance exhausted", poolKind);
+		return undefined;
+	},
+};
+
+const FIREWORKS: ProviderAdapter = {
+	id: "fireworks",
+	classifyError(msg, poolKind) {
+		const status = parseStatus(msg);
+		if (status === 402) return makeResult("quota", 402, "402 credits depleted", poolKind);
+		if (status === 412) {
+			if (FW_SUSPENDED_RE.test(msg)) return makeResult("quota", 412, "412 account suspended", poolKind);
+			return makeResult("ignore", 412, "ignored 412 precondition", poolKind);
+		}
+		if (status === 429 || status === 503) return makeResult("rate-limited", status, `${status} rate limited`, poolKind);
+		if (status === 401 || status === 403) return makeResult("unauthorized", status, `${status} unauthorized`, poolKind);
+		return undefined;
+	},
+};
+
+const OPENAI_CODEX: ProviderAdapter = {
+	id: "openai-codex",
+	classifyError(msg, poolKind) {
+		const status = parseStatus(msg);
+		if (CODEX_USAGE_LIMIT_RE.test(msg)) {
+			return makeResult("quota", status || 429, "ChatGPT usage limit reached", poolKind, parseCodexCooldown(msg));
+		}
+		if (status === 429) return makeResult("rate-limited", 429, "429 rate limited", poolKind);
+		if (status === 401 || status === 403) return makeResult("unauthorized", status, `${status} unauthorized`, poolKind);
+		if (/rate_limit_exceeded/i.test(msg)) return makeResult("rate-limited", status || 429, "rate limited", poolKind);
+		return undefined;
+	},
+};
+
+const OPENAI: ProviderAdapter = {
+	id: "openai",
+	classifyError(msg, poolKind) {
+		const status = parseStatus(msg);
+		if (status === 429) {
+			if (OPENAI_SUBSCRIPTION_LIMIT_RE.test(msg)) {
+				return makeResult("quota", 429, "ChatGPT subscription usage limit reached", poolKind);
+			}
+			if (OPENAI_INSUFFICIENT_QUOTA_RE.test(msg)) return makeResult("quota", 429, "429 insufficient quota", poolKind);
+			return makeResult("rate-limited", 429, "429 rate limited", poolKind);
+		}
+		if (OPENAI_SUBSCRIPTION_LIMIT_RE.test(msg)) {
+			return makeResult("quota", status || 429, "ChatGPT subscription usage limit reached", poolKind);
+		}
+		if (OPENAI_INSUFFICIENT_QUOTA_RE.test(msg)) {
+			return makeResult("quota", status || 429, "insufficient quota", poolKind);
+		}
+		if (status === 401 || status === 403) return makeResult("unauthorized", status, `${status} unauthorized`, poolKind);
+		return undefined;
+	},
+};
+
+const ADAPTERS: readonly ProviderAdapter[] = [RIVER, NEURALWATT, FIREWORKS, OPENAI_CODEX, OPENAI];
+const ADAPTER_BY_ID = new Map<string, ProviderAdapter>();
+for (const adapter of ADAPTERS) {
+	ADAPTER_BY_ID.set(adapter.id.toLowerCase(), adapter);
+	for (const alias of adapter.aliases ?? []) ADAPTER_BY_ID.set(alias.toLowerCase(), adapter);
+}
+
+export function getProviderAdapter(providerId: string): ProviderAdapter | undefined {
+	if (!providerId) return undefined;
+	return ADAPTER_BY_ID.get(providerId.trim().toLowerCase());
+}
+
+export function shouldAllowKeysOverStoredOAuth(providerId: string, takeoverOAuth: boolean): boolean {
+	return takeoverOAuth === true || getProviderAdapter(providerId)?.allowKeysOverStoredOAuth === true;
+}
+
+const TRIGGER_FIELD: Partial<Record<ErrorAction, keyof TriggerPolicy>> = {
+	quota: "quota",
+	"rate-limited": "rateLimit",
+	unauthorized: "authError",
+	"refresh-failed": "refreshFailed",
+};
+
+const normalize = (classification: ErrorClassification, poolKind: PoolKind): ClassifiedError => ({
+	action: classification.action,
+	status: classification.status,
+	reason: classification.reason ?? classification.action,
+	...(classification.cooldownMs !== undefined ? { cooldownMs: classification.cooldownMs } : {}),
+	persistentExhaust: classification.action === "quota" && poolKind === "keys",
+});
+
+const gate = (classification: ClassifiedError, triggers: TriggerPolicy): ClassifiedError => {
+	const field = TRIGGER_FIELD[classification.action];
+	if (!field || triggers[field]) return classification;
+	return { ...classification, action: "ignore", persistentExhaust: false };
+};
+
+const customResult = (reason: RotationTriggerReason, msg: string, poolKind: PoolKind): ClassifiedError => {
+	const parsed = parseStatus(msg);
+	const status =
+		reason === "rate-limited"
+			? 429
+			: reason === "unauthorized"
+				? parsed === 401 || /\b401\b/.test(msg)
+					? 401
+					: 403
+				: parsed || 402;
+	return makeResult(reason, status, `custom trigger matched (${reason})`, poolKind);
+};
+
+export function classifyProviderError(args: {
+	providerId: string;
+	poolKind: PoolKind;
+	errorMessage: string;
+	triggers: TriggerPolicy;
+	customTriggers?: ReadonlyArray<{ reason: RotationTriggerReason; pattern: RegExp }>;
+}): {
+	action: ErrorAction;
+	status: number;
+	reason: string;
+	cooldownMs?: number;
+	persistentExhaust: boolean;
+} {
+	const { providerId, poolKind, triggers, customTriggers } = args;
+	const msg = args.errorMessage ?? "";
+	const status = parseStatus(msg);
+
+	if (OVERLOADED_RE.test(msg)) {
+		return makeResult("overloaded", status || 529, "provider overloaded", poolKind);
+	}
+	if (poolKind === "oauth" && REFRESH_FAILED_RE.test(msg)) {
+		return gate(makeResult("refresh-failed", status === 401 ? 401 : 403, "OAuth refresh failed", poolKind), triggers);
+	}
+
+	const providerResult = getProviderAdapter(providerId)?.classifyError(msg, poolKind);
+	let ignoredProvider: ClassifiedError | undefined;
+	if (providerResult) {
+		const normalized = normalize(providerResult, poolKind);
+		if (normalized.action !== "ignore") return gate(normalized, triggers);
+		ignoredProvider = normalized;
+	}
+
+	const custom = customTriggers?.find((trigger) => {
+		const pattern = trigger.pattern;
+		if (pattern.global || pattern.sticky) pattern.lastIndex = 0;
+		return pattern.test(msg);
+	});
+	if (custom) return customResult(custom.reason, msg, poolKind);
+	if (ignoredProvider) return ignoredProvider;
+
+	// Generic split: billing depletion is persistent; broad quota/usage wording is not on 429 keys.
+	if (BILLING_DEPLETED_RE.test(msg) || status === 402) {
+		return gate(makeResult("quota", status || 402, "billing depleted", poolKind), triggers);
+	}
+	if (OAUTH_USAGE_LIMIT_RE.test(msg)) {
+		if (poolKind === "oauth") {
+			return gate(makeResult("quota", status || 429, "usage limit reached", poolKind), triggers);
+		}
+		if (status === 429) return gate(makeResult("rate-limited", 429, "429 rate limited", poolKind), triggers);
+	}
+	if (status === 429 || RATE_LIMITED_RE.test(msg)) {
+		return gate(makeResult("rate-limited", status || 429, "rate limited", poolKind), triggers);
+	}
+	if (status === 401 || status === 403 || UNAUTHORIZED_RE.test(msg)) {
+		const authStatus = status === 401 || /\b401\b/.test(msg) ? 401 : 403;
+		return gate(makeResult("unauthorized", authStatus, `${authStatus} unauthorized`, poolKind), triggers);
+	}
+	return makeResult("ignore", status, "unrecognized error", poolKind);
+}
