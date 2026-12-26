@@ -18,15 +18,6 @@
     "isolatedModules": true
   },
   "include": [
-    "index.ts",
-    "types.ts",
-    "config.ts",
-    "rotation.ts",
-    "notification.ts",
-    "oauth.ts",
-    "identity.ts",
-    "quota.ts",
-    "quota-probe.ts",
-    "quota-cache.ts"
+    "*.ts"
   ]
 }

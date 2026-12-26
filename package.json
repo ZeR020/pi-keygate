@@ -1,7 +1,7 @@
 {
-  "name": "@jeryjs/pi-keyrouter",
-  "version": "1.13.4",
-  "description": "Credential pools for pi. Automatically rotate api keys and oauth credentials for built-in providers on 429 failovers in pi-coding-agent. No custom providers, no fetch hacks.",
+  "name": "pi-keygate",
+  "version": "0.1.0",
+  "description": "Unified credential router for pi. Native API-key and OAuth pools with configurable credit-exhaustion and rate-limit failover, provider adapters, and tabbed TUI. No custom providers, no fetch hacks.",
   "keywords": [
     "pi",
     "pi-package",
@@ -19,23 +19,29 @@
     "oauth",
     "oauth2",
     "provider-agnostic",
-    "rate-limit",
+    "credit-exhaustion",
     "rate-limiting",
-    "rotation",
-    "workarounds"
+    "rotation"
   ],
-  "homepage": "https://github.com/jeryjs/pi-monorepo/tree/main/packages/pi-keyrouter#readme",
+  "homepage": "https://github.com/ZeR020/pi-keygate#readme",
   "bugs": {
-    "url": "https://github.com/jeryjs/pi-monorepo/issues"
+    "url": "https://github.com/ZeR020/pi-keygate/issues"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/jeryjs/pi-monorepo.git",
-    "directory": "packages/pi-keyrouter"
+    "url": "git+https://github.com/ZeR020/pi-keygate.git"
   },
   "license": "MIT",
-  "author": "jeryjs (https://github.com/jeryjs)",
+  "author": "ZeR020 (https://github.com/ZeR020)",
   "contributors": [
+    {
+      "name": "jeryjs",
+      "url": "https://github.com/jeryjs"
+    },
+    {
+      "name": "prevmaintainer",
+      "url": "https://github.com/prevmaintainer"
+    },
     {
       "name": "lowern1ght",
       "url": "https://github.com/lowern1ght"
@@ -49,21 +55,25 @@
   },
   "files": [
     "README.md",
+    "LICENSE",
     "docs",
-    "!docs/HANDOFF-*",
     "schema.json",
     "CHANGELOG.md",
     "index.ts",
-    "config.ts",
-    "lease.ts",
-    "oauth.ts",
-    "rotation.ts",
-    "notification.ts",
     "types.ts",
+    "config.ts",
+    "state.ts",
+    "adapters.ts",
+    "rotation.ts",
+    "oauth.ts",
     "identity.ts",
+    "lease.ts",
+    "notification.ts",
     "quota.ts",
     "quota-probe.ts",
-    "quota-cache.ts"
+    "quota-cache.ts",
+    "commands.ts",
+    "tui.ts"
   ],
   "scripts": {
     "test": "node test/fake-openai-server.mjs --selftest && node test/unit-oauth.mjs && node test/unit-identity.mjs && node test/unit-quota.mjs && node test/run.mjs",
