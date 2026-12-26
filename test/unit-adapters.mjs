@@ -1,0 +1,504 @@
+#!/usr/bin/env node
+// unit-adapters.mjs — provider adapter rules and trigger-gated error classification.
+// Run: node test/unit-adapters.mjs
+
+const { getProviderAdapter, classifyProviderError, shouldAllowKeysOverStoredOAuth } = await import("../adapters.ts");
+
+let checks = 0;
+let failures = 0;
+const check = (label, ok, detail) => {
+	checks += 1;
+	if (ok) {
+		console.log(`PASS  ${label}`);
+	} else {
+		failures += 1;
+		console.log(`FAIL  ${label}${detail ? `  (${detail})` : ""}`);
+	}
+};
+
+const ALL_ON = { quota: true, rateLimit: true, authError: true, refreshFailed: true };
+const ALL_OFF = { quota: false, rateLimit: false, authError: false, refreshFailed: false };
+const MINUTE = 60_000;
+
+const classify = (providerId, poolKind, errorMessage, triggers = ALL_ON, customTriggers) =>
+	classifyProviderError({ providerId, poolKind, errorMessage, triggers, customTriggers });
+
+const is = (label, result, expected) => {
+	const ok =
+		result !== undefined &&
+		Object.entries(expected).every(([key, want]) =>
+			typeof want === "function" ? want(result[key]) : result[key] === want,
+		);
+	check(label, ok, result === undefined ? "undefined" : JSON.stringify(result));
+};
+
+// --- registry & keys-over-stored-OAuth policy
+is("registry: river adapter found", getProviderAdapter("river"), { id: "river", allowKeysOverStoredOAuth: true });
+is("registry: lookup is case-insensitive", getProviderAdapter("NEURALWATT"), { id: "neuralwatt" });
+is("registry: lookup covers fireworks", getProviderAdapter("FireWorks"), { id: "fireworks" });
+is("registry: lookup covers openai-codex", getProviderAdapter("OpenAI-Codex"), { id: "openai-codex" });
+is("registry: lookup covers openai", getProviderAdapter("OpenAI"), { id: "openai" });
+check("registry: unknown provider has no adapter", getProviderAdapter("gemini") === undefined);
+check("registry: empty provider has no adapter", getProviderAdapter("") === undefined);
+check("policy: river allows keys over stored pseudo-OAuth", shouldAllowKeysOverStoredOAuth("river", false) === true);
+check("policy: river lookup is case-insensitive", shouldAllowKeysOverStoredOAuth("RIVER", false) === true);
+check("policy: fireworks does not bypass stored OAuth by default", shouldAllowKeysOverStoredOAuth("fireworks", false) === false);
+check("policy: unknown provider does not bypass stored OAuth by default", shouldAllowKeysOverStoredOAuth("gemini", false) === false);
+check("policy: takeoverOAuth=true always allows keys", shouldAllowKeysOverStoredOAuth("gemini", true) === true);
+
+// --- river
+is("river: 402 is quota (persistent on keys)", classify("river", "keys", "402 Payment Required"), {
+	action: "quota",
+	status: 402,
+	persistentExhaust: true,
+});
+is("river: 402 on oauth pool is non-persistent quota", classify("river", "oauth", "402 Payment Required"), {
+	action: "quota",
+	status: 402,
+	persistentExhaust: false,
+});
+is("river: 429 is rate-limited", classify("river", "keys", "429 Too Many Requests"), {
+	action: "rate-limited",
+	status: 429,
+	persistentExhaust: false,
+});
+is("river: 503 is rate-limited", classify("river", "keys", "503 Service Unavailable"), {
+	action: "rate-limited",
+	status: 503,
+	persistentExhaust: false,
+});
+is("river: 401 is unauthorized", classify("river", "keys", "401 Unauthorized"), {
+	action: "unauthorized",
+	status: 401,
+	persistentExhaust: false,
+});
+is("river: 403 is unauthorized", classify("river", "keys", "403 Forbidden"), {
+	action: "unauthorized",
+	status: 403,
+	persistentExhaust: false,
+});
+
+// --- neuralwatt
+is("neuralwatt: 402 credit_balance_exhausted is quota", classify("neuralwatt", "keys", "402 credit_balance_exhausted"), {
+	action: "quota",
+	status: 402,
+	persistentExhaust: true,
+});
+is("neuralwatt: 402 Insufficient budget is quota", classify("neuralwatt", "keys", "402 Insufficient budget"), {
+	action: "quota",
+	status: 402,
+	persistentExhaust: true,
+});
+is("neuralwatt: 402 API key allowance reached is quota", classify("neuralwatt", "keys", "402 API key allowance reached"), {
+	action: "quota",
+	status: 402,
+	persistentExhaust: true,
+});
+is("neuralwatt: other 402 payment required is quota", classify("neuralwatt", "keys", "402 Payment Required"), {
+	action: "quota",
+	status: 402,
+	persistentExhaust: true,
+});
+is("neuralwatt: 402 economic_hold_exceeded is ignored", classify("neuralwatt", "keys", "402 economic_hold_exceeded"), {
+	action: "ignore",
+	status: 402,
+	persistentExhaust: false,
+});
+is(
+	"neuralwatt: 402 X-Economic-Hold-Exceeded header text is ignored",
+	classify("neuralwatt", "keys", "402 Payment Required X-Economic-Hold-Exceeded: true"),
+	{ action: "ignore", status: 402, persistentExhaust: false },
+);
+is("neuralwatt: 402 reserved by in-flight requests is ignored", classify("neuralwatt", "keys", "402 budget reserved by in-flight requests"), {
+	action: "ignore",
+	status: 402,
+	persistentExhaust: false,
+});
+is("neuralwatt: 402 Session allowance exhausted is ignored", classify("neuralwatt", "keys", "402 Session allowance exhausted"), {
+	action: "ignore",
+	status: 402,
+	persistentExhaust: false,
+});
+is("neuralwatt: 402 exceeds request allowance is ignored", classify("neuralwatt", "keys", "402 request exceeds request allowance"), {
+	action: "ignore",
+	status: 402,
+	persistentExhaust: false,
+});
+is("neuralwatt: 429 concurrent_budget_exceeded is rate-limited", classify("neuralwatt", "keys", "429 concurrent_budget_exceeded"), {
+	action: "rate-limited",
+	status: 429,
+	persistentExhaust: false,
+});
+is("neuralwatt: 429 mentioning quota/budget is rate-limited, never quota", classify("neuralwatt", "keys", "429 budget quota exceeded"), {
+	action: "rate-limited",
+	status: 429,
+	persistentExhaust: false,
+});
+is("neuralwatt: 429 budget text is rate-limited", classify("neuralwatt", "keys", "429 budget_exceeded"), {
+	action: "rate-limited",
+	status: 429,
+	persistentExhaust: false,
+});
+is("neuralwatt: 503 is rate-limited", classify("neuralwatt", "keys", "503 Service Unavailable"), {
+	action: "rate-limited",
+	status: 503,
+	persistentExhaust: false,
+});
+is("neuralwatt: 401 invalid_api_key is unauthorized", classify("neuralwatt", "keys", "401 invalid_api_key"), {
+	action: "unauthorized",
+	status: 401,
+	persistentExhaust: false,
+});
+is("neuralwatt: 403 forbidden is unauthorized", classify("neuralwatt", "keys", "403 forbidden"), {
+	action: "unauthorized",
+	status: 403,
+	persistentExhaust: false,
+});
+
+// --- fireworks
+is("fireworks: 402 is quota (persistent on keys)", classify("fireworks", "keys", "402 Payment Required"), {
+	action: "quota",
+	status: 402,
+	persistentExhaust: true,
+});
+is(
+	"fireworks: 402 JSON error envelope is quota",
+	classify("fireworks", "keys", '402 {"error":{"code":"payment_required","message":"Payment Required"}}'),
+	{ action: "quota", status: 402, persistentExhaust: true },
+);
+is(
+	"fireworks: 412 Account suspended is quota",
+	classify("fireworks", "keys", "412 Account foo is suspended, possibly due to reaching the monthly spending limit"),
+	{ action: "quota", status: 412, persistentExhaust: true },
+);
+is("fireworks: 412 Account is suspended is quota", classify("fireworks", "keys", "412 Account is suspended"), {
+	action: "quota",
+	status: 412,
+	persistentExhaust: true,
+});
+is("fireworks: other 412 (LoRA load failure) is ignored", classify("fireworks", "keys", "412 LoRA adapter failed to load"), {
+	action: "ignore",
+	status: 412,
+	persistentExhaust: false,
+});
+is("fireworks: other 412 is ignored", classify("fireworks", "keys", "412 Precondition Failed: model not ready"), {
+	action: "ignore",
+	status: 412,
+	persistentExhaust: false,
+});
+is("fireworks: 429 quota_exceeded insufficient credits is rate-limited", classify("fireworks", "keys", "429 quota_exceeded insufficient credits"), {
+	action: "rate-limited",
+	status: 429,
+	persistentExhaust: false,
+});
+is("fireworks: 503 is rate-limited", classify("fireworks", "keys", "503 Service Unavailable"), {
+	action: "rate-limited",
+	status: 503,
+	persistentExhaust: false,
+});
+is("fireworks: 401 is unauthorized", classify("fireworks", "keys", "401 Unauthorized"), {
+	action: "unauthorized",
+	status: 401,
+	persistentExhaust: false,
+});
+is("fireworks: 403 is unauthorized", classify("fireworks", "keys", "403 Forbidden"), {
+	action: "unauthorized",
+	status: 403,
+	persistentExhaust: false,
+});
+
+// --- openai-codex
+is("openai-codex: 429 usage_limit_reached is quota", classify("openai-codex", "oauth", "429 usage_limit_reached"), {
+	action: "quota",
+	status: 429,
+	persistentExhaust: false,
+});
+is("openai-codex: 429 spend_limit_reached is quota", classify("openai-codex", "oauth", "429 spend_limit_reached"), {
+	action: "quota",
+	status: 429,
+	persistentExhaust: false,
+});
+is("openai-codex: 429 usage_not_included is quota", classify("openai-codex", "oauth", "429 usage_not_included"), {
+	action: "quota",
+	status: 429,
+	persistentExhaust: false,
+});
+is(
+	"openai-codex: usage limit with Try again in ~45 min is quota with cooldown",
+	classify("openai-codex", "oauth", "429 You have hit your ChatGPT usage limit (plus plan). Try again in ~45 min."),
+	{
+		action: "quota",
+		status: 429,
+		persistentExhaust: false,
+		cooldownMs: (v) => typeof v === "number" && Math.abs(v - 45 * MINUTE) < 5000,
+	},
+);
+is(
+	"openai-codex: friendly usage limit without 429 still classifies quota",
+	classify("openai-codex", "oauth", "You have hit your ChatGPT usage limit (plus plan). Try again in ~45 min."),
+	{
+		action: "quota",
+		status: 429,
+		persistentExhaust: false,
+		cooldownMs: (v) => typeof v === "number" && Math.abs(v - 45 * MINUTE) < 5000,
+	},
+);
+{
+	const resetsAt = Math.floor((Date.now() + 30 * MINUTE) / 1000);
+	const result = classify(
+		"openai-codex",
+		"oauth",
+		`429 {"error":{"type":"usage_limit_reached","resets_at":${resetsAt}}}`,
+	);
+	is("openai-codex: resets_at drives cooldown", result, {
+		action: "quota",
+		status: 429,
+		persistentExhaust: false,
+		cooldownMs: (v) => typeof v === "number" && v > 29 * MINUTE && v <= 30 * MINUTE + 5000,
+	});
+}
+is("openai-codex: generic 429 rate_limit_exceeded is rate-limited", classify("openai-codex", "oauth", "429 rate_limit_exceeded"), {
+	action: "rate-limited",
+	status: 429,
+	persistentExhaust: false,
+	cooldownMs: (v) => v === undefined,
+});
+is(
+	"openai-codex: token refresh failure is refresh-failed",
+	classify("openai-codex", "oauth", "OpenAI Codex token refresh failed: invalid_grant"),
+	{ action: "refresh-failed", persistentExhaust: false },
+);
+
+// --- openai (dual auth)
+is(
+	"openai: 429 insufficient_quota on keys is persistent quota",
+	classify("openai", "keys", "429 You exceeded your current quota, please check your plan and billing details (insufficient_quota)"),
+	{ action: "quota", status: 429, persistentExhaust: true },
+);
+is("openai: 429 insufficient_quota bare on keys is persistent quota", classify("openai", "keys", "429 insufficient_quota"), {
+	action: "quota",
+	status: 429,
+	persistentExhaust: true,
+});
+is(
+	"openai: 429 subscription_sharing_usage_limit_exceeded on accounts is non-persistent quota",
+	classify("openai", "oauth", "429 subscription_sharing_usage_limit_exceeded"),
+	{ action: "quota", status: 429, persistentExhaust: false },
+);
+is(
+	"openai: 429 subscription_sharing_workplace_individual_usage_limit_exceeded on accounts is non-persistent quota",
+	classify("openai", "oauth", "429 subscription_sharing_workplace_individual_usage_limit_exceeded"),
+	{ action: "quota", status: 429, persistentExhaust: false },
+);
+is("openai: generic 429 on keys is rate-limited", classify("openai", "keys", "429 rate_limit_exceeded"), {
+	action: "rate-limited",
+	status: 429,
+	persistentExhaust: false,
+});
+is("openai: generic 429 on accounts is rate-limited", classify("openai", "oauth", "429 rate_limit_exceeded"), {
+	action: "rate-limited",
+	status: 429,
+	persistentExhaust: false,
+});
+is(
+	"openai: OAuth token request failure is refresh-failed",
+	classify("openai", "oauth", "OpenAI OAuth token request failed (401): refresh_token_reused"),
+	{ action: "refresh-failed", persistentExhaust: false },
+);
+is("openai: 401 is unauthorized", classify("openai", "keys", "401 Unauthorized"), {
+	action: "unauthorized",
+	status: 401,
+	persistentExhaust: false,
+});
+is("openai: 403 is unauthorized", classify("openai", "keys", "403 Forbidden"), {
+	action: "unauthorized",
+	status: 403,
+	persistentExhaust: false,
+});
+
+// --- generic fallback
+is("generic: 529 overloaded is provider-wide overload", classify("gemini", "keys", "529 Overloaded"), {
+	action: "overloaded",
+	status: 529,
+	persistentExhaust: false,
+});
+is("generic: overloaded word is overload", classify("gemini", "keys", "provider overloaded"), {
+	action: "overloaded",
+	persistentExhaust: false,
+});
+is("generic: oauth refresh failure is refresh-failed", classify("gemini", "oauth", "OAuth refresh failed: invalid_grant"), {
+	action: "refresh-failed",
+	persistentExhaust: false,
+});
+is("generic: keys pool does not classify refresh failure as refresh-failed", classify("gemini", "keys", "OAuth refresh failed: invalid_grant"), {
+	action: "ignore",
+	persistentExhaust: false,
+});
+is("generic: 402 is persistent quota on keys", classify("gemini", "keys", "402 Payment Required"), {
+	action: "quota",
+	status: 402,
+	persistentExhaust: true,
+});
+is("generic: 402 is non-persistent quota on accounts", classify("gemini", "oauth", "402 Payment Required"), {
+	action: "quota",
+	status: 402,
+	persistentExhaust: false,
+});
+is("generic: insufficient_credits is persistent quota on keys", classify("gemini", "keys", "insufficient_credits"), {
+	action: "quota",
+	persistentExhaust: true,
+});
+is("generic: available balance text is quota", classify("gemini", "keys", "available balance is $0"), {
+	action: "quota",
+	persistentExhaust: true,
+});
+is("generic: out of budget is quota", classify("gemini", "keys", "out of budget"), {
+	action: "quota",
+	persistentExhaust: true,
+});
+is("generic: insufficient budget is quota", classify("gemini", "keys", "insufficient budget"), {
+	action: "quota",
+	persistentExhaust: true,
+});
+is("generic: billing depletion takes precedence over 429", classify("gemini", "keys", "429 insufficient_quota"), {
+	action: "quota",
+	status: 429,
+	persistentExhaust: true,
+});
+is("generic: routine 429 quota exceeded on keys is rate-limited", classify("gemini", "keys", "429 quota exceeded"), {
+	action: "rate-limited",
+	status: 429,
+	persistentExhaust: false,
+});
+is(
+	"generic: routine 429 quota exceeded on keys is ignored when rateLimit trigger off",
+	classify("gemini", "keys", "429 quota exceeded", { ...ALL_ON, rateLimit: false }),
+	{ action: "ignore", status: 429, persistentExhaust: false },
+);
+is("generic: 429 quota exceeded on accounts is quota", classify("gemini", "oauth", "429 quota exceeded"), {
+	action: "quota",
+	status: 429,
+	persistentExhaust: false,
+});
+is("generic: usage limit on accounts is quota", classify("gemini", "oauth", "429 You have reached your usage limit"), {
+	action: "quota",
+	status: 429,
+	persistentExhaust: false,
+});
+is("generic: 429 too many requests is rate-limited", classify("gemini", "keys", "429 Too Many Requests"), {
+	action: "rate-limited",
+	status: 429,
+	persistentExhaust: false,
+});
+is("generic: rate limit wording without status is rate-limited", classify("gemini", "keys", "rate limit exceeded"), {
+	action: "rate-limited",
+	status: 429,
+	persistentExhaust: false,
+});
+is("generic: 401 is unauthorized", classify("gemini", "keys", "401 Unauthorized"), {
+	action: "unauthorized",
+	status: 401,
+	persistentExhaust: false,
+});
+is("generic: 403 is unauthorized", classify("gemini", "keys", "403 Forbidden"), {
+	action: "unauthorized",
+	status: 403,
+	persistentExhaust: false,
+});
+is("generic: invalid_api_key is unauthorized", classify("gemini", "keys", "invalid_api_key"), {
+	action: "unauthorized",
+	status: 403,
+	persistentExhaust: false,
+});
+is("generic: unknown 500 is ignored", classify("gemini", "keys", "500 Internal Server Error"), {
+	action: "ignore",
+	status: 500,
+	persistentExhaust: false,
+});
+
+// --- trigger gating
+is(
+	"gating: quota off turns quota into ignore",
+	classify("gemini", "keys", "402 Payment Required", { ...ALL_ON, quota: false }),
+	{ action: "ignore", persistentExhaust: false },
+);
+is(
+	"gating: rateLimit off turns rate-limited into ignore",
+	classify("river", "keys", "429 Too Many Requests", { ...ALL_ON, rateLimit: false }),
+	{ action: "ignore", status: 429, persistentExhaust: false },
+);
+is(
+	"gating: authError off turns unauthorized into ignore",
+	classify("gemini", "keys", "401 Unauthorized", { ...ALL_ON, authError: false }),
+	{ action: "ignore", status: 401, persistentExhaust: false },
+);
+is(
+	"gating: refreshFailed off turns refresh-failed into ignore",
+	classify("gemini", "oauth", "OAuth refresh failed: invalid_grant", { ...ALL_ON, refreshFailed: false }),
+	{ action: "ignore", persistentExhaust: false },
+);
+is(
+	"gating: provider quota classification respects quota off",
+	classify("openai-codex", "oauth", "429 usage_limit_reached", { ...ALL_ON, quota: false }),
+	{ action: "ignore", status: 429, persistentExhaust: false },
+);
+is(
+	"gating: overloaded is never gated",
+	classify("gemini", "keys", "529 Overloaded", ALL_OFF),
+	{ action: "overloaded", status: 529, persistentExhaust: false },
+);
+is(
+	"gating: neuralwatt temporary hold stays ignored with triggers on",
+	classify("neuralwatt", "keys", "402 economic_hold_exceeded", ALL_ON),
+	{ action: "ignore", status: 402, persistentExhaust: false },
+);
+
+// --- custom triggers
+is(
+	"custom: quota custom trigger rotates even when quota trigger off",
+	classify("gemini", "keys", "weird custom failure", ALL_OFF, [{ reason: "quota", pattern: /weird custom/ }]),
+	{ action: "quota", status: 402, persistentExhaust: true },
+);
+is(
+	"custom: unauthorized custom trigger rotates even when authError off",
+	classify("gemini", "keys", "custom auth anomaly", ALL_OFF, [{ reason: "unauthorized", pattern: /auth anomaly/ }]),
+	{ action: "unauthorized", status: 403, persistentExhaust: false },
+);
+is(
+	"custom: rate-limited custom trigger rotates even when rateLimit off",
+	classify("gemini", "keys", "custom burst", ALL_OFF, [{ reason: "rate-limited", pattern: /burst/ }]),
+	{ action: "rate-limited", status: 429, persistentExhaust: false },
+);
+is(
+	"custom: custom trigger can override an adapter ignore",
+	classify("fireworks", "keys", "412 LoRA adapter failed to load", ALL_ON, [{ reason: "quota", pattern: /LoRA/ }]),
+	{ action: "quota", status: 412, persistentExhaust: true },
+);
+is(
+	"custom: custom trigger on accounts pool quota is non-persistent",
+	classify("openai", "oauth", "custom account limit", ALL_OFF, [{ reason: "quota", pattern: /account limit/ }]),
+	{ action: "quota", status: 402, persistentExhaust: false },
+);
+{
+	const stateful = /custom-stateful/g;
+	const first = classify("gemini", "keys", "custom-stateful error", ALL_OFF, [{ reason: "quota", pattern: stateful }]);
+	const second = classify("gemini", "keys", "custom-stateful error", ALL_OFF, [{ reason: "quota", pattern: stateful }]);
+	check(
+		"custom: global regex lastIndex is reset between classifications",
+		first.action === "quota" && second.action === "quota",
+		`${first.action}/${second.action}`,
+	);
+}
+
+// --- result shape
+{
+	const result = classify("gemini", "keys", "402 Payment Required");
+	check(
+		"shape: reason is a non-empty string and persistentExhaust is boolean",
+		typeof result.reason === "string" && result.reason.length > 0 && typeof result.persistentExhaust === "boolean",
+		JSON.stringify(result),
+	);
+}
+
+console.log(`\n${checks - failures}/${checks} adapter checks pass`);
+if (failures > 0) process.exit(1);
