@@ -1,0 +1,996 @@
+#!/usr/bin/env node
+// Focused runtime wiring tests for Task 6 (index.ts).
+// Run: node test/unit-runtime.mjs
+
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+
+process.env.PI_KEYGATE_TRACE = "";
+
+const mod = await import("../index.ts");
+const { createKeyGateController, resolveProviderId, sameCredential, listAllRegisteredProviders } = mod;
+
+let checks = 0;
+let failures = 0;
+const check = (label, ok, detail) => {
+	checks += 1;
+	if (ok) {
+		console.log(`PASS  ${label}`);
+	} else {
+		failures += 1;
+		console.log(`FAIL  ${label}${detail !== undefined ? `  (${detail})` : ""}`);
+	}
+};
+const clone = (value) => (value === undefined ? undefined : structuredClone(value));
+const deepEqual = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+const baseDir = mkdtempSync(join(tmpdir(), "keygate-runtime-"));
+const savedEnv = {
+	config: process.env.PI_KEYGATE_CONFIG,
+	state: process.env.PI_KEYGATE_STATE,
+	agent: process.env.PI_CODING_AGENT_DIR,
+};
+const restoreEnv = () => {
+	for (const [key, value] of [
+		["PI_KEYGATE_CONFIG", savedEnv.config],
+		["PI_KEYGATE_STATE", savedEnv.state],
+		["PI_CODING_AGENT_DIR", savedEnv.agent],
+	]) {
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	}
+};
+
+let scenarioCounter = 0;
+const scenario = (name, config, opts = {}) => {
+	scenarioCounter += 1;
+	const dir = mkdtempSync(join(baseDir, `${String(scenarioCounter).padStart(2, "0")}-${name}-`));
+	const configFile = join(dir, "pi-keygate.json");
+	const stateFile = join(dir, "pi-keygate-state.json");
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	writeFileSync(configFile, JSON.stringify(config, null, 2));
+	if (opts.state !== undefined) writeFileSync(stateFile, JSON.stringify(opts.state, null, 2));
+	process.env.PI_KEYGATE_CONFIG = configFile;
+	process.env.PI_KEYGATE_STATE = stateFile;
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	return { dir, configFile, stateFile, agentDir };
+};
+
+const defaultProvider = (id, auth = { apiKey: {} }) => ({ id, auth });
+
+const makeOAuth = (overrides = {}) => ({
+	type: "oauth",
+	access: "access-1",
+	refresh: "refresh-1",
+	expires: 9_000_000_000_000,
+	...overrides,
+});
+
+function makeMock(opts = {}) {
+	const events = [];
+	const setCalls = [];
+	const removeCalls = [];
+	const storeCalls = { reads: 0, modifies: 0 };
+	const stored = new Map();
+	for (const [id, credential] of Object.entries(opts.stored ?? {})) {
+		stored.set(id, clone(credential));
+	}
+	const providers = new Map();
+	for (const [id, value] of Object.entries(opts.providers ?? {})) {
+		providers.set(id, value ?? defaultProvider(id));
+	}
+	const statuses = new Map(Object.entries(opts.statuses ?? {}));
+	const runtime = {
+		async setRuntimeApiKey(providerId, apiKey) {
+			events.push({ type: "set", providerId, apiKey });
+			setCalls.push({ providerId, apiKey });
+		},
+		async removeRuntimeApiKey(providerId) {
+			events.push({ type: "remove", providerId });
+			removeCalls.push(providerId);
+		},
+		credentials: {
+			async read(providerId) {
+				events.push({ type: "read", providerId });
+				storeCalls.reads += 1;
+				return clone(stored.get(providerId));
+			},
+			async modify(providerId, fn) {
+				events.push({ type: "modify", providerId });
+				storeCalls.modifies += 1;
+				const current = clone(stored.get(providerId));
+				const next = await fn(current);
+				if (next !== undefined) stored.set(providerId, clone(next));
+				events.push({ type: "modified", providerId });
+				return clone(next);
+			},
+		},
+	};
+	const registry = {
+		runtime,
+		getProvider(providerId) {
+			if (opts.getProvider) return opts.getProvider(providerId);
+			return providers.get(providerId);
+		},
+		getRegisteredProviderIds() {
+			if (opts.throwRegistered) throw new Error("getRegisteredProviderIds should not be called");
+			return opts.registeredIds ?? [...providers.keys()];
+		},
+		getAll() {
+			if (opts.throwGetAll) throw new Error("getAll should not be called");
+			return opts.allModels ?? [...providers.keys()].map((provider) => ({ provider, id: "m1" }));
+		},
+		getProviderAuthStatus(providerId) {
+			return statuses.get(providerId) ?? { configured: false };
+		},
+	};
+
+	const handlers = new Map();
+	const pi = {
+		on(event, handler) {
+			const list = handlers.get(event) ?? [];
+			list.push(handler);
+			handlers.set(event, list);
+			return () => {};
+		},
+		registerCommand() {},
+	};
+	const controller = createKeyGateController(pi);
+
+	const notifications = [];
+	const statusesWritten = [];
+	const ctx = {
+		cwd: opts.cwd ?? baseDir,
+		model: opts.model ?? { provider: opts.activeProvider ?? "fireworks", id: "m1" },
+		modelRegistry: registry,
+		ui: {
+			notify(message, kind) {
+				notifications.push({ message: String(message), kind: kind ?? "info" });
+			},
+			setStatus(key, text) {
+				statusesWritten.push([key, text]);
+			},
+			theme: { fg: (_color, text) => text },
+			async confirm() {
+				return true;
+			},
+			async input() {
+				return undefined;
+			},
+			async select() {
+				return undefined;
+			},
+			async editor() {
+				return undefined;
+			},
+			async custom() {
+				return undefined;
+			},
+		},
+	};
+	const call = async (event, payload, overrideCtx = ctx) => {
+		const list = handlers.get(event) ?? [];
+		let result;
+		for (const handler of list) {
+			const next = await handler(payload, overrideCtx);
+			if (next !== undefined) result = next;
+		}
+		return result;
+	};
+	return {
+		controller,
+		ctx,
+		registry,
+		stored,
+		events,
+		setCalls,
+		removeCalls,
+		storeCalls,
+		notifications,
+		statusesWritten,
+		call,
+		setStored(providerId, credential) {
+			stored.set(providerId, clone(credential));
+		},
+	};
+}
+
+const readConfig = (file) => JSON.parse(readFileSync(file, "utf8"));
+const readState = (file) => (existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : null);
+const errorMessage = (provider, text, extra = {}) => ({
+	type: "message_end",
+	message: {
+		role: "assistant",
+		provider,
+		api: "openai-completions",
+		stopReason: "error",
+		errorMessage: text,
+		content: [],
+		...extra,
+	},
+});
+const successMessage = (provider) => ({
+	type: "message_end",
+	message: {
+		role: "assistant",
+		provider,
+		api: "openai-completions",
+		stopReason: "stop",
+		content: [{ type: "text", text: "ok" }],
+	},
+});
+const userMessageIn = (id = "e-user") => ({
+	sourceEntry: {
+		id,
+		type: "message",
+		message: { role: "user", content: [{ type: "text", text: "hello" }] },
+	},
+	messages: [{ role: "user" }],
+});
+const assistantErrorIn = (id = "e-error", provider = "fireworks") => ({
+	sourceEntry: {
+		id,
+		type: "message",
+		message: {
+			role: "assistant",
+			provider,
+			stopReason: "error",
+			errorMessage: "401 Unauthorized",
+			content: [],
+		},
+	},
+	messages: [{ role: "assistant", stopReason: "error" }],
+});
+const settleEvent = (contextEntries, canContinue = false, entries = []) => ({
+	type: "agent_before_settle",
+	entries,
+	continue: false,
+	outcome: "error",
+	context: {
+		contextEntries,
+		contextMessages: [],
+		llmMessages: [],
+		pendingMessages: [],
+		canContinue,
+	},
+});
+
+try {
+	// -----------------------------------------------------------------------
+	// 1. Review Focus #3 + session_start reconciliation order
+	// -----------------------------------------------------------------------
+	{
+		const files = scenario("oauth-reconcile", {
+			providers: [
+				{
+					name: "openai",
+					accounts: [
+						{
+							name: "acct-a",
+							credential: makeOAuth({
+								access: "old-access",
+								refresh: "old-refresh",
+								expires: 1_000,
+								clientId: "issued-client",
+								scopes: ["openid"],
+							}),
+						},
+					],
+				},
+			],
+		});
+		const mock = makeMock({
+			providers: { openai: defaultProvider("openai", { apiKey: {}, oauth: {} }) },
+			stored: {
+				openai: makeOAuth({
+					access: "live-access",
+					refresh: "live-refresh",
+					expires: 9_000_000_000_000,
+					clientId: "issued-client",
+					scopes: ["openid", "chatgpt.tokens.use.direct"],
+				}),
+			},
+		});
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+
+		const firstRead = mock.events.findIndex((event) => event.type === "read");
+		const firstRemove = mock.events.findIndex((event) => event.type === "remove");
+		const firstModify = mock.events.findIndex((event) => event.type === "modify");
+		check("session_start: reconcile reads pi store before installing", firstRead >= 0 && firstRead < firstModify, JSON.stringify(mock.events.slice(0, 6)));
+		check("session_start: clears stale API-key overlay before OAuth install", firstRemove >= 0 && firstRemove < firstModify, JSON.stringify(mock.events.slice(0, 6)));
+		check("session_start: installs once after reconcile", mock.storeCalls.modifies === 1, `modifies=${mock.storeCalls.modifies}`);
+		const installed = mock.stored.get("openai");
+		check("session_start: installed credential is the reconciled live login", installed?.access === "live-access" && installed?.refresh === "live-refresh", JSON.stringify(installed));
+		check("session_start: installed credential preserves clientId and scopes", installed?.clientId === "issued-client" && deepEqual(installed?.scopes, ["openid", "chatgpt.tokens.use.direct"]), JSON.stringify(installed));
+		const config = readConfig(files.configFile);
+		const account = config.providers[0].accounts[0];
+		check("session_start: captured live credential written back to config", account.credential.access === "live-access" && account.credential.refresh === "live-refresh", JSON.stringify(account.credential));
+		check("session_start: write-back preserves clientId/scopes fields", account.credential.clientId === "issued-client" && deepEqual(account.credential.scopes, ["openid", "chatgpt.tokens.use.direct"]), JSON.stringify(account.credential));
+		const runtime = mock.controller.getRuntimes().get("openai");
+		check("session_start: runtime marked installing with active account", runtime?.currentIndex === 0 && runtime?.injecting === true, JSON.stringify({ currentIndex: runtime?.currentIndex, injecting: runtime?.injecting }));
+	}
+
+	// -----------------------------------------------------------------------
+	// 2. identityPath precedence in captureDrift and captureAccount
+	// -----------------------------------------------------------------------
+	{
+		const sharedCredential = (access, refresh, expires) =>
+			makeOAuth({ access, refresh, expires, clientId: "shared-client", scopes: ["s"] });
+		const config = {
+			providers: [
+				{
+					name: "dual",
+					identityPath: "refresh",
+					accounts: [
+						{ name: "A", credential: sharedCredential("acct-a", "r-a", 100) },
+						{ name: "B", credential: sharedCredential("acct-b", "r-b", 200) },
+					],
+				},
+			],
+		};
+		const files = scenario("identity-path-drift", config);
+		const liveB = makeOAuth({ access: "live-b", refresh: "r-b", expires: 9_000_000_000_000, clientId: "shared-client", scopes: ["live"] });
+		const mock = makeMock({
+			providers: { dual: defaultProvider("dual", { apiKey: {}, oauth: {} }) },
+			stored: { dual: liveB },
+		});
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const saved = readConfig(files.configFile);
+		check(
+			"captureDrift: explicit identityPath routes live credential to refresh-matched slot B, not auto-detected A",
+			saved.providers[0].accounts[1].credential.access === "live-b" &&
+				saved.providers[0].accounts[0].credential.access === "acct-a",
+			JSON.stringify(saved.providers[0].accounts.map((a) => [a.name, a.credential.access])),
+		);
+		const runtime = mock.controller.getRuntimes().get("dual");
+		check(
+			"captureDrift: updated pre-install slot is what activate installs",
+			runtime?.keys[1]?.credential?.access === "live-b",
+			JSON.stringify(runtime?.keys.map((k) => k.credential?.access)),
+		);
+	}
+	{
+		const sharedCredential = (access, refresh, expires) =>
+			makeOAuth({ access, refresh, expires, clientId: "shared-client", scopes: ["s"] });
+		const files = scenario("identity-path-capture", {
+			providers: [
+				{
+					name: "dual",
+					identityPath: "refresh",
+					accounts: [
+						{ name: "A", credential: sharedCredential("acct-a", "r-a", 9_000_000_000_000) },
+						{ name: "B", credential: sharedCredential("acct-b", "r-b", 9_000_000_000_000) },
+					],
+				},
+			],
+		});
+		const mock = makeMock({
+			providers: { dual: defaultProvider("dual", { apiKey: {}, oauth: {} }) },
+			stored: { dual: sharedCredential("acct-a", "r-a", 9_000_000_000_000) },
+		});
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		// Pi now holds B's login, but its auto identity (shared clientId) collides with A.
+		// The explicit identityPath (refresh) is the only way to attribute it to B.
+		mock.setStored(
+			"dual",
+			makeOAuth({
+				access: "live-b2",
+				refresh: "r-b",
+				expires: 9_000_000_000_001,
+				clientId: "shared-client",
+				scopes: ["s"],
+			}),
+		);
+		const result = await mock.controller.pinEntry(mock.ctx, "dual", "B");
+		check("captureAccount: pinEntry to B succeeds", result.ok === true, JSON.stringify(result));
+		const saved = readConfig(files.configFile);
+		check(
+			"captureAccount: explicit identityPath attributes live refresh r-b to B, not auto-detected A",
+			saved.providers[0].accounts[1].credential.access === "live-b2" &&
+				saved.providers[0].accounts[0].credential.access === "acct-a",
+			JSON.stringify(saved.providers[0].accounts.map((a) => [a.name, a.credential.access])),
+		);
+	}
+
+	// -----------------------------------------------------------------------
+	// 3. reloadAll OAuth credential comparison (sameCredential)
+	// -----------------------------------------------------------------------
+	{
+		const credential1 = makeOAuth({ access: "acc-1", refresh: "ref-1", expires: 9_000_000_000_000, clientId: "c1", scopes: ["s"] });
+		const files = scenario("reload-oauth", {
+			providers: [{ name: "openai", accounts: [{ name: "A", credential: credential1 }] }],
+		});
+		const mock = makeMock({
+			providers: { openai: defaultProvider("openai", { apiKey: {}, oauth: {} }) },
+			stored: { openai: credential1 },
+		});
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		await mock.call("message_end", errorMessage("openai", "401 Unauthorized"), mock.ctx);
+		let runtime = mock.controller.getRuntimes().get("openai");
+		check("reloadAll setup: failure marks OAuth account cooldown/failures", runtime?.keys[0]?.failures === 1 && runtime?.keys[0]?.cooldownUntil > 0, JSON.stringify({ failures: runtime?.keys[0]?.failures, cooldown: runtime?.keys[0]?.cooldownUntil }));
+
+		await mock.controller.reloadAll(mock.ctx);
+		runtime = mock.controller.getRuntimes().get("openai");
+		check("reloadAll: unchanged OAuth credential carries learned failure/cooldown", runtime?.keys[0]?.failures === 1 && runtime?.keys[0]?.cooldownUntil > 0, JSON.stringify({ failures: runtime?.keys[0]?.failures, cooldown: runtime?.keys[0]?.cooldownUntil }));
+
+		const credential2 = makeOAuth({ access: "acc-2", refresh: "ref-2", expires: 9_000_000_000_001, clientId: "c1", scopes: ["s"] });
+		writeFileSync(
+			files.configFile,
+			JSON.stringify({ providers: [{ name: "openai", accounts: [{ name: "A", credential: credential2 }] }] }, null, 2),
+		);
+		await mock.controller.reloadAll(mock.ctx);
+		runtime = mock.controller.getRuntimes().get("openai");
+		check(
+			"reloadAll: changed OAuth credential drops stale failures/cooldown (sameCredential, not value)",
+			runtime?.keys[0]?.failures === 0 &&
+				runtime?.keys[0]?.cooldownUntil === 0 &&
+				runtime?.keys[0]?.lastStatus === "untried",
+			JSON.stringify({ failures: runtime?.keys[0]?.failures, cooldown: runtime?.keys[0]?.cooldownUntil, status: runtime?.keys[0]?.lastStatus }),
+		);
+		check("reloadAll: new OAuth credential installed", mock.stored.get("openai")?.access === "acc-2", String(mock.stored.get("openai")?.access));
+		check("sameCredential helper compares secrets+expiry", sameCredential(credential1, credential2) === false && sameCredential(credential1, { ...credential1 }) === true);
+	}
+
+	// -----------------------------------------------------------------------
+	// 4. resetAll paused flag, preserve exhausted state, no silent reactivation
+	// -----------------------------------------------------------------------
+	{
+		const files = scenario(
+			"reset-paused",
+			{
+				providers: [
+					{
+						name: "fireworks",
+						keys: [
+							{ name: "A", value: "sk-aaaaaaaa" },
+							{ name: "B", value: "sk-bbbbbbbb" },
+						],
+					},
+				],
+			},
+			{
+				state: {
+					version: 1,
+					providers: { fireworks: { exhausted: { A: { at: 123, reason: "402 credits depleted", status: 402 } } } },
+				},
+			},
+		);
+		const mock = makeMock({
+			providers: { fireworks: defaultProvider("fireworks") },
+			activeProvider: "fireworks",
+		});
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		let runtime = mock.controller.getRuntimes().get("fireworks");
+		check("reset setup: exhausted A skipped, active B installed", runtime?.currentIndex === 1 && mock.setCalls.at(-1)?.apiKey === "sk-bbbbbbbb", JSON.stringify({ currentIndex: runtime?.currentIndex, last: mock.setCalls.at(-1) }));
+
+		const configBefore = readFileSync(files.configFile, "utf8");
+		await mock.controller.resetAll(mock.ctx);
+		check("resetAll: controller reports paused", mock.controller.isPaused() === true);
+		check("resetAll: clears runtime overlay", mock.removeCalls.includes("fireworks"));
+		runtime = mock.controller.getRuntimes().get("fireworks");
+		check("resetAll: runtime currentIndex reset and unpinned", runtime?.currentIndex === -1 && runtime?.pinned === false, JSON.stringify({ currentIndex: runtime?.currentIndex, pinned: runtime?.pinned }));
+		const stateAfterReset = readState(files.stateFile);
+		check(
+			"resetAll: clearAllActive removes active but preserves exhausted state",
+			stateAfterReset?.providers?.fireworks?.active === undefined &&
+				stateAfterReset?.providers?.fireworks?.exhausted?.A?.reason === "402 credits depleted",
+			JSON.stringify(stateAfterReset),
+		);
+		const setsAfterReset = mock.setCalls.length;
+		await mock.call("message_end", errorMessage("fireworks", "402 Payment Required"), mock.ctx);
+		await mock.call("agent_before_settle", settleEvent([userMessageIn(), assistantErrorIn()]), mock.ctx);
+		await mock.call("before_agent_start", { type: "before_agent_start" }, mock.ctx);
+		check("paused: message_end/before_agent_start do not reinstall overlay", mock.setCalls.length === setsAfterReset, JSON.stringify(mock.setCalls.slice(setsAfterReset)));
+		check("paused: error does not mutate runtime failure counts", runtime?.keys[1]?.failures === 0, String(runtime?.keys[1]?.failures));
+		check("paused: config file untouched", readFileSync(files.configFile, "utf8") === configBefore);
+
+		await mock.controller.reloadAll(mock.ctx);
+		check("reloadAll: unpauses routing", mock.controller.isPaused() === false);
+		check("reloadAll: reactivates available key B, still skipping exhausted A", mock.setCalls.at(-1)?.apiKey === "sk-bbbbbbbb", JSON.stringify(mock.setCalls.at(-1)));
+		const stateAfterReload = readState(files.stateFile);
+		check(
+			"reloadAll: exhausted state still preserved after unpause",
+			stateAfterReload?.providers?.fireworks?.exhausted?.A?.reason === "402 credits depleted" &&
+				stateAfterReload?.providers?.fireworks?.active === "B",
+			JSON.stringify(stateAfterReload),
+		);
+	}
+
+	// -----------------------------------------------------------------------
+	// 5. Review Focus #4: wrap-around and all-exhausted behavior
+	// -----------------------------------------------------------------------
+	{
+		const files = scenario("wrap-around", {
+			providers: [
+				{
+					name: "fireworks",
+					keys: [
+						{ name: "A", value: "sk-aaaaaaaa" },
+						{ name: "B", value: "sk-bbbbbbbb" },
+						{ name: "C", value: "sk-cccccccc" },
+					],
+				},
+			],
+		});
+		const mock = makeMock({
+			providers: { fireworks: defaultProvider("fireworks") },
+			activeProvider: "fireworks",
+		});
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const pinned = await mock.controller.pinEntry(mock.ctx, "fireworks", "C");
+		check("wrap-around setup: pinned C", pinned.ok === true && mock.setCalls.at(-1)?.apiKey === "sk-cccccccc", JSON.stringify(pinned));
+		const configSnapshot = readFileSync(files.configFile, "utf8");
+		await mock.call("message_end", errorMessage("fireworks", "402 Payment Required"), mock.ctx);
+		check(
+			"wrap-around: failing last entry C wraps to index 0 (A), skipping index 1 (B)",
+			mock.setCalls.at(-1)?.apiKey === "sk-aaaaaaaa",
+			JSON.stringify(mock.setCalls.slice(-3)),
+		);
+		const runtime = mock.controller.getRuntimes().get("fireworks");
+		check("wrap-around: active pointer moved to A", runtime?.currentIndex === 0 && readState(files.stateFile)?.providers?.fireworks?.active === "A", JSON.stringify({ idx: runtime?.currentIndex, state: readState(files.stateFile) }));
+		check("wrap-around: failing C persisted exhausted in state", readState(files.stateFile)?.providers?.fireworks?.exhausted?.C?.status === 402, JSON.stringify(readState(files.stateFile)));
+		check("wrap-around: swap/exhaustion never rewrites pi-keygate.json", readFileSync(files.configFile, "utf8") === configSnapshot);
+	}
+	{
+		const files = scenario("all-exhausted", {
+			providers: [
+				{
+					name: "fireworks",
+					keys: [
+						{ name: "A", value: "sk-aaaaaaaa" },
+						{ name: "B", value: "sk-bbbbbbbb" },
+						{ name: "C", value: "sk-cccccccc" },
+					],
+				},
+			],
+		});
+		const mock = makeMock({
+			providers: { fireworks: defaultProvider("fireworks") },
+			activeProvider: "fireworks",
+		});
+		const configSnapshot = readFileSync(files.configFile, "utf8");
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		await mock.call("message_end", errorMessage("fireworks", "402 Payment Required"), mock.ctx);
+		await mock.call("message_end", errorMessage("fireworks", "402 Payment Required"), mock.ctx);
+		await mock.call("message_end", errorMessage("fireworks", "402 Payment Required"), mock.ctx);
+		const runtime = mock.controller.getRuntimes().get("fireworks");
+		check(
+			"all-exhausted: each failure rotates once then stops (A -> B -> C)",
+			deepEqual(mock.setCalls.map((c) => c.apiKey), ["sk-aaaaaaaa", "sk-bbbbbbbb", "sk-cccccccc"]),
+			JSON.stringify(mock.setCalls),
+		);
+		check("all-exhausted: clears runtime overlay when no key remains", mock.removeCalls.includes("fireworks"), JSON.stringify(mock.removeCalls));
+		check("all-exhausted: never selects an exhausted key as fallback", mock.setCalls.length === 3, JSON.stringify(mock.setCalls));
+		check("all-exhausted: no pending continuation", runtime?.pendingContinue === false);
+		const settle = await mock.call("agent_before_settle", settleEvent([userMessageIn(), assistantErrorIn()]), mock.ctx);
+		check("all-exhausted: agent_before_settle does not continue", settle === undefined, JSON.stringify(settle));
+		const state = readState(files.stateFile);
+		check(
+			"all-exhausted: all three keys persisted exhausted",
+			["A", "B", "C"].every((name) => state?.providers?.fireworks?.exhausted?.[name]?.status === 402),
+			JSON.stringify(state),
+		);
+		check("all-exhausted: exhaustion/rotation never rewrites pi-keygate.json", readFileSync(files.configFile, "utf8") === configSnapshot);
+		check("all-exhausted: exhaustion notification emitted", mock.notifications.some((n) => n.kind === "error" && n.message.includes("exhausted")), JSON.stringify(mock.notifications));
+
+		const enabledOne = await mock.controller.enableExhausted(mock.ctx, "fireworks", "A");
+		check("enableExhausted: clears single key and installs it", enabledOne.ok === true && enabledOne.cleared === 1 && mock.setCalls.at(-1)?.apiKey === "sk-aaaaaaaa", JSON.stringify({ enabledOne, last: mock.setCalls.at(-1) }));
+		const stateAfterOne = readState(files.stateFile);
+		check(
+			"enableExhausted: only A cleared, B/C exhausted remain",
+			stateAfterOne?.providers?.fireworks?.exhausted?.A === undefined &&
+				stateAfterOne?.providers?.fireworks?.exhausted?.B !== undefined &&
+				stateAfterOne?.providers?.fireworks?.exhausted?.C !== undefined,
+			JSON.stringify(stateAfterOne),
+		);
+		const enabledAll = await mock.controller.enableExhausted(mock.ctx, "fireworks");
+		check("enableExhausted: clears all exhausted keys", enabledAll.ok === true && enabledAll.cleared === 2, JSON.stringify(enabledAll));
+		const stateAfterAll = readState(files.stateFile);
+		check("enableExhausted: exhausted map removed when all cleared", stateAfterAll?.providers?.fireworks?.exhausted === undefined, JSON.stringify(stateAfterAll));
+	}
+
+	// -----------------------------------------------------------------------
+	// 6. agent_before_settle clean context_edit path + fallback
+	// -----------------------------------------------------------------------
+	{
+		scenario("settle-clean", {
+			providers: [
+				{
+					name: "fireworks",
+					keys: [
+						{ name: "A", value: "sk-aaaaaaaa" },
+						{ name: "B", value: "sk-bbbbbbbb" },
+						{ name: "C", value: "sk-cccccccc" },
+					],
+				},
+			],
+		});
+		const mock = makeMock({
+			providers: { fireworks: defaultProvider("fireworks") },
+			activeProvider: "fireworks",
+		});
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		await mock.call("message_end", errorMessage("fireworks", "401 Unauthorized"), mock.ctx);
+		const clean = await mock.call(
+			"agent_before_settle",
+			settleEvent([userMessageIn("e-user"), assistantErrorIn("e-error", "fireworks")], false, []),
+			mock.ctx,
+		);
+		check("agent_before_settle: requests clean continuation", clean?.continue === true, JSON.stringify(clean));
+		const drafts = clean?.entries ?? [];
+		check(
+			"agent_before_settle: omits failed assistant error via context_edit draft",
+			drafts.some((entry) => entry.type === "context_edit" && entry.targetId === "e-error" && entry.replacement === null),
+			JSON.stringify(drafts),
+		);
+		check(
+			"agent_before_settle: no synthetic Retrying custom_message on clean path",
+			!drafts.some((entry) => entry.type === "custom_message" && entry.content === "Retrying."),
+			JSON.stringify(drafts),
+		);
+		const second = await mock.call("agent_before_settle", settleEvent([userMessageIn(), assistantErrorIn()]), mock.ctx);
+		check("agent_before_settle: pending continuation consumed once", second === undefined, JSON.stringify(second));
+
+		// Trigger another rotation, then an event whose target cannot be resolved.
+		await mock.call("message_end", errorMessage("fireworks", "401 Unauthorized"), mock.ctx);
+		const fallback = await mock.call("agent_before_settle", settleEvent([], false, []), mock.ctx);
+		const fallbackDrafts = fallback?.entries ?? [];
+		check("agent_before_settle fallback: continues with hidden pi-keygate.retry message", fallback?.continue === true && fallbackDrafts.some((entry) => entry.type === "custom_message" && entry.customType === "pi-keygate.retry" && entry.display === false), JSON.stringify(fallback));
+	}
+
+	// -----------------------------------------------------------------------
+	// 7. Hot path: before_agent_start fast exits, strategy advance, triggers
+	// -----------------------------------------------------------------------
+	{
+		scenario("before-agent-fast", {
+			providers: [
+				{
+					name: "fireworks",
+					keys: [
+						{ name: "A", value: "sk-aaaaaaaa" },
+						{ name: "B", value: "sk-bbbbbbbb" },
+					],
+				},
+			],
+		});
+		const mock = makeMock({
+			providers: { fireworks: defaultProvider("fireworks") },
+			activeProvider: "fireworks",
+		});
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const setsBefore = mock.setCalls.length;
+		const removesBefore = mock.removeCalls.length;
+		const readsBefore = mock.storeCalls.reads;
+		const statusesBefore = mock.statusesWritten.length;
+		await mock.call("before_agent_start", { type: "before_agent_start" }, mock.ctx);
+		await mock.call("before_agent_start", { type: "before_agent_start" }, mock.ctx);
+		check("before_agent_start fast exit: no credential swap for failover", mock.setCalls.length === setsBefore && mock.removeCalls.length === removesBefore, JSON.stringify({ set: mock.setCalls.length, remove: mock.removeCalls.length }));
+		check("before_agent_start fast exit: no OAuth store reads when no OAuth pools", mock.storeCalls.reads === readsBefore);
+		check("before_agent_start fast exit: no quota/footer work when no endpoint quota", mock.statusesWritten.length === statusesBefore, JSON.stringify(mock.statusesWritten));
+	}
+	{
+		scenario("strategy-advance", {
+			providers: [
+				{
+					name: "fireworks",
+					strategy: "round-robin",
+					keys: [
+						{ name: "A", value: "sk-aaaaaaaa" },
+						{ name: "B", value: "sk-bbbbbbbb" },
+					],
+				},
+			],
+		});
+		const mock = makeMock({
+			providers: { fireworks: defaultProvider("fireworks") },
+			activeProvider: "fireworks",
+		});
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		check("strategy setup: A active", mock.setCalls.at(-1)?.apiKey === "sk-aaaaaaaa", JSON.stringify(mock.setCalls));
+		await mock.call("before_agent_start", { type: "before_agent_start" }, mock.ctx);
+		check("before_agent_start: non-failover strategy advances on turn boundary", mock.setCalls.at(-1)?.apiKey === "sk-bbbbbbbb", JSON.stringify(mock.setCalls));
+	}
+	{
+		const files = scenario("rate-limit-trigger", {
+			providers: [
+				{
+					name: "fireworks",
+					keys: [
+						{ name: "A", value: "sk-aaaaaaaa" },
+						{ name: "B", value: "sk-bbbbbbbb" },
+					],
+				},
+			],
+		});
+		const mock = makeMock({
+			providers: { fireworks: defaultProvider("fireworks") },
+			activeProvider: "fireworks",
+		});
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const setsBefore = mock.setCalls.length;
+		await mock.call("message_end", errorMessage("fireworks", "429 rate limited"), mock.ctx);
+		check("message_end: rate limit ignored by default (trigger OFF)", mock.setCalls.length === setsBefore, JSON.stringify(mock.setCalls.slice(setsBefore)));
+		const runtime = mock.controller.getRuntimes().get("fireworks");
+		check("message_end: ignored rate limit does not mark failure/exhaust", runtime?.keys[0]?.failures === 0 && runtime?.keys[0]?.exhausted === undefined, JSON.stringify({ failures: runtime?.keys[0]?.failures, exhausted: runtime?.keys[0]?.exhausted }));
+		const setTrigger = await mock.controller.setTrigger(mock.ctx, "fireworks", "rateLimit", true);
+		check("setTrigger: persists provider override and returns ok", setTrigger.ok === true && readConfig(files.configFile).providers[0].triggers?.rateLimit === true, JSON.stringify({ setTrigger, config: readConfig(files.configFile).providers[0].triggers }));
+		await mock.call("message_end", errorMessage("fireworks", "429 rate limited"), mock.ctx);
+		check("message_end: enabled rateLimit trigger rotates to B", mock.setCalls.at(-1)?.apiKey === "sk-bbbbbbbb", JSON.stringify(mock.setCalls));
+	}
+
+	// -----------------------------------------------------------------------
+	// 8. resolveProviderId O(1) fast path + discoverProviders filtering
+	// -----------------------------------------------------------------------
+	{
+		const fastRegistry = {
+			getProvider(id) {
+				return id === "fireworks" ? { id: "fireworks", auth: { apiKey: {} } } : undefined;
+			},
+			getRegisteredProviderIds() {
+				throw new Error("should not scan registered ids on getProvider hit");
+			},
+			getAll() {
+				throw new Error("should not scan models on getProvider hit");
+			},
+		};
+		check("resolveProviderId: uses registry.getProvider first (O(1))", resolveProviderId(fastRegistry, "fireworks") === "fireworks");
+		const canonicalRegistry = {
+			getProvider() {
+				return undefined;
+			},
+			getRegisteredProviderIds() {
+				return ["fireworks"];
+			},
+			getAll() {
+				throw new Error("should not scan models when registered ids resolve case-insensitively");
+			},
+		};
+		check("resolveProviderId: case-insensitive registered-id fallback still works", resolveProviderId(canonicalRegistry, "FIREWORKS") === "fireworks");
+	}
+	{
+		scenario("discover", {
+			providers: [
+				{
+					name: "river",
+					keys: [{ name: "A", value: "sk-aaaaaaaa" }],
+				},
+			],
+		});
+		const mock = makeMock({
+			providers: {
+				river: defaultProvider("river"),
+				fireworks: defaultProvider("fireworks"),
+				openai: defaultProvider("openai", { apiKey: {}, oauth: {} }),
+				neuralwatt: defaultProvider("neuralwatt"),
+				bare: defaultProvider("bare"),
+			},
+			registeredIds: ["river", "fireworks", "openai", "neuralwatt", "bare"],
+			statuses: {
+				fireworks: { configured: true, source: "stored" },
+				openai: { configured: true, source: "runtime" },
+				neuralwatt: { configured: true, source: "fallback", label: "-" },
+				bare: { configured: false },
+			},
+			activeProvider: "river",
+		});
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const discovered = mock.controller.discoverProviders(mock.ctx);
+		const ids = discovered.map((item) => item.providerId).sort();
+		check(
+			"discoverProviders: includes existing pools and live logged-in providers only",
+			deepEqual(ids, ["fireworks", "openai", "river"]),
+			JSON.stringify(ids),
+		);
+		const river = discovered.find((item) => item.providerId === "river");
+		const openai = discovered.find((item) => item.providerId === "openai");
+		const fireworks = discovered.find((item) => item.providerId === "fireworks");
+		check(
+			"discoverProviders: pool metadata and auth kinds",
+			river?.hasPool === true &&
+				river?.poolKind === "keys" &&
+				river?.liveCount === 1 &&
+				river?.exhaustedCount === 0 &&
+				river?.activeName === "A" &&
+				openai?.authKind === "dual" &&
+				fireworks?.authKind === "api_key",
+			JSON.stringify(discovered),
+		);
+		check("discoverProviders: excludes anonymous fallback placeholder", !ids.includes("neuralwatt") && !ids.includes("bare"), JSON.stringify(ids));
+		const all = listAllRegisteredProviders(mock.ctx);
+		check(
+			"listAllRegisteredProviders: exposes every registered provider for + Add provider",
+			deepEqual(all, ["bare", "fireworks", "neuralwatt", "openai", "river"]),
+			JSON.stringify(all),
+		);
+	}
+
+	// -----------------------------------------------------------------------
+	// 9. captureOAuthAccount preserves clientId/scopes in write-back
+	// -----------------------------------------------------------------------
+	{
+		const files = scenario("capture-oauth", {
+			providers: [{ name: "openai", accounts: [] }],
+		});
+		const live = makeOAuth({
+			access: "chatgpt-access",
+			refresh: "chatgpt-refresh",
+			expires: 9_000_000_000_000,
+			clientId: "issued-client",
+			scopes: ["openid", "chatgpt.tokens.use.direct"],
+		});
+		const mock = makeMock({
+			providers: { openai: defaultProvider("openai", { apiKey: {}, oauth: {} }) },
+			stored: { openai: live },
+			activeProvider: "openai",
+		});
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const result = await mock.controller.captureOAuthAccount(mock.ctx, "openai", "main");
+		check("captureOAuthAccount: adds named account", result.ok === true && result.action === "added" && result.name === "main", JSON.stringify(result));
+		const saved = readConfig(files.configFile);
+		const savedCredential = saved.providers[0].accounts[0]?.credential;
+		check(
+			"captureOAuthAccount: preserves clientId/scopes in pi-keygate.json",
+			saved.providers[0].accounts[0]?.name === "main" &&
+				savedCredential?.clientId === "issued-client" &&
+				deepEqual(savedCredential?.scopes, ["openid", "chatgpt.tokens.use.direct"]),
+			JSON.stringify(saved.providers[0].accounts),
+		);
+		const installed = mock.stored.get("openai");
+		check("captureOAuthAccount: installed credential keeps clientId/scopes", installed?.clientId === "issued-client" && deepEqual(installed?.scopes, ["openid", "chatgpt.tokens.use.direct"]), JSON.stringify(installed));
+	}
+
+	// -----------------------------------------------------------------------
+	// 9b. reloadAll clears exhausted record when an API key is replaced
+	// -----------------------------------------------------------------------
+	{
+		const files = scenario(
+			"reload-key-replaced",
+			{
+				providers: [
+					{
+						name: "fireworks",
+						keys: [
+							{ name: "A", value: "sk-oldoldold" },
+							{ name: "B", value: "sk-bbbbbbbb" },
+						],
+					},
+				],
+			},
+			{
+				state: {
+					version: 1,
+					providers: {
+						fireworks: {
+							active: "B",
+							exhausted: { A: { at: 1, reason: "402 credits depleted", status: 402 } },
+						},
+					},
+				},
+			},
+		);
+		const mock = makeMock({
+			providers: { fireworks: defaultProvider("fireworks") },
+			activeProvider: "fireworks",
+		});
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		check(
+			"reload-key setup: exhausted A skipped",
+			mock.controller.getRuntimes().get("fireworks")?.keys[0]?.exhausted?.status === 402,
+		);
+		writeFileSync(
+			files.configFile,
+			JSON.stringify(
+				{
+					providers: [
+						{
+							name: "fireworks",
+							keys: [
+								{ name: "A", value: "sk-newnewnew" },
+								{ name: "B", value: "sk-bbbbbbbb" },
+							],
+						},
+					],
+				},
+				null,
+				2,
+			),
+		);
+		await mock.controller.reloadAll(mock.ctx);
+		const runtime = mock.controller.getRuntimes().get("fireworks");
+		check(
+			"reloadAll: replacing a key value clears its exhausted state",
+			runtime?.keys[0]?.exhausted === undefined &&
+				readState(files.stateFile)?.providers?.fireworks?.exhausted?.A === undefined,
+			JSON.stringify({
+				runtimeExhausted: runtime?.keys[0]?.exhausted,
+				state: readState(files.stateFile),
+			}),
+		);
+	}
+
+	// -----------------------------------------------------------------------
+	// 10. Controller helpers: bulk add, strategy, notifications, settings, remove, pin ambiguity
+	// -----------------------------------------------------------------------
+	{
+		const files = scenario("controller-actions", {
+			providers: [
+				{
+					name: "fireworks",
+					keys: [{ name: "A", value: "sk-aaaaaaaa" }],
+				},
+			],
+		});
+		const mock = makeMock({
+			providers: { fireworks: defaultProvider("fireworks") },
+			activeProvider: "fireworks",
+		});
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const added = await mock.controller.addKeysBulk(mock.ctx, "fireworks", [
+			{ name: "B", value: "sk-bbbbbbbb" },
+			{ name: "C", value: "sk-cccccccc" },
+		]);
+		check("addKeysBulk: persists keys and reloads runtime", added.ok === true && added.added === 2 && mock.controller.getRuntimes().get("fireworks")?.keys.length === 3, JSON.stringify({ added, keys: mock.controller.getRuntimes().get("fireworks")?.keys.map((k) => k.name) }));
+		const strategy = await mock.controller.setStrategy(mock.ctx, "fireworks", "round-robin");
+		check(
+			"setStrategy: saves and applies live",
+			strategy.ok === true &&
+				strategy.effective === "round-robin" &&
+				readConfig(files.configFile).providers[0].strategy === "round-robin" &&
+				mock.controller.getRuntimes().get("fireworks")?.strategy === "round-robin",
+			JSON.stringify(strategy),
+		);
+		const badStrategy = await mock.controller.setStrategy(mock.ctx, "fireworks", "nope");
+		check("setStrategy: rejects invalid strategy", badStrategy.ok === false && typeof badStrategy.error === "string", JSON.stringify(badStrategy));
+		const notes = await mock.controller.setNotifications(mock.ctx, "quiet");
+		check("setNotifications: saves and applies live", notes.ok === true && readConfig(files.configFile).notifications === "quiet" && mock.controller.getConfig()?.notifications === "quiet", JSON.stringify(notes));
+		const settings = await mock.controller.setGlobalSetting(mock.ctx, { cooldownMs: 12345 });
+		check("setGlobalSetting: saves and applies live", settings.ok === true && readConfig(files.configFile).cooldownMs === 12345 && mock.controller.getConfig()?.cooldownMs === 12345, JSON.stringify(settings));
+		const removed = await mock.controller.removeEntry(mock.ctx, "fireworks", "C");
+		check("removeEntry: removes matching entry and reloads", removed.ok === true && readConfig(files.configFile).providers[0].keys.length === 2, JSON.stringify(removed));
+
+		// pinEntry refuses ambiguous case-insensitive names instead of picking the first match.
+		const files2 = scenario("pin-ambiguous", {
+			providers: [
+				{
+					name: "fireworks",
+					keys: [
+						{ name: "Key", value: "sk-11111111" },
+						{ name: "KEY", value: "sk-22222222" },
+					],
+				},
+			],
+		});
+		const mock2 = makeMock({
+			providers: { fireworks: defaultProvider("fireworks") },
+			activeProvider: "fireworks",
+		});
+		await mock2.call("session_start", { type: "session_start", reason: "start" }, mock2.ctx);
+		const before = mock2.setCalls.length;
+		const ambiguous = await mock2.controller.pinEntry(mock2.ctx, "fireworks", "key");
+		check(
+			"pinEntry: refuses ambiguous case-insensitive match and changes nothing",
+			ambiguous.ok === false &&
+				mock2.setCalls.length === before &&
+				readFileSync(files2.configFile, "utf8") === JSON.stringify(readConfig(files2.configFile), null, 2),
+			JSON.stringify({ ambiguous, before, after: mock2.setCalls.length }),
+		);
+	}
+
+	// -----------------------------------------------------------------------
+	// 11. Removed sweep subsystem exports
+	// -----------------------------------------------------------------------
+	check("index.ts: startupSweepEnabled removed", !("startupSweepEnabled" in mod));
+	check("index.ts: no storedCredentialIsOAuth duplicate export", !("storedCredentialIsOAuth" in mod));
+} finally {
+	restoreEnv();
+	try {
+		rmSync(baseDir, { recursive: true, force: true });
+	} catch {
+		// best effort temp cleanup
+	}
+}
+
+console.log(`\n${checks - failures}/${checks} runtime checks pass`);
+if (failures > 0) process.exit(1);
