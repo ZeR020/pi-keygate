@@ -2,7 +2,7 @@
 
 # pi-keygate
 
-**Unified credential pools for [pi](https://pi.dev)** — native API-key and OAuth failover with configurable triggers, provider adapters, and a tabbed TUI.
+Manage multiple API keys and OAuth accounts per provider in [pi](https://pi.dev), with automatic failover when a credential runs out of credits or stops working.
 
 [![CI](https://github.com/ZeR020/pi-keygate/actions/workflows/ci.yml/badge.svg)](https://github.com/ZeR020/pi-keygate/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ZeR020/pi-keygate)](https://github.com/ZeR020/pi-keygate/releases)
@@ -10,8 +10,6 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-6-3178c6.svg)](./tsconfig.json)
 
 </div>
-
-> **No custom providers. No `globalThis.fetch` wrappers.** Requests stay native to pi — `pi-keygate` only chooses which credential pi resolves.
 
 ---
 
@@ -22,7 +20,7 @@ pi install git:github.com/ZeR020/pi-keygate
 ```
 
 <details>
-<summary>Local checkout</summary>
+<summary>Install from a local checkout</summary>
 
 ```bash
 pi install /path/to/pi-keygate
@@ -30,37 +28,32 @@ pi install /path/to/pi-keygate
 
 </details>
 
----
+## Overview
 
-## Why pi-keygate?
+`pi-keygate` groups multiple credentials under a provider ID you already use in pi—built-ins, `models.json` entries, or provider extensions. When a request fails, it switches to the next usable credential and continues through pi's standard credential APIs.
 
-- **One pool for API keys or OAuth** — switches credentials through pi's native `setRuntimeApiKey` and `runtime.credentials.modify`, preserving fields like `accountId`, `clientId`, and `scopes`.
-- **Switch only when you want** — credit exhaustion rotates by default; HTTP `429` rate limits stay opt-in globally or per provider.
-- **Persistent exhaustion state** — depleted API keys stay skipped across restarts in a separate state file until re-enabled or replaced, without touching your main config.
-- **Built-in provider adapters** — handles non-standard errors for `river`, `neuralwatt`, `fireworks`, `openai-codex`, and `openai`, plus custom trigger rules for any provider.
-- **Interactive 3-tab TUI** — run `/keygate` to manage **Pools**, **Triggers**, and **Settings** (`Tab` / `Shift+Tab`), with bulk key paste and `.txt` file import.
-- **Safe by design** — masked keys (`••••last4`), sanitized errors and logs, cross-process file leases, and atomic `0600` writes that never overwrite corrupt JSON.
-
----
+- **API-key and OAuth pools** — keep separate lists of API keys (`keys`) or OAuth logins (`accounts`) for each provider.
+- **Configurable failover triggers** — control whether quota exhaustion, rate limits (`429`), auth errors (`401`/`403`), and OAuth refresh failures rotate credentials, globally or per provider.
+- **Persistent exhaustion tracking** — exhausted API keys are recorded in `~/.pi/agent/pi-keygate-state.json` so they stay skipped across restarts until you re-enable or replace them.
+- **Provider adapters** — includes specific error handling for `river`, `neuralwatt`, `fireworks`, `openai-codex`, and `openai`, along with a conservative fallback and custom regex triggers for other providers.
+- **Tabbed TUI (`/keygate`)** — manage pools, triggers, and settings in three tabs (`Pools`, `Triggers`, `Settings`), including bulk key paste and `.txt` file import.
+- **Rotation strategies** — `failover` (default), `round-robin`, `stalest-first`, `random`, and `quota-first`.
+- **Credential handling** — keys are masked in the UI and notifications (`••••last4`), state and config files are written atomically with mode `0600`, and corrupt JSON files are never overwritten.
 
 ## Default Triggers
 
-Set globally and override per provider:
+Defaults apply globally and can be overridden per provider:
 
 | Trigger | Default | Behavior |
 |---|:---:|---|
-| `quota` | **ON** | `keys`: mark exhausted & rotate · `accounts`: cool down & rotate |
-| `rateLimit` | **OFF** | Optional rotation on HTTP `429` / rate limits |
-| `authError` | **ON** | Cool down & rotate on `401` / `403` |
-| `refreshFailed` | **ON** | Cool down & rotate away from failed OAuth refreshes |
-
-**Strategies:** `failover` *(default)* · `round-robin` · `stalest-first` · `random` · `quota-first`
-
----
+| `quota` | On | `keys`: mark exhausted and rotate. `accounts`: cool down and rotate. |
+| `rateLimit` | Off | Rotate on HTTP `429` / rate-limit errors when enabled. |
+| `authError` | On | Cool down and rotate on `401` / `403`. |
+| `refreshFailed` | On | Cool down and rotate when OAuth token refresh fails. |
 
 ## Configuration
 
-User-level config lives at `~/.pi/agent/pi-keygate.json` *(runtime state at `~/.pi/agent/pi-keygate-state.json`)*.
+Configuration lives in `~/.pi/agent/pi-keygate.json`. Runtime state (the last active entry and exhausted API keys) is stored separately in `~/.pi/agent/pi-keygate-state.json`.
 
 ```json5
 {
@@ -90,50 +83,41 @@ User-level config lives at `~/.pi/agent/pi-keygate.json` *(runtime state at `~/.
 }
 ```
 
-Override paths via `PI_KEYGATE_CONFIG` / `PI_KEYGATE_STATE`, and enable name-only trace logs with `PI_KEYGATE_TRACE`.
-
----
+Environment variable references (`$VAR` / `${VAR}`) are expanded when the config loads. File paths can be overridden with `PI_KEYGATE_CONFIG` and `PI_KEYGATE_STATE`, and `PI_KEYGATE_TRACE` writes credential-name trace logs without secrets.
 
 ## Commands
 
-| Command | Action |
+| Command | Description |
 |---|---|
-| `/keygate` | Open the 3-tab TUI *(headless: print help)* |
-| `/keygate status [provider]` | Show pool state, triggers, cooldowns, and exhaustion |
+| `/keygate` | Open the 3-tab TUI (prints help in headless mode) |
+| `/keygate status [provider]` | Show active entries, triggers, cooldowns, and exhaustion |
 | `/keygate account <provider> [name\|index]` | Pin or switch an entry |
-| `/keygate add <provider> [name]` | Add/update a key or capture the current OAuth login |
+| `/keygate add <provider> [name]` | Add or update a key, or capture the current OAuth login |
 | `/keygate import <provider> <filePath>` | Bulk-import API keys from a `.txt` file |
-| `/keygate enable <provider> [name\|--all]` | Re-enable exhausted API-key entries |
+| `/keygate enable <provider> [name\|--all]` | Re-enable exhausted API keys |
 | `/keygate remove <provider> <name\|index>` | Remove an entry |
-| `/keygate strategy <provider> [strategy]` | Show or set rotation strategy |
-| `/keygate triggers [provider] [key] [on\|off\|inherit]` | Show or set trigger overrides |
-| `/keygate quota [provider] [--all]` | Show quota readings *(`--all` probes now)* |
-| `/keygate notifications [all\|quiet\|silent]` | Show or set notification level |
+| `/keygate strategy <provider> [strategy]` | Show or change the rotation strategy |
+| `/keygate triggers [provider] [key] [on\|off\|inherit]` | Show or change trigger settings |
+| `/keygate quota [provider] [--all]` | Show quota readings (`--all` probes immediately) |
+| `/keygate notifications [all\|quiet\|silent]` | Show or change notification level |
 | `/keygate reset` | Hand providers back to pi and pause routing |
-| `/keygate reload` | Re-read config and resume routing |
-
----
+| `/keygate reload` | Reload config and resume routing |
 
 ## Documentation
 
-| Guide | Covers |
+| Guide | Contents |
 |---|---|
-| [Configuration](docs/configuration.md) | Schema, triggers, adapters, leases, and state file |
-| [Commands](docs/commands.md) | Full command reference and examples |
-| [OAuth](docs/oauth.md) | OAuth pools, attribution, and refresh handling |
-| [Quota](docs/quota.md) | Quota parsing, caching, and `quota-first` strategy |
-| [Provider Recipes](docs/provider-recipes.md) | Ready-made provider configs and adapter notes |
-| [Development](docs/development.md) | Project layout, testing, and publishing |
+| [Configuration](docs/configuration.md) | Config fields, triggers, adapters, leases, and state file |
+| [Commands](docs/commands.md) | Command syntax and examples |
+| [OAuth](docs/oauth.md) | OAuth pools, account attribution, and token refresh |
+| [Quota](docs/quota.md) | Quota parsing, caching, and `quota-first` selection |
+| [Provider Recipes](docs/provider-recipes.md) | Example provider configs and adapter notes |
+| [Development](docs/development.md) | Project structure, tests, and publishing |
 
-Built for **pi 1.11.0** and compatible with **pi 1.0.0** credential APIs. Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
-
----
+Compatible with **pi 1.11.0** and **pi 1.0.0** credential APIs. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md) for contributor notes and release history.
 
 ## Credits & License
 
 MIT License — see [LICENSE](LICENSE).
 
-`pi-keygate` is built on the foundation of `@jeryjs/pi-keyrouter` v1.13.4 by
-[jeryjs](https://github.com/jeryjs) and [prevmaintainer](https://github.com/prevmaintainer), with
-contributions from [lowern1ght](https://github.com/lowern1ght). Maintained by
-[ZeR020](https://github.com/ZeR020).
+Based on `@jeryjs/pi-keyrouter` v1.13.4 by [jeryjs](https://github.com/jeryjs) and [prevmaintainer](https://github.com/prevmaintainer), with contributions from [lowern1ght](https://github.com/lowern1ght). Maintained by [ZeR020](https://github.com/ZeR020).
