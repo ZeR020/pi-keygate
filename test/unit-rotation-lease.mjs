@@ -26,12 +26,12 @@ const sharedDir = fs.mkdtempSync(join(tmpdir(), "kg-unit-claim-"));
 process.env.PI_CODING_AGENT_DIR = leaseHome;
 
 try {
-	const rotation = await import("../rotation.ts");
-	const quota = await import("../quota.ts");
-	const probe = await import("../quota-probe.ts");
-	const notification = await import("../notification.ts");
-	const lease = await import("../lease.ts");
-	const { leaseDir } = await import("../config.ts");
+	const rotation = await import("../src/rotation.ts");
+	const quota = await import("../src/quota.ts");
+	const probe = await import("../src/quota-probe.ts");
+	const notification = await import("../src/notification.ts");
+	const lease = await import("../src/lease.ts");
+	const { leaseDir } = await import("../src/config.ts");
 
 	// -----------------------------------------------------------------------
 	// rotation.ts — wrap-around, persistent exhaustion, urgency, quota-first

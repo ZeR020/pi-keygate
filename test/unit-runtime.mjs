@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 
 process.env.PI_KEYGATE_TRACE = "";
 
-const mod = await import("../index.ts");
+const mod = await import("../src/index.ts");
 const { createKeyGateController, resolveProviderId, sameCredential, listAllRegisteredProviders } = mod;
 
 let checks = 0;

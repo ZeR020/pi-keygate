@@ -20,7 +20,7 @@ const {
 	captureCredential,
 	clearOverlay,
 	hasStoredOAuthLogin,
-} = await import("../oauth.ts");
+} = await import("../src/oauth.ts");
 const {
 	parseAccountCredential,
 	validateCredential,
@@ -30,7 +30,7 @@ const {
 	writeBackCredentials,
 	resolveTriggers,
 	DEFAULT_TRIGGERS,
-} = await import("../config.ts");
+} = await import("../src/config.ts");
 const {
 	notifyRotation,
 	notifyOverloaded,
@@ -41,8 +41,8 @@ const {
 	isRoutineNotifiable,
 	advanceDetail,
 	maskKey,
-} = await import("../notification.ts");
-const { createKeyGateController } = await import("../index.ts");
+} = await import("../src/notification.ts");
+const { createKeyGateController } = await import("../src/index.ts");
 
 let checks = 0;
 let failures = 0;

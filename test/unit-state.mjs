@@ -26,7 +26,7 @@ const {
 	clearExhausted,
 	clearAllActive,
 	keyFingerprint,
-} = await import("../state.ts");
+} = await import("../src/state.ts");
 
 let checks = 0;
 let failures = 0;

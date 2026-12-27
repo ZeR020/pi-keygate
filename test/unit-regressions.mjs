@@ -1,20 +1,20 @@
 #!/usr/bin/env node
 // Focused Wave 7 regression tests: findings #1, #2, #3, #6, #7, #10, #11, #12.
-// Run: node test/unit-wave7.mjs
+// Run: node test/unit-regressions.mjs
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const baseDir = mkdtempSync(join(tmpdir(), "kg-unit-wave7-"));
+const baseDir = mkdtempSync(join(tmpdir(), "kg-unit-regressions-"));
 const traceFile = join(baseDir, "trace.log");
 process.env.PI_KEYGATE_TRACE = traceFile;
 
-const { createKeyGateController } = await import("../index.ts");
-const { keyFingerprint } = await import("../state.ts");
+const { createKeyGateController } = await import("../src/index.ts");
+const { keyFingerprint } = await import("../src/state.ts");
 
-const { leaseDir } = await import("../config.ts");
-const { readOwner, safeName } = await import("../lease.ts");
+const { leaseDir } = await import("../src/config.ts");
+const { readOwner, safeName } = await import("../src/lease.ts");
 let checks = 0;
 let failures = 0;
 const check = (label, ok, detail) => {

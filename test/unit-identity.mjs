@@ -27,7 +27,7 @@ const {
 	isSensitiveIdentityVia,
 	resolveUserPath,
 	validateIdentityPath,
-} = await import("../identity.ts");
+} = await import("../src/identity.ts");
 
 let checks = 0;
 let failures = 0;

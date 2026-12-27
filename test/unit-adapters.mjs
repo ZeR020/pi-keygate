@@ -2,7 +2,7 @@
 // unit-adapters.mjs — provider adapter rules and trigger-gated error classification.
 // Run: node test/unit-adapters.mjs
 
-const { getProviderAdapter, classifyProviderError, shouldAllowKeysOverStoredOAuth } = await import("../adapters.ts");
+const { getProviderAdapter, classifyProviderError, shouldAllowKeysOverStoredOAuth } = await import("../src/adapters.ts");
 
 let checks = 0;
 let failures = 0;

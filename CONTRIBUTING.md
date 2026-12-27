@@ -29,13 +29,13 @@ Every pull request must preserve these invariants:
 
 ## Adding a Provider Adapter
 
-The built-in adapters live in `adapters.ts` (`river`, `neuralwatt`, `fireworks`, `openai-codex`,
+The built-in adapters live in `src/adapters.ts` (`river`, `neuralwatt`, `fireworks`, `openai-codex`,
 `openai`). To support another provider with non-standard error codes:
 
-1. Add a small pure adapter entry in `adapters.ts`.
+1. Add a small pure adapter entry in `src/adapters.ts`.
 2. Add focused unit tests in `test/unit-adapters.mjs` covering both depletion and non-depletion
    errors (especially `429` rate limits that mention quota/budget/balance).
-3. Update the adapter table in `README.md` and `docs/configuration.md`.
+3. Update the adapter table in `docs/configuration.md`.
 
 ## Reporting Provider Errors
 

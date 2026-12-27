@@ -1,104 +1,77 @@
 # Development
 
-_See the [README](../README.md) for what pi-keygate is and how to install it._
+See the [README](../README.md) for installation and usage.
 
 ```bash
-bun install
-bun x tsc --noEmit -p tsconfig.json          # strict + noUncheckedIndexedAccess
-npm test                                     # all unit suites + fake-server selftest + e2e
-npm run test:probe                           # probes pi's runtime credential-store behavior
-npm pack --dry-run --json                    # verify publish contents (zero private docs)
+npm ci --ignore-scripts
+npx tsc --noEmit -p tsconfig.json          # strict + noUncheckedIndexedAccess
+npm test                                   # all unit suites + fake-server selftest + e2e
+PI_CODING_AGENT_DIR=/tmp/pi-probe npm run test:probe
+npm pack --dry-run --json                  # verify publish contents
 ```
 
-`npm test` runs every unit suite in order:
+## Project Layout
 
-```bash
-node test/unit-state.mjs          # separate atomic state store, persistence, corrupt recovery
-node test/unit-config.mjs         # config defaults, triggers, atomic writer, bulk key parser
-node test/unit-adapters.mjs       # 5 provider adapters + generic fallback classification
-node test/unit-rotation-lease.mjs # pure selection, wrap-around, leases
-node test/unit-runtime.mjs        # extension lifecycle wiring, reconciliation, reset pause, settle
-node test/unit-commands.mjs       # /keygate parsing, completions, planners, handlers
-node test/unit-tui.mjs            # 3-tab TUI models, rendering, bulk paste/file import
-node test/unit-oauth.mjs          # OAuth guards, schema, config/notifications, openai OAuth
-node test/unit-identity.mjs       # credential -> account attribution, tripwire, incident replay
-node test/unit-quota.mjs          # quota parsing/formatting/probing/cache
-node test/fake-openai-server.mjs --selftest
-node test/run.mjs                 # end-to-end against real pi + fake OpenAI server
-```
-
-Useful runner flags: `node test/run.mjs rotate` (filter), `oauth-` (OAuth cases), `--verbose`,
-`--keep-open`. `node test/oauth-fixture-smoke.mjs` proves the OAuth fixture works without the
-extension; `node test/verify-runtime-credentials.mjs` is the Pi runtime credential probe.
-
-## End-to-end suite
-
-`test/run.mjs` starts `test/fake-openai-server.mjs` on an OS-assigned free port, spawns real pi runs
-against an **isolated** agent dir, config, and state file, and asserts on independent signals:
-
-1. **server log** — which `Authorization` header each request carried (proof of rotation);
-2. **extension trace** — decisions logged via `PI_KEYGATE_TRACE` (credential names only);
-3. **pi output / RPC events** — recovery, notifications, UI status lines, handled commands;
-4. **fixture files after the run** — `pi-keygate.json`, `pi-keygate-state.json`, `auth.json`, OAuth
-   refresh logs, quota-cache files.
-
-> Nothing touches `~/.pi`. The suite sha256s your real `~/.pi/agent/auth.json` before and after and
-> **fails the run** if it changed.
-
-API-key cases use the `krtest` provider (models.json api-key auth). OAuth cases load
-`test/fixture/oauth-provider.ts`, which registers `kroauth` — an **OAuth-only** provider with no
-`apiKey` auth method, mirroring `openai-codex`. An api-key overlay on such a provider would resolve
-to nothing, so every request proves keygate used the credential store. The fixture models rotating
-refresh tokens so a credential keygate failed to sync back fails as already-used instead of silently
-working. The fake server is scriptable with `sequence` (per-request steps), `byKey` (per-key overrides
-that do not bleed into sequence steps), string shorthands with full preset metadata, `hang`, `drop`,
-`badJson`, header scripting, and `usage.byKey` for per-entry quota probes.
-
-Multi-run cases (`runs: [...]`) reuse the same config/state across separate pi processes to test
-persistence across restart (e.g. exhausted keys survive restart). Each run resets the server plan/log
-and trace file while keeping the state file.
-
-## Source layout
-
-```
-index.ts          extension entry: hooks, controller actions, hot-path failover, continuation
-types.ts          shared config/state/adapter/quota types
-config.ts         config load/normalize, triggers, unified locked atomic updateConfigFile, bulk keys
-state.ts          separate atomic 0600 pi-keygate-state.json (active + persistent exhausted)
-adapters.ts       5 source-verified provider adapters + generic fallback classifier
-rotation.ts       pure entry selection, strategy, quota urgency, availability
-oauth.ts          Pi credential-store install/capture/clearOverlay helpers
-identity.ts       JWT/JSON/base64 identity attribution & overwrite tripwire
-lease.ts          cross-process wx leases with pid/race checks
-guard.ts          ownership-safe unique reclaim guards and PID liveness helpers
-notification.ts   gated notifications (all/quiet/silent; exhaustion always shown)
-quota.ts          quota parsing/merge/formatting; quota-probe.ts HTTP prober; quota-cache.ts shared cache
-commands.ts       /keygate parsing, completions, planners, CLI handlers
-tui.ts            3-tab interactive TUI (Pools / Triggers / Settings) + bulk import
-schema.json       JSON Schema for pi-keygate.json
+```text
+src/
+  index.ts          extension entry: hooks, controller actions, failover, continuation
+  types.ts          shared config, state, adapter, and quota types
+  config.ts         config loading, triggers, atomic writer, bulk key parser
+  state.ts          separate atomic 0600 pi-keygate-state.json store
+  adapters.ts       provider adapters and generic error classifier
+  rotation.ts       entry selection, strategies, and quota urgency
+  oauth.ts          pi credential-store install/capture/clearOverlay helpers
+  identity.ts       identity attribution and overwrite tripwire
+  lease.ts          cross-process wx leases
+  guard.ts          ownership-safe unique reclaim guards and PID liveness helpers
+  notification.ts   gated notifications (all/quiet/silent; exhaustion always shown)
+  quota.ts          quota parsing, merging, and formatting
+  quota-probe.ts    HTTP quota prober
+  quota-cache.ts    shared cross-process quota cache
+  commands.ts       /keygate CLI parsing, completions, and handlers
+  tui.ts            3-tab interactive TUI (Pools / Triggers / Settings)
+docs/               user and developer documentation
 test/
   fake-openai-server.mjs  scriptable OpenAI-compatible test endpoint
-  run.mjs                 e2e suite (API-key + quota + router + OAuth cases)
-  fixture/                isolated agent dir, models, OAuth/router provider fixtures
-  unit-*.mjs              focused unit suites listed above
+  run.mjs                 end-to-end test suite
+  fixture/                isolated agent dir and provider fixtures
+  unit-*.mjs              focused unit test suites
+schema.json         JSON Schema for pi-keygate.json
 ```
 
-## Notes for contributors
+## Test Suites
 
-- Keep `/keygate` command handlers in `commands.ts` and TUI code in `tui.ts`; `index.ts` wires them
-  and owns lifecycle/runtime state. Do not duplicate command handlers in `index.ts`.
-- Hot path invariant: key swaps/exhaustion write only `pi-keygate-state.json`, never
-  `pi-keygate.json`, and never wrap `globalThis.fetch` or mutate provider requests.
-- Never log/notify/trace raw keys, tokens, or JSON parser messages that may quote secrets. Use
-  masked `••••last4` and entry names only.
-- Config/state/cache writes must remain atomic `0600` under a lock and never overwrite corrupt JSON.
-- Keep `package.json` `files` explicit so only public runtime files and docs are packed (`npm pack --dry-run --json`).
-- The runtime credential probe (`test/verify-runtime-credentials.mjs`) resolves pi's package install
-  path (or `PI_PKG_ROOT` override) to reach the non-exported `ReadOnlyAuthStorage`; keep it green when
-  bumping pi.
+`npm test` runs all unit suites, the fake-server selftest, and the end-to-end suite in order:
+
+- `test/unit-state.mjs` — separate atomic state store, persistence, corrupt recovery
+- `test/unit-config.mjs` — config defaults, triggers, atomic writer, bulk parser
+- `test/unit-adapters.mjs` — provider adapters and generic fallback classification
+- `test/unit-rotation-lease.mjs` — selection logic, wrap-around, leases
+- `test/unit-runtime.mjs` — lifecycle hooks, reconciliation, reset pause, continuation
+- `test/unit-commands.mjs` — `/keygate` parsing, completions, handlers
+- `test/unit-tui.mjs` — 3-tab TUI view models, rendering, bulk import
+- `test/unit-oauth.mjs` — OAuth guards, schema, notifications, OpenAI OAuth
+- `test/unit-identity.mjs` — credential attribution and tripwire
+- `test/unit-quota.mjs` — quota parsing, formatting, probing, caching
+- `test/unit-regressions.mjs` — security, concurrency, and edge-case regressions
+- `test/run.mjs` — end-to-end suite against real pi and `fake-openai-server.mjs`
+
+Useful runner flags: `node test/run.mjs <filter>`, `--verbose`, `--keep-open`. Nothing in the suite
+modifies `~/.pi/agent/auth.json` — `test/run.mjs` verifies its SHA-256 before and after every run.
+
+## Contributor Notes
+
+- Keep `/keygate` command handlers in `src/commands.ts` and TUI code in `src/tui.ts`;
+  `src/index.ts` wires them and owns lifecycle/runtime state.
+- Key swaps and credit exhaustion write only `pi-keygate-state.json`, never `pi-keygate.json`, and
+  never wrap `globalThis.fetch` or mutate provider requests.
+- Never log, notify, trace, or commit raw keys, tokens, or corrupt JSON contents.
+- Config, state, and cache writes must remain exclusive atomic `0600` files under locks and never
+  overwrite corrupt JSON.
+- Keep `package.json` `files` explicit so only runtime files and public docs are packed.
 
 ## Publishing
 
-Releases verify on `.github/workflows/publish.yml` for every `v*` tag (typecheck and tag matches
-`package.json`). Actual npm publishing uses npm Trusted Publishing / provenance and stays gated
-behind the repository variable `ENABLE_NPM_PUBLISH=true` until configured on npmjs.com.
+CI (`.github/workflows/ci.yml`) runs typecheck, `npm test`, and `npm run test:probe` on pushes and
+pull requests. Tag pushes (`v*`) run `.github/workflows/publish.yml` to verify typecheck and tag
+version; npm Trusted Publishing is gated behind `ENABLE_NPM_PUBLISH=true`.

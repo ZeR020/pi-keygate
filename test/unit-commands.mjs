@@ -14,8 +14,8 @@ const {
 	parseCommandArgs,
 	planKeyAddition,
 	planOAuthAddition,
-} = await import("../commands.ts");
-const { DEFAULT_TRIGGERS } = await import("../config.ts");
+} = await import("../src/commands.ts");
+const { DEFAULT_TRIGGERS } = await import("../src/config.ts");
 
 let checks = 0;
 let failures = 0;
@@ -622,8 +622,8 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 // ---------------------------------------------------------------------------
 
 {
-	const { createKeyGateController } = await import("../index.ts");
-	const { leaseOwner } = await import("../lease.ts");
+	const { createKeyGateController } = await import("../src/index.ts");
+	const { leaseOwner } = await import("../src/lease.ts");
 	const config = makeConfig([
 		{
 			name: "fireworks",

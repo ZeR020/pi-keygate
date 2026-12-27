@@ -63,14 +63,14 @@ const {
 	readSnapshotFromBody,
 	readSnapshotFromHeaders,
 	splitPath,
-} = await import("../quota.ts");
+} = await import("../src/quota.ts");
 const {
 	QuotaProbes,
 	buildRequest,
 	probeKey,
 	resolveCredential,
-} = await import("../quota-probe.ts");
-const { compareQuotaUrgency, pickNextKey, pickStrategyNext } = await import("../rotation.ts");
+} = await import("../src/quota-probe.ts");
+const { compareQuotaUrgency, pickNextKey, pickStrategyNext } = await import("../src/rotation.ts");
 // config.ts is the only module this file needs that pulls pi's SDK in, and this
 // is a plain `node` process. If THAT import fails for an environment reason — a
 // version-skewed install of @earendil-works/pi-coding-agent whose dist imports a
@@ -83,7 +83,7 @@ let normalizeQuota;
 let normalizeStrategy;
 let configImportError;
 try {
-	({ normalizeQuota, normalizeStrategy } = await import("../config.ts"));
+	({ normalizeQuota, normalizeStrategy } = await import("../src/config.ts"));
 } catch (error) {
 	const message = error instanceof Error ? error.message : String(error);
 	if (!/does not provide an export named|ERR_MODULE_NOT_FOUND|Cannot find (module|package)/.test(message)) {
@@ -2748,7 +2748,7 @@ check("isBucketSpent: remaining 5 is NOT spent", isBucketSpent(quotaBucket({ rem
 // ---------------------------------------------------------------------------
 
 if (configImportError === undefined) {
-	const { endpointConcurrency, DEFAULT_CONCURRENCY, MAX_CONCURRENCY } = await import("../quota.ts");
+	const { endpointConcurrency, DEFAULT_CONCURRENCY, MAX_CONCURRENCY } = await import("../src/quota.ts");
 	const withConcurrency = (value) =>
 		norm({
 			from: "endpoint",
@@ -2777,7 +2777,7 @@ if (configImportError === undefined) {
 }
 
 {
-	const { endpointConcurrency, DEFAULT_CONCURRENCY, MAX_CONCURRENCY } = await import("../quota.ts");
+	const { endpointConcurrency, DEFAULT_CONCURRENCY, MAX_CONCURRENCY } = await import("../src/quota.ts");
 	const ep = (concurrency) => ({ endpoint: { url: "https://x.example/usage", ...(concurrency === undefined ? {} : { concurrency }) } });
 	check("endpointConcurrency: unset is the default", endpointConcurrency(ep(undefined)) === DEFAULT_CONCURRENCY && DEFAULT_CONCURRENCY === 8);
 	check("endpointConcurrency: a configured value is used", endpointConcurrency(ep(5)) === 5);
@@ -2791,7 +2791,7 @@ if (configImportError === undefined) {
 // ---------------------------------------------------------------------------
 
 {
-	const { parseRetryStep, parseWaitDuration, parseRetryAfterMs, retryPolicy } = await import("../quota.ts");
+	const { parseRetryStep, parseWaitDuration, parseRetryAfterMs, retryPolicy } = await import("../src/quota.ts");
 
 	check(
 		"onerror: wait durations parse (ms, s, m, bare seconds)",
@@ -2982,7 +2982,7 @@ if (configImportError === undefined) {
 // ---------------------------------------------------------------------------
 
 {
-	const { cacheVerdict, FORCED_PASS_FLOOR_MS } = await import("../quota.ts");
+	const { cacheVerdict, FORCED_PASS_FLOOR_MS } = await import("../src/quota.ts");
 	const snap = (fetchedAt, source = "endpoint") => ({ buckets: [{ id: "a", kind: "window", unit: "percent", usedPct: 1 }], source, fetchedAt });
 	const verdict = (over) => cacheVerdict({ force: false, all: false, ttlMs: 60_000, now: NOW, snapshot: undefined, attemptedAt: undefined, ...over });
 	check("verdict: nothing known means probe", verdict({}) === "probe");
@@ -3023,7 +3023,7 @@ if (configImportError === undefined) {
 	const osm = await import("node:os");
 	const pathm = await import("node:path");
 	const { spawn, spawnSync } = await import("node:child_process");
-	const { QuotaCacheStore, endpointOrigin, claimTtlMs, cleanError } = await import("../quota-cache.ts");
+	const { QuotaCacheStore, endpointOrigin, claimTtlMs, cleanError } = await import("../src/quota-cache.ts");
 	const dir = fsm.mkdtempSync(pathm.join(osm.tmpdir(), "kr-qcache-"));
 	// A second, genuinely live process: the claim cases need an owner that is not us.
 	const other = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
@@ -3161,7 +3161,7 @@ if (configImportError === undefined) {
 			result.error.includes("https://api.example"),
 		String(result.error),
 	);
-	const { cleanError } = await import("../quota-cache.ts");
+	const { cleanError } = await import("../src/quota-cache.ts");
 	check(
 		"#3 quota cache cleanError redacts secret-bearing error text",
 		cleanError("auth failed for sk-secret-123456")?.includes("sk-secret") === false,

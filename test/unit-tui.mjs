@@ -20,7 +20,7 @@ const {
 	openKeyGateTui,
 	renderTui,
 	settingsRows,
-} = await import("../tui.ts");
+} = await import("../src/tui.ts");
 let checks = 0;
 let failures = 0;
 const check = (label, ok, detail) => {

@@ -48,7 +48,7 @@
     }
   ],
   "type": "module",
-  "main": "index.ts",
+  "main": "src/index.ts",
   "directories": {
     "doc": "docs",
     "test": "test"
@@ -64,25 +64,25 @@
     "docs/quota.md",
     "schema.json",
     "CHANGELOG.md",
-    "index.ts",
-    "types.ts",
-    "config.ts",
-    "state.ts",
-    "adapters.ts",
-    "rotation.ts",
-    "oauth.ts",
-    "identity.ts",
-    "lease.ts",
-    "guard.ts",
-    "notification.ts",
-    "quota.ts",
-    "quota-probe.ts",
-    "quota-cache.ts",
-    "commands.ts",
-    "tui.ts"
+    "src/index.ts",
+    "src/types.ts",
+    "src/config.ts",
+    "src/state.ts",
+    "src/adapters.ts",
+    "src/rotation.ts",
+    "src/oauth.ts",
+    "src/identity.ts",
+    "src/lease.ts",
+    "src/guard.ts",
+    "src/notification.ts",
+    "src/quota.ts",
+    "src/quota-probe.ts",
+    "src/quota-cache.ts",
+    "src/commands.ts",
+    "src/tui.ts"
   ],
   "scripts": {
-    "test": "node test/unit-state.mjs && node test/unit-config.mjs && node test/unit-adapters.mjs && node test/unit-rotation-lease.mjs && node test/unit-runtime.mjs && node test/unit-commands.mjs && node test/unit-tui.mjs && node test/unit-oauth.mjs && node test/unit-identity.mjs && node test/unit-quota.mjs && node test/unit-wave7.mjs && node test/fake-openai-server.mjs --selftest && node test/run.mjs",
+    "test": "node test/unit-state.mjs && node test/unit-config.mjs && node test/unit-adapters.mjs && node test/unit-rotation-lease.mjs && node test/unit-runtime.mjs && node test/unit-commands.mjs && node test/unit-tui.mjs && node test/unit-oauth.mjs && node test/unit-identity.mjs && node test/unit-quota.mjs && node test/unit-regressions.mjs && node test/fake-openai-server.mjs --selftest && node test/run.mjs",
     "test:e2e": "node test/run.mjs",
     "test:unit": "node test/unit-oauth.mjs",
     "test:identity": "node test/unit-identity.mjs",
@@ -108,7 +108,7 @@
   },
   "pi": {
     "extensions": [
-      "./index.ts"
+      "./src/index.ts"
     ]
   }
 }

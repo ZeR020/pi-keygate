@@ -34,7 +34,7 @@ const {
 	writeBackSettings,
 	writeBackStrategy,
 	writeBackTriggers,
-} = await import("../config.ts");
+} = await import("../src/config.ts");
 
 let failures = 0;
 let checks = 0;

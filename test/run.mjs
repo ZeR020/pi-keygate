@@ -48,7 +48,7 @@ const KEYGATE_STATE = join(PI_HOME, "pi-keygate-state.json");
 const ARTIFACTS = join(HERE, "artifacts");
 const TRACE = join(ARTIFACTS, "trace.log");
 const SERVER_LOG = join(ARTIFACTS, "server.log");
-const EXTENSION_ENTRY = join(ROOT, "index.ts");
+const EXTENSION_ENTRY = join(ROOT, "src", "index.ts");
 /** The OAuth-only fixture provider, loaded in addition to the extension. */
 const OAUTH_PROVIDER = join(HERE, "fixture", "oauth-provider.ts");
 /** The virtual/router fixture provider for router-model cases. */
