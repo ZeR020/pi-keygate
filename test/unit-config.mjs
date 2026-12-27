@@ -394,8 +394,11 @@ try {
 		"utf8",
 	);
 	process.env.PI_KEYGATE_CONFIG = credFile;
+	const credOnDisk = { type: "oauth", access: "old", refresh: "r1", expires: 1, accountId: "keep" };
+	const credSeen = new Map([["cline\u0000a1", credOnDisk]]);
 	const credUpdate = writeBackCredentials(
 		new Map([["cline\u0000a1", { type: "oauth", access: "new", refresh: "r1", expires: 2 }]]),
+		{ expected: credSeen },
 	);
 	const credAfter = JSON.parse(readFileSync(credFile, "utf8"));
 	check(
@@ -409,8 +412,8 @@ try {
 	);
 	check(
 		"an identical credential write is a no-op",
-		"updated" in writeBackCredentials(new Map([["cline\u0000a1", { type: "oauth", access: "new", refresh: "r1", expires: 2 }]])) &&
-			writeBackCredentials(new Map([["cline\u0000a1", { type: "oauth", access: "new", refresh: "r1", expires: 2 }]])).updated === 0,
+		"updated" in writeBackCredentials(new Map([["cline\u0000a1", { type: "oauth", access: "new", refresh: "r1", expires: 2 }]]), { expected: credSeen }) &&
+			writeBackCredentials(new Map([["cline\u0000a1", { type: "oauth", access: "new", refresh: "r1", expires: 2 }]]), { expected: credSeen }).updated === 0,
 	);
 
 	const strategyFile = join(root, "strategy.json");
@@ -796,6 +799,134 @@ try {
 			"config partial-write failure removes the owned temp and preserves the original",
 			injected && "error" in result && /ENOSPC/.test(result.error) && readFileSync(partialConfig, "utf8") === partialSeed && leftovers.length === 0,
 			JSON.stringify({ injected, result, leftovers }),
+		);
+	}
+
+	// -----------------------------------------------------------------------
+	// H1: account ownership across the persistence boundary
+	// -----------------------------------------------------------------------
+	{
+		const h1File = join(root, "h1-ownership.json");
+		const alice = { type: "oauth", access: "alice-access", refresh: "alice-refresh", expires: 100, accountId: "alice" };
+		const bob = { type: "oauth", access: "bob-access", refresh: "bob-refresh", expires: 100, accountId: "bob" };
+		const aliceRefreshed = { ...alice, access: "alice-access-2", refresh: "alice-refresh-2", expires: 200 };
+		const bobRefreshed = { ...bob, access: "bob-access-2", refresh: "bob-refresh-2", expires: 200 };
+		const seed = (credentials) => ({
+			providers: [{ name: "openai", accounts: credentials.map((credential, index) => ({ name: "work", credential, slot: index })) }],
+		});
+		const write = (value) => writeFileSync(h1File, JSON.stringify(value, null, 2) + "\n", "utf8");
+		const read = () => JSON.parse(readFileSync(h1File, "utf8"));
+		const key = "openai\u0000work";
+		const expected = new Map([[key, alice]]);
+		process.env.PI_KEYGATE_CONFIG = h1File;
+
+		write(seed([alice]));
+		const normal = writeBackCredentials(new Map([[key, aliceRefreshed]]), { expected });
+		check(
+			"H1: a refresh is written when disk still holds the credential the caller saw",
+			"updated" in normal && normal.updated === 1 && read().providers[0].accounts[0].credential.access === "alice-access-2",
+			JSON.stringify({ normal, disk: read().providers[0].accounts[0].credential }),
+		);
+
+		write(seed([bob]));
+		const replaced = writeBackCredentials(new Map([[key, aliceRefreshed]]), { expected });
+		check(
+			"H1: an entry another writer replaced with a different account is never overwritten",
+			"conflict" in replaced && replaced.conflict === true && read().providers[0].accounts[0].credential.access === "bob-access",
+			JSON.stringify({ replaced, disk: read().providers[0].accounts[0].credential }),
+		);
+		check(
+			"H1: the refusal names the entry, never a credential value",
+			"conflict" in replaced && /work/.test(replaced.error) && !/alice|bob|access|refresh/.test(replaced.error),
+			"conflict" in replaced ? replaced.error : JSON.stringify(replaced),
+		);
+
+		// Same account, another session already wrote its newer credential.
+		write(seed([bobRefreshed]));
+		const concurrent = writeBackCredentials(new Map([[key, bobRefreshed]]), { expected: new Map([[key, bob]]) });
+		check(
+			"H1: the same account updated by another session is accepted (and is a no-op when already current)",
+			"updated" in concurrent && read().providers[0].accounts[0].credential.access === "bob-access-2",
+			JSON.stringify({ concurrent, disk: read().providers[0].accounts[0].credential }),
+		);
+
+		// Opaque credentials: a changed disk copy cannot be proven to be the same account.
+		const opaqueA = { type: "oauth", access: "opaque-a", refresh: "opaque-r-a", expires: 100 };
+		const opaqueB = { type: "oauth", access: "opaque-b", refresh: "opaque-r-b", expires: 100 };
+		write(seed([opaqueB]));
+		const opaque = writeBackCredentials(new Map([[key, { ...opaqueA, expires: 200 }]]), { expected: new Map([[key, opaqueA]]) });
+		check(
+			"H1: an opaque credential that changed on disk is refused as ambiguous",
+			"conflict" in opaque && read().providers[0].accounts[0].credential.access === "opaque-b",
+			JSON.stringify({ opaque, disk: read().providers[0].accounts[0].credential }),
+		);
+
+		// Two entries with the same name on disk: which one is "work" is undecidable.
+		write(seed([alice, bob]));
+		const before = readFileSync(h1File, "utf8");
+		const ambiguous = writeBackCredentials(new Map([[key, aliceRefreshed]]), { expected });
+		check(
+			"H1: a duplicate entry name on disk refuses the write instead of updating every match",
+			"conflict" in ambiguous && readFileSync(h1File, "utf8") === before,
+			JSON.stringify({ ambiguous, changed: readFileSync(h1File, "utf8") !== before }),
+		);
+
+		// A credential that is no longer an OAuth login is not something keygate may replace.
+		write(seed([{ type: "api_key", key: "sk-stored-key" }]));
+		const foreign = writeBackCredentials(new Map([[key, aliceRefreshed]]), { expected });
+		check(
+			"H1: an entry that is no longer an OAuth login is a conflict",
+			"conflict" in foreign && read().providers[0].accounts[0].credential.type === "api_key",
+			JSON.stringify({ foreign, disk: read().providers[0].accounts[0].credential }),
+		);
+
+		// Explicit per-entry update (used by /keygate add and account capture) verifies the same way.
+		write(seed([bob]));
+		const poolConflict = writeBackPoolEntry("openai", "update", { name: "work", credential: aliceRefreshed, expected: alice });
+		check(
+			"H1: an explicit entry update refuses to replace a different account than the one it saw",
+			"error" in poolConflict && read().providers[0].accounts[0].credential.access === "bob-access",
+			JSON.stringify({ poolConflict, disk: read().providers[0].accounts[0].credential }),
+		);
+		write(seed([alice]));
+		const poolOk = writeBackPoolEntry("openai", "update", { name: "work", credential: aliceRefreshed, expected: alice });
+		check(
+			"H1: an explicit entry update replaces the account it saw",
+			"updated" in poolOk && poolOk.updated === 1 && read().providers[0].accounts[0].credential.access === "alice-access-2",
+			JSON.stringify({ poolOk, disk: read().providers[0].accounts[0].credential }),
+		);
+
+		// Normalization: a duplicate entry name can never make one slot ambiguous.
+		write({
+			providers: [
+				{
+					name: "openai",
+					accounts: [
+						{ name: "work", credential: alice },
+						{ name: "work", credential: bob },
+						{ name: "home", credential: alice },
+					],
+				},
+				{ name: "fireworks", keys: [{ name: "k", value: "sk-aaaaaaaa" }, { name: "k", value: "sk-bbbbbbbb" }] },
+			],
+		});
+		const deduped = loadConfig();
+		const openai = deduped.providers.find((pool) => pool.name === "openai");
+		const fireworks = deduped.providers.find((pool) => pool.name === "fireworks");
+		check(
+			"H1: duplicate entry names are rejected during normalization, keeping the first",
+			openai?.accounts?.length === 2 &&
+				openai.accounts[0].credential?.accountId === "alice" &&
+				openai.accounts[1].name === "home" &&
+				fireworks?.keys?.length === 1 &&
+				fireworks.keys[0].value === "sk-aaaaaaaa",
+			JSON.stringify(deduped.providers),
+		);
+		check(
+			"H1: a rejected duplicate entry is reported, not dropped silently",
+			(deduped.warnings ?? []).some((warning) => /duplicate account name "work"/.test(warning)) &&
+				(deduped.warnings ?? []).some((warning) => /duplicate key name "k"/.test(warning)),
+			JSON.stringify(deduped.warnings),
 		);
 	}
 } finally {

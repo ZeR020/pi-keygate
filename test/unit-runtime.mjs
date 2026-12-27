@@ -100,6 +100,8 @@ function makeMock(opts = {}) {
 			async modify(providerId, fn) {
 				events.push({ type: "modify", providerId });
 				storeCalls.modifies += 1;
+				// A hook that stands in for "another window changed pi's credential" just before the write.
+				if (opts.beforeModify) opts.beforeModify(providerId);
 				const current = clone(stored.get(providerId));
 				const next = await fn(current);
 				if (next !== undefined) stored.set(providerId, clone(next));
@@ -311,7 +313,15 @@ try {
 		mock.setStored("openai", makeOAuth({ access: "live-matched-a", refresh: "old-refresh", expires: 9_000_000_000_005, clientId: "issued-client", scopes: ["openid"] }));
 		await mock.call("before_agent_start", { type: "before_agent_start" }, mock.ctx);
 		const resolved = readConfig(files.configFile).providers[0].accounts[0];
-		check("session_start: preservation clears once the live login is unambiguously attributed", mock.storeCalls.modifies === 1 && runtime?.currentIndex === 0 && runtime?.injecting === true && resolved.credential.access === "live-matched-a" && mock.stored.get("openai")?.access === "live-matched-a", JSON.stringify({ modifies: mock.storeCalls.modifies, currentIndex: runtime?.currentIndex, access: resolved.credential.access }));
+		check(
+			"session_start: preservation clears once the live login is unambiguously attributed (adopted, never rewritten)",
+			mock.storeCalls.modifies === 0 &&
+				runtime?.currentIndex === 0 &&
+				runtime?.injecting === false &&
+				resolved.credential.access === "live-matched-a" &&
+				mock.stored.get("openai")?.access === "live-matched-a",
+			JSON.stringify({ modifies: mock.storeCalls.modifies, currentIndex: runtime?.currentIndex, injecting: runtime?.injecting, access: resolved.credential.access }),
+		);
 	}
 
 	// An older unmatched credential is stale, not a newer login to preserve.
@@ -1210,6 +1220,328 @@ try {
 	}
 
 	// -----------------------------------------------------------------------
+	// -----------------------------------------------------------------------
+	// 12. v0.2 H1–H4: account ownership, drift routing, logout and reload
+	// -----------------------------------------------------------------------
+	const poolAccount = (name, overrides = {}) => ({
+		name,
+		credential: makeOAuth({
+			access: `access-${name}`,
+			refresh: `refresh-${name}`,
+			expires: 9_000_000_000_000,
+			accountId: name,
+			...overrides,
+		}),
+	});
+	const oauthRegistry = () => ({ openai: defaultProvider("openai", { apiKey: {}, oauth: {} }) });
+	const accountsOf = (file) => readConfig(file).providers[0].accounts;
+	const liveOf = (account) => ({ ...account.credential });
+
+	// H1: two sessions, one named entry. The other session replaces it; this session's later
+	// refresh must not put its own account back.
+	{
+		const alice = poolAccount("work", { accountId: "alice" });
+		const bob = poolAccount("work", { accountId: "bob", access: "bob-access", refresh: "bob-refresh" });
+		const files = scenario("h1-two-sessions", { providers: [{ name: "openai", accounts: [alice] }] });
+		const mock = makeMock({ providers: oauthRegistry(), stored: { openai: liveOf(alice) }, activeProvider: "openai" });
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		writeFileSync(files.configFile, JSON.stringify({ providers: [{ name: "openai", accounts: [bob] }] }, null, 2));
+		mock.setStored(
+			"openai",
+			makeOAuth({ ...alice.credential, access: "alice-access-2", refresh: "alice-refresh-2", expires: 9_000_000_000_500 }),
+		);
+		await mock.call("before_agent_start", { type: "before_agent_start" }, mock.ctx);
+		const saved = accountsOf(files.configFile)[0].credential;
+		check(
+			"H1: a refresh from a stale session never overwrites the account another session installed",
+			saved.accountId === "bob" && saved.access === "bob-access" && saved.refresh === "bob-refresh",
+			JSON.stringify(saved),
+		);
+		check(
+			"H1: the refusal is reported without any credential value",
+			mock.notifications.some((entry) => /refused/i.test(entry.message) && /work/.test(entry.message)) &&
+				!JSON.stringify(mock.notifications).includes("alice-access-2") &&
+				!JSON.stringify(mock.notifications).includes("alice-refresh-2"),
+			JSON.stringify(mock.notifications),
+		);
+	}
+
+	// H1: a duplicate entry name is rejected at load and can never be written back over.
+	{
+		const alice = poolAccount("work", { accountId: "alice" });
+		const bob = poolAccount("work", { accountId: "bob", access: "bob-access", refresh: "bob-refresh" });
+		const files = scenario("h1-duplicate-names", { providers: [{ name: "openai", accounts: [alice, bob] }] });
+		const mock = makeMock({ providers: oauthRegistry(), stored: { openai: liveOf(alice) }, activeProvider: "openai" });
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const runtime = mock.controller.getRuntimes().get("openai");
+		check(
+			"H1: a duplicate account name loads one slot and says so",
+			runtime?.keys.length === 1 && runtime.keys[0].name === "work" && mock.notifications.some((entry) => /duplicate account name/.test(entry.message)),
+			JSON.stringify({ keys: runtime?.keys.map((key) => key.name), notifications: mock.notifications }),
+		);
+		const before = readFileSync(files.configFile, "utf8");
+		mock.setStored("openai", makeOAuth({ ...alice.credential, access: "alice-access-2", expires: 9_000_000_000_500 }));
+		await mock.call("before_agent_start", { type: "before_agent_start" }, mock.ctx);
+		check(
+			"H1: a refresh is never written into a config that still has two entries with that name",
+			readFileSync(files.configFile, "utf8") === before,
+			readFileSync(files.configFile, "utf8"),
+		);
+	}
+
+	// H2: /login as another pooled account while keygate believes a different one is in use.
+	{
+		const files = scenario(
+			"h2-drift-routing",
+			{ providers: [{ name: "openai", accounts: [poolAccount("A"), poolAccount("B")] }] },
+			{ state: { version: 1, providers: { openai: { active: "A" } } } },
+		);
+		const mock = makeMock({ providers: oauthRegistry(), stored: { openai: liveOf(poolAccount("A")) }, activeProvider: "openai" });
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const runtime = mock.controller.getRuntimes().get("openai");
+		const pinned = await mock.controller.pinEntry(mock.ctx, "openai", "A");
+		check(
+			"H2 setup: A is active and pinned",
+			pinned.ok === true && pinned.alreadyUsing === true && runtime?.currentIndex === 0 && runtime?.pinned === true,
+			JSON.stringify({ pinned, currentIndex: runtime?.currentIndex }),
+		);
+		mock.setStored(
+			"openai",
+			makeOAuth({ access: "login-b", refresh: "login-b-refresh", expires: 9_000_000_000_900, accountId: "B" }),
+		);
+		await mock.call("before_agent_start", { type: "before_agent_start" }, mock.ctx);
+		check(
+			"H2: drift moves routing to the account pi actually holds",
+			runtime?.currentIndex === 1 &&
+				runtime?.pinned === false &&
+				readState(files.stateFile)?.providers?.openai?.active === "B" &&
+				runtime?.keys[1]?.credential?.access === "login-b",
+			JSON.stringify({ currentIndex: runtime?.currentIndex, pinned: runtime?.pinned, state: readState(files.stateFile) }),
+		);
+		check(
+			"H2: the login is written to the account it belongs to, not the one keygate believed was active",
+			accountsOf(files.configFile)[1].credential.access === "login-b" && accountsOf(files.configFile)[0].credential.access === "access-A",
+			JSON.stringify(accountsOf(files.configFile).map((account) => [account.name, account.credential.access])),
+		);
+		await mock.call("message_end", errorMessage("openai", "401 Unauthorized"), mock.ctx);
+		check(
+			"H2: the next failure is attributed to the account that served it",
+			runtime?.keys[1]?.failures === 1 && runtime?.keys[0]?.failures === 0,
+			JSON.stringify(runtime?.keys.map((key) => [key.name, key.failures])),
+		);
+	}
+
+	// H2: the pin fast path must verify that pi holds the requested account.
+	{
+		const files = scenario(
+			"h2-pin-verifies-installed",
+			{ providers: [{ name: "openai", accounts: [poolAccount("A"), poolAccount("B")] }] },
+			{ state: { version: 1, providers: { openai: { active: "A" } } } },
+		);
+		const mock = makeMock({ providers: oauthRegistry(), stored: { openai: liveOf(poolAccount("A")) }, activeProvider: "openai" });
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const runtime = mock.controller.getRuntimes().get("openai");
+		mock.setStored(
+			"openai",
+			makeOAuth({ access: "login-b", refresh: "login-b-refresh", expires: 9_000_000_000_900, accountId: "B" }),
+		);
+		const result = await mock.controller.pinEntry(mock.ctx, "openai", "A");
+		check(
+			"H2: pinning A while pi holds B installs A instead of reporting it already in use",
+			result.ok === true &&
+				result.alreadyUsing === false &&
+				mock.stored.get("openai")?.access === "access-A" &&
+				runtime?.currentIndex === 0 &&
+				runtime?.pinned === true,
+			JSON.stringify({ result, stored: mock.stored.get("openai")?.access, currentIndex: runtime?.currentIndex }),
+		);
+		check(
+			"H2: the login pi held was captured into its own slot before A was installed",
+			accountsOf(files.configFile)[1].credential.access === "login-b" && accountsOf(files.configFile)[0].credential.access === "access-A",
+			JSON.stringify(accountsOf(files.configFile).map((account) => [account.name, account.credential.access])),
+		);
+		await mock.call("message_end", errorMessage("openai", "401 Unauthorized"), mock.ctx);
+		check(
+			"H2: after a verified pin the next request is attributed to A",
+			runtime?.keys[0]?.failures === 1 && runtime?.keys[1]?.failures === 0,
+			JSON.stringify({ failures: runtime?.keys.map((key) => [key.name, key.failures]) }),
+		);
+	}
+
+	// H3: /logout followed by shutdown.
+	{
+		scenario("h3-logout-shutdown", { providers: [{ name: "openai", accounts: [poolAccount("A")] }] });
+		const mock = makeMock({ providers: oauthRegistry(), stored: { openai: liveOf(poolAccount("A")) }, activeProvider: "openai" });
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		mock.stored.delete("openai");
+		await mock.call("session_shutdown", { type: "session_shutdown" }, mock.ctx);
+		check(
+			"H3: /logout survives shutdown — keygate never reinstalls a pool account",
+			mock.stored.has("openai") === false && mock.storeCalls.modifies === 0,
+			JSON.stringify({ stored: mock.stored.get("openai"), modifies: mock.storeCalls.modifies }),
+		);
+	}
+
+	// H3: a stored API key, a read error and an expired login are all left exactly as they are.
+	{
+		scenario("h3-api-key-shutdown", { providers: [{ name: "openai", accounts: [poolAccount("A")] }] });
+		const mock = makeMock({ providers: oauthRegistry(), stored: { openai: liveOf(poolAccount("A")) }, activeProvider: "openai" });
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		mock.setStored("openai", { type: "api_key", key: "opaque-stored-key" });
+		await mock.call("session_shutdown", { type: "session_shutdown" }, mock.ctx);
+		check(
+			"H3: switching to a stored API key survives shutdown",
+			mock.stored.get("openai")?.type === "api_key" && mock.stored.get("openai")?.key === "opaque-stored-key" && mock.storeCalls.modifies === 0,
+			JSON.stringify({ stored: mock.stored.get("openai"), modifies: mock.storeCalls.modifies }),
+		);
+	}
+	{
+		scenario("h3-read-error-shutdown", { providers: [{ name: "openai", accounts: [poolAccount("A")] }] });
+		const mock = makeMock({ providers: oauthRegistry(), stored: { openai: liveOf(poolAccount("A")) }, activeProvider: "openai" });
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		mock.registry.runtime.credentials.read = async () => {
+			throw new Error("transient read failure");
+		};
+		await mock.call("session_shutdown", { type: "session_shutdown" }, mock.ctx);
+		check(
+			"H3: a credential read error at shutdown writes nothing",
+			mock.storeCalls.modifies === 0 && mock.stored.get("openai")?.access === "access-A",
+			JSON.stringify({ modifies: mock.storeCalls.modifies, stored: mock.stored.get("openai") }),
+		);
+	}
+	{
+		const files = scenario("h3-expired-login", { providers: [{ name: "openai", accounts: [poolAccount("A"), poolAccount("B")] }] });
+		const mock = makeMock({ providers: oauthRegistry(), stored: { openai: liveOf(poolAccount("A")) }, activeProvider: "openai" });
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		// pi now holds an expired login for B; the active account A would still be installable.
+		mock.setStored("openai", makeOAuth({ access: "b-expired", refresh: "b-refresh", expires: 1_000, accountId: "B" }));
+		await mock.call("session_shutdown", { type: "session_shutdown" }, mock.ctx);
+		check(
+			"H3: an expired login is never replaced with the active pool account",
+			mock.stored.get("openai")?.access === "b-expired" && mock.storeCalls.modifies === 0,
+			JSON.stringify({ stored: mock.stored.get("openai"), modifies: mock.storeCalls.modifies }),
+		);
+		check(
+			"H3: shutdown records what pi actually holds",
+			accountsOf(files.configFile)[1].credential.access === "b-expired" && accountsOf(files.configFile)[0].credential.access === "access-A",
+			JSON.stringify(accountsOf(files.configFile).map((account) => [account.name, account.credential.access])),
+		);
+	}
+
+	// H3: a login that lands between keygate's read and its write is never overwritten.
+	{
+		scenario("h3-concurrent-login", { providers: [{ name: "openai", accounts: [poolAccount("A"), poolAccount("B")] }] });
+		const laterLogin = makeOAuth({ access: "login-x", refresh: "login-x-refresh", expires: 9_000_000_000_900 });
+		let mock;
+		mock = makeMock({
+			providers: oauthRegistry(),
+			stored: { openai: liveOf(poolAccount("A")) },
+			activeProvider: "openai",
+			beforeModify(providerId) {
+				mock.setStored(providerId, laterLogin);
+			},
+		});
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const result = await mock.controller.pinEntry(mock.ctx, "openai", "B");
+		check(
+			"H3: a login that lands during a switch is kept, and the switch reports failure",
+			result.ok === false && mock.stored.get("openai")?.access === "login-x" && !/login-x/.test(result.error ?? ""),
+			JSON.stringify({ result, stored: mock.stored.get("openai")?.access }),
+		);
+	}
+
+	// H4: reset, external login or refresh, reload.
+	{
+		const files = scenario("h4-reload-keeps-newer", { providers: [{ name: "openai", accounts: [poolAccount("A")] }] });
+		const mock = makeMock({ providers: oauthRegistry(), stored: { openai: liveOf(poolAccount("A")) }, activeProvider: "openai" });
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		await mock.controller.resetAll(mock.ctx);
+		mock.setStored(
+			"openai",
+			makeOAuth({ access: "a2-access", refresh: "a2-refresh", expires: 9_000_000_000_900, accountId: "A" }),
+		);
+		await mock.controller.reloadAll(mock.ctx);
+		const runtime = mock.controller.getRuntimes().get("openai");
+		check(
+			"H4: reload keeps pi's newer credential for the account pi already holds",
+			mock.stored.get("openai")?.access === "a2-access" &&
+				runtime?.keys[0]?.credential?.access === "a2-access" &&
+				accountsOf(files.configFile)[0].credential.access === "a2-access",
+			JSON.stringify({ stored: mock.stored.get("openai")?.access, runtime: runtime?.keys[0]?.credential?.access }),
+		);
+	}
+	{
+		const files = scenario(
+			"h4-reload-keeps-other-account",
+			{ providers: [{ name: "openai", accounts: [poolAccount("A"), poolAccount("B")] }] },
+			{ state: { version: 1, providers: { openai: { active: "A" } } } },
+		);
+		const mock = makeMock({ providers: oauthRegistry(), stored: { openai: liveOf(poolAccount("A")) }, activeProvider: "openai" });
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		await mock.controller.resetAll(mock.ctx);
+		mock.setStored(
+			"openai",
+			makeOAuth({ access: "login-b", refresh: "login-b-refresh", expires: 9_000_000_000_900, accountId: "B" }),
+		);
+		await mock.controller.reloadAll(mock.ctx);
+		const runtime = mock.controller.getRuntimes().get("openai");
+		check(
+			"H4: reload keeps a login to another pooled account and routes to it",
+			mock.stored.get("openai")?.access === "login-b" &&
+				runtime?.currentIndex === 1 &&
+				readState(files.stateFile)?.providers?.openai?.active === "B",
+			JSON.stringify({ stored: mock.stored.get("openai")?.access, currentIndex: runtime?.currentIndex, state: readState(files.stateFile) }),
+		);
+	}
+	{
+		// An externally backed account ($ENV / @file) cannot be written back, so the pool copy is
+		// always "old" the moment pi refreshes it.
+		process.env.KG_H4_ENV = JSON.stringify(poolAccount("A").credential);
+		try {
+			scenario("h4-externally-backed", { providers: [{ name: "openai", accounts: [{ name: "A", credential: "$KG_H4_ENV" }] }] });
+			const mock = makeMock({ providers: oauthRegistry(), stored: {}, activeProvider: "openai" });
+			await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+			check("H4 setup: the environment-backed account is installed", mock.stored.get("openai")?.access === "access-A", JSON.stringify(mock.stored.get("openai")));
+			mock.setStored(
+				"openai",
+				makeOAuth({ access: "a2-access", refresh: "a2-refresh", expires: 9_000_000_000_900, accountId: "A" }),
+			);
+			await mock.controller.reloadAll(mock.ctx);
+			check(
+				"H4: an externally backed account never overwrites pi's newer live credential",
+				mock.stored.get("openai")?.access === "a2-access",
+				JSON.stringify(mock.stored.get("openai")),
+			);
+		} finally {
+			delete process.env.KG_H4_ENV;
+		}
+	}
+	{
+		// Config mutations go through the same reconcile-and-activate path as reload. The account
+		// is externally backed, so a mutation can never "fix" the pool copy behind keygate's back.
+		process.env.KG_H4_ENV = JSON.stringify(poolAccount("A").credential);
+		try {
+			const files = scenario("h4-mutation-path", {
+				providers: [{ name: "openai", accounts: [{ name: "A", credential: "$KG_H4_ENV" }, poolAccount("B")] }],
+			});
+			const mock = makeMock({ providers: oauthRegistry(), stored: { openai: liveOf(poolAccount("A")) }, activeProvider: "openai" });
+			await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+			mock.setStored(
+				"openai",
+				makeOAuth({ access: "a2-access", refresh: "a2-refresh", expires: 9_000_000_000_900, accountId: "A" }),
+			);
+			const removed = await mock.controller.removeEntry(mock.ctx, "openai", "B");
+			check(
+				"H4: a config mutation does not install an older pool copy over pi's newer credential",
+				removed.ok === true &&
+					mock.stored.get("openai")?.access === "a2-access" &&
+					accountsOf(files.configFile).length === 1,
+				JSON.stringify({ removed, stored: mock.stored.get("openai")?.access, config: accountsOf(files.configFile).map((account) => account.credential.access) }),
+			);
+		} finally {
+			delete process.env.KG_H4_ENV;
+		}
+	}
 	// 11. Removed sweep subsystem exports
 	// -----------------------------------------------------------------------
 	check("index.ts: startupSweepEnabled removed", !("startupSweepEnabled" in mod));

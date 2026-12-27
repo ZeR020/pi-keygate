@@ -49,15 +49,59 @@ export function isOAuthCredential(value: unknown): value is OAuthCredential {
 	);
 }
 
-/** Install a credential blob (modify's return value is what writes it). */
+/**
+ * What pi's credential store holds for a provider, told apart.
+ *
+ * "no credential", "a credential that is not an OAuth login (a stored API key, say)",
+ * "the read failed" and "an OAuth login" are four different situations. Collapsing them
+ * into one `undefined` is how a `/logout` came to be undone by an install.
+ */
+export type StoredCredential =
+	| { kind: "oauth"; credential: OAuthCredential }
+	| { kind: "absent" }
+	| { kind: "non-oauth" }
+	| { kind: "error"; error: string };
+
+/** Read pi's store once and say which of the four situations it is. */
+export async function readCredential(
+	store: CredentialStoreApi,
+	providerId: string,
+): Promise<StoredCredential> {
+	try {
+		const current = await store.read(providerId);
+		if (current === undefined || current === null) return { kind: "absent" };
+		return isOAuthCredential(current) ? { kind: "oauth", credential: current } : { kind: "non-oauth" };
+	} catch (error) {
+		return { kind: "error", error: sanitizeErrorText(error) };
+	}
+}
+
+/**
+ * What an install does with the value pi holds at the moment of the write.
+ *
+ * The decision runs inside `modify`, so it sees the current credential rather than
+ * a stale earlier read: `"keep"` leaves pi's store exactly as it is.
+ */
+export type InstallVerdict = "install" | "keep";
+export type InstallGuard = (current: unknown) => InstallVerdict;
+
+/** Install a credential blob (modify's return value is what writes it); a kept store is not an error. */
 export async function installCredential(
 	store: CredentialStoreApi,
 	providerId: string,
 	credential: OAuthCredential,
-): Promise<{ ok: true } | { ok: false; error: string }> {
+	opts?: { guard?: InstallGuard },
+): Promise<{ ok: true; installed: boolean } | { ok: false; error: string }> {
+	let kept = false;
 	try {
-		await store.modify(providerId, async () => credential);
-		return { ok: true };
+		await store.modify(providerId, async (current) => {
+			if (opts?.guard?.(current) === "keep") {
+				kept = true;
+				return undefined;
+			}
+			return credential;
+		});
+		return { ok: true, installed: !kept };
 	} catch (error) {
 		return {
 			ok: false,
@@ -71,12 +115,8 @@ export async function captureCredential(
 	store: CredentialStoreApi,
 	providerId: string,
 ): Promise<OAuthCredential | undefined> {
-	try {
-		const current = await store.read(providerId);
-		return isOAuthCredential(current) ? current : undefined;
-	} catch {
-		return undefined;
-	}
+	const stored = await readCredential(store, providerId);
+	return stored.kind === "oauth" ? stored.credential : undefined;
 }
 
 /** True when a stored OAuth login exists (read-only, via Pi's own reader). */

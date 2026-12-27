@@ -28,8 +28,9 @@ import type {
 	RotationTriggers,
 	TriggerPolicy,
 } from "./types.ts";
-import { validateIdentityPath } from "./identity.ts";
+import { detectIdentity, resolveUserPath, validateIdentityPath } from "./identity.ts";
 import { acquireReclaimGuard, isLiveOwnerPayload, releaseReclaimGuard } from "./guard.ts";
+import { isOAuthCredential } from "./oauth.ts";
 
 export type ConfigUpdateResult = { updated: number } | { error: string };
 
@@ -361,12 +362,80 @@ function withCreateIfMissing(opts?: { createIfMissing?: boolean }): { createIfMi
 }
 
 /** Merge refreshed OAuth credentials into inline-object entries in the config. */
+/** True when two stored credentials carry the same secrets and expiry (extra fields may differ). */
+function sameStoredCredential(a: unknown, b: unknown): boolean {
+	if (!isRecord(a) || !isRecord(b)) return false;
+	return a.access === b.access && a.refresh === b.refresh && a.expires === b.expires;
+}
+
+/** The account a stored credential names, read by the same rules the runtime uses. */
+function storedIdentity(credential: unknown, identityPath?: string): { value: string } | undefined {
+	if (!isRecord(credential)) return undefined;
+	const blob = credential as OAuthCredential;
+	if (identityPath) {
+		const configured = resolveUserPath(blob, identityPath);
+		if (configured) return configured;
+	}
+	return detectIdentity(blob);
+}
+
+/**
+ * Why an entry's on-disk credential may not be replaced by `incoming`, or undefined when it may.
+ *
+ * `expected` is what the caller last saw in that slot. Disk still holding it means the write
+ * is the refresh it claims to be. Anything else is a different writer's work: the same account
+ * (provably, by stable identity) is accepted, and so is `incoming` being provably that same
+ * account when no expectation exists; everything else is refused as ambiguous or conflicting.
+ */
+function credentialWriteConflict(
+	onDisk: unknown,
+	incoming: OAuthCredential,
+	expected: OAuthCredential | undefined,
+	identityPath: string | undefined,
+): string | undefined {
+	if (!isOAuthCredential(onDisk)) return "it no longer holds an OAuth login";
+	if (expected !== undefined) {
+		if (sameStoredCredential(onDisk, expected)) return undefined;
+		const disk = storedIdentity(onDisk, identityPath);
+		const known = storedIdentity(expected, identityPath);
+		if (disk && known && disk.value === known.value) return undefined;
+		if (!disk || !known) return "its credential changed on disk and cannot be proven to be the same account";
+		return "another writer replaced it with a different account";
+	}
+	const disk = storedIdentity(onDisk, identityPath);
+	const next = storedIdentity(incoming, identityPath);
+	if (disk && next && disk.value === next.value) return undefined;
+	return "the credential on disk cannot be proven to belong to the same account";
+}
+
+export interface CredentialWriteBackOptions {
+	createIfMissing?: boolean;
+	/** The credential the caller last saw in each slot, keyed like `updates`. */
+	expected: ReadonlyMap<string, OAuthCredential | undefined>;
+	/** The pool's `identityPath`, so the same-account check reads the configured claim. */
+	identityPath?: string | undefined;
+}
+
+export type CredentialWriteBackResult =
+	| { updated: number }
+	| { error: string }
+	| { conflict: true; error: string };
+
+/**
+ * Merge refreshed OAuth credentials into inline-object entries in the config.
+ *
+ * The caller says which credential it last saw in each slot; under the write lock the
+ * on-disk copy is checked against it, so a refresh can never land on an entry another
+ * session replaced (or on two entries that share a name). Nothing is written when any
+ * entry conflicts.
+ */
 export function writeBackCredentials(
 	updates: ReadonlyMap<string, OAuthCredential>,
-	opts?: { createIfMissing?: boolean },
-): ConfigUpdateResult {
+	opts: CredentialWriteBackOptions,
+): CredentialWriteBackResult {
 	if (updates.size === 0) return { updated: 0 };
 	let updated = 0;
+	let conflict: string | undefined;
 	const result = updateConfigFile((parsed) => {
 		for (const provider of providersOf(parsed)) {
 			if (!isRecord(provider) || typeof provider.name !== "string") continue;
@@ -374,10 +443,28 @@ export function writeBackCredentials(
 			if (!Array.isArray(accounts)) continue;
 			for (const account of accounts) {
 				if (!isRecord(account) || typeof account.name !== "string") continue;
-				const incoming = updates.get(`${provider.name}\u0000${account.name}`);
+				const key = `${provider.name}\u0000${account.name}`;
+				const incoming = updates.get(key);
 				if (!incoming) continue;
 				// Only rewrite an inline object; `$ENV`/`@file` sources stay the user's.
 				if (!isRecord(account.credential)) continue;
+				const named = accounts.filter(
+					(candidate) => isRecord(candidate) && candidate.name === account.name,
+				);
+				if (named.length > 1) {
+					conflict = `refusing to update "${account.name}" in "${provider.name}": more than one entry on disk has that name`;
+					return false;
+				}
+				const reason = credentialWriteConflict(
+					account.credential,
+					incoming,
+					opts.expected.get(key),
+					opts.identityPath,
+				);
+				if (reason) {
+					conflict = `refusing to update "${account.name}" in "${provider.name}": ${reason}`;
+					return false;
+				}
 				const merged = { ...account.credential, ...incoming };
 				if (JSON.stringify(merged) === JSON.stringify(account.credential)) continue;
 				account.credential = merged;
@@ -386,10 +473,10 @@ export function writeBackCredentials(
 		}
 		return updated > 0;
 	}, opts);
+	if (conflict) return { conflict: true, error: conflict };
 	if ("error" in result) return result;
 	return { updated };
 }
-
 /** Persist a pool's strategy; `"failover"` deletes the field. */
 export function writeBackStrategy(
 	providerName: string,
@@ -592,12 +679,21 @@ export function uniquePoolEntryName(
 	return { name: `${wanted}-${suffix}`, adjusted: true };
 }
 
+/** What one pool-entry write carries; an account update names the credential it expects on disk. */
+export type PoolEntryWrite = {
+	name: string;
+	value?: string;
+	credential?: OAuthCredential;
+	/** The credential the caller last saw in this slot; an account update verifies it under the lock. */
+	expected?: OAuthCredential | undefined;
+};
+
 /** Add, update, or remove one pool entry in place; active state lives elsewhere. */
 export function writeBackPoolEntry(
 	providerName: string,
 	action: "add" | "update" | "remove",
-	entry: { name: string; value?: string; credential?: OAuthCredential },
-	opts?: { createIfMissing?: boolean },
+	entry: PoolEntryWrite,
+	opts?: { createIfMissing?: boolean; identityPath?: string | undefined },
 ): ConfigUpdateResult {
 	let updated = 0;
 	let failure: string | undefined;
@@ -651,6 +747,20 @@ export function writeBackPoolEntry(
 				}
 				if (!isRecord(item.credential)) {
 					failure = `entry "${entry.name}" in "${providerName}" has no inline credential to update`;
+					return false;
+				}
+				if (list.filter((candidate) => isRecord(candidate) && candidate.name === entry.name).length > 1) {
+					failure = `refusing to update "${entry.name}" in "${providerName}": more than one entry on disk has that name`;
+					return false;
+				}
+				const reason = credentialWriteConflict(
+					item.credential,
+					entry.credential,
+					entry.expected,
+					opts?.identityPath,
+				);
+				if (reason) {
+					failure = `refusing to update "${entry.name}" in "${providerName}": ${reason}`;
 					return false;
 				}
 				if (JSON.stringify(item.credential) === JSON.stringify(entry.credential)) return false;
@@ -1568,6 +1678,35 @@ function resolveLeaseOverride(
 // Normalization
 // ---------------------------------------------------------------------------
 
+/**
+ * Drop later entries that repeat a name already used in the same pool.
+ *
+ * A name is how every other part of keygate addresses an entry — the lease, the
+ * persistent exhaustion record, the saved active pointer, a refresh write-back — so two
+ * entries sharing one would silently alias. The first keeps the name; the rest are
+ * reported, never dropped in silence.
+ */
+function withoutDuplicateNames<T extends { name: string }>(
+	entries: readonly T[],
+	kind: "key" | "account",
+	poolName: string,
+	warnings: string[],
+): T[] {
+	const seen = new Set<string>();
+	const unique: T[] = [];
+	for (const entry of entries) {
+		if (seen.has(entry.name)) {
+			warnings.push(
+				`"${poolName}": duplicate ${kind} name "${entry.name}" — only the first entry with this name is used.`,
+			);
+			continue;
+		}
+		seen.add(entry.name);
+		unique.push(entry);
+	}
+	return unique;
+}
+
 function normalize(input: unknown): KeyGateConfig {
 	const source = isRecord(input) ? input : {};
 	const warnings: string[] = [];
@@ -1630,7 +1769,8 @@ function normalize(input: unknown): KeyGateConfig {
 					return { name: entry.name, value };
 				})
 				.filter((entry): entry is ApiKey => entry !== undefined);
-			if (keys.length === 0) {
+			const uniqueKeys = withoutDuplicateNames(keys, "key", raw.name, warnings);
+			if (uniqueKeys.length === 0) {
 				warnings.push(`"${raw.name}": no usable keys after expansion — the pool is empty.`);
 			}
 			if (raw.identityPath !== undefined) {
@@ -1638,7 +1778,7 @@ function normalize(input: unknown): KeyGateConfig {
 			}
 			const pool: ProviderConfig = {
 				name: raw.name,
-				keys,
+				keys: uniqueKeys,
 				kind: "keys" satisfies PoolKind,
 				takeoverOAuth: raw.takeoverOAuth === true,
 				strategy: normalizeStrategy(raw.strategy, "keys" satisfies PoolKind, raw.name, warnings, {
@@ -1668,7 +1808,8 @@ function normalize(input: unknown): KeyGateConfig {
 				}
 				accounts.push({ name: entry.name, credential: parsed.credential });
 			}
-			if (accounts.length === 0) {
+			const uniqueAccounts = withoutDuplicateNames(accounts, "account", raw.name, warnings);
+			if (uniqueAccounts.length === 0) {
 				warnings.push(`"${raw.name}": no usable accounts — the pool is empty.`);
 			}
 
@@ -1678,7 +1819,7 @@ function normalize(input: unknown): KeyGateConfig {
 			}
 			const pool: ProviderConfig = {
 				name: raw.name,
-				accounts,
+				accounts: uniqueAccounts,
 				kind: "oauth" satisfies PoolKind,
 				takeoverOAuth: raw.takeoverOAuth === true,
 				strategy: normalizeStrategy(raw.strategy, "oauth" satisfies PoolKind, raw.name, warnings, {

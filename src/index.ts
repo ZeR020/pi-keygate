@@ -52,12 +52,14 @@ import {
 	rotationIsNotifiable,
 } from "./notification.ts";
 import {
-	captureCredential,
 	clearOverlay,
 	credentialStore,
 	hasStoredOAuthLogin,
 	installCredential,
+	isOAuthCredential,
+	readCredential,
 	type CredentialStoreApi,
+	type StoredCredential,
 } from "./oauth.ts";
 import {
 	EXHAUSTION_CAP_MS,
@@ -532,6 +534,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	const permanentSkip = new Set<string>();
 	const identityPathReported = new Set<string>();
 	const driftUnknownReported = new Set<string>();
+	const conflictReported = new Set<string>();
 	let activationNotified = false;
 	let credentialApi: RuntimeCredentialApi | undefined;
 	let credentialApiChecked = false;
@@ -843,18 +846,68 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		for (const rt of runtimes.values()) releaseCurrentLease(rt);
 	}
 
+	/** True when pi's stored credential is a newer login for this very account. */
+	function holdsNewerCredentialFor(
+		rt: ProviderRuntime,
+		entry: KeyState,
+		current: OAuthCredential,
+	): boolean {
+		if (!isNewer(current, entry.credential)) return false;
+		const attribution = attributeCredential({
+			credential: current,
+			states: rt.keys,
+			activeName: undefined,
+			expectedName: entry.name,
+			installedByUs: false,
+			identityPath: rt.identityPath,
+		});
+		return attribution.kind === "match" && rt.keys[attribution.index]?.name === entry.name;
+	}
+
+	type AccountInstallFailure = "unavailable" | "no-credential" | "failed" | "changed";
+
+	/**
+	 * Install one account into pi's credential store.
+	 *
+	 * The decision is made inside `modify`, so pi's value at the instant of the write rules.
+	 * A newer credential for this same account is kept (the pool copy is the stale one), and
+	 * a credential that changed since keygate read it — any login, logout or refresh made in
+	 * between — is kept too: keygate never writes over what it did not see.
+	 */
 	async function applyAccount(
 		providerId: string,
+		rt: ProviderRuntime,
 		entry: KeyState,
 		ctx: ExtensionContext,
-	): Promise<boolean> {
-		if (!storeApi) return false;
+	): Promise<{ ok: true } | { ok: false; why: AccountInstallFailure }> {
+		if (!storeApi) return { ok: false, why: "unavailable" };
 		const credential = entry.credential;
 		if (!credential) {
 			trace(`oauth skip ${providerId} ${entry.name} (no credential in pool entry)`);
-			return false;
+			return { ok: false, why: "no-credential" };
 		}
-		const result = await installCredential(storeApi, providerId, credential);
+		const observed = await readCredential(storeApi, providerId);
+		const outcome: { verdict: "install" | "newer" | "changed" } = { verdict: "install" };
+		const result = await installCredential(storeApi, providerId, credential, {
+			guard: (current) => {
+				if (isOAuthCredential(current)) {
+					if (holdsNewerCredentialFor(rt, entry, current)) {
+						outcome.verdict = "newer";
+						return "keep";
+					}
+					if (observed.kind === "oauth" && sameCredential(observed.credential, current)) {
+						return "install";
+					}
+				} else if (observed.kind === "absent" || observed.kind === "error") {
+					// Nothing was there a moment ago and nothing is there now.
+					return "install";
+				}
+				// Anything else is pi's credential changing between the read and the write —
+				// a login, a logout, a switch to a stored key — and it is not keygate's to replace.
+				outcome.verdict = "changed";
+				return "keep";
+			},
+		});
 		if (!result.ok) {
 			trace(`oauth install failed ${providerId} ${entry.name} (${result.error})`);
 			if (!lastErrorNotified) {
@@ -865,12 +918,18 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 					"error",
 				);
 			}
-			return false;
+			return { ok: false, why: "failed" };
+		}
+		if (outcome.verdict === "changed") {
+			trace(`oauth install ${providerId} ${entry.name} aborted (pi's stored credential changed during the switch)`);
+			return { ok: false, why: "changed" };
+		}
+		if (outcome.verdict === "newer") {
+			trace(`oauth install ${providerId} ${entry.name} kept pi's newer credential for the same account`);
 		}
 		installedAccounts.add(providerId);
-		const rt = runtimes.get(providerId);
-		if (rt) rt.injecting = true;
-		return true;
+		rt.injecting = true;
+		return { ok: true };
 	}
 
 	async function ensureOverlayCleared(
@@ -897,15 +956,27 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		return true;
 	}
 
+	function describeStored(stored: StoredCredential): string {
+		if (stored.kind === "absent") return "no credential";
+		if (stored.kind === "non-oauth") return "a non-OAuth credential";
+		if (stored.kind === "error") return `an unreadable credential (${stored.error})`;
+		return "an OAuth login";
+	}
+
 	/** Capture pi's live credential back into the slot it actually belongs to. */
 	async function captureAccount(
 		rt: ProviderRuntime,
 		entry: KeyState | undefined,
 		persist = true,
+		known?: StoredCredential,
 	): Promise<void> {
 		if (!storeApi) return;
-		const live = await captureCredential(storeApi, rt.providerId);
-		if (!live) return;
+		const stored = known ?? (await readCredential(storeApi, rt.providerId));
+		if (stored.kind !== "oauth") {
+			trace(`oauth capture ${rt.providerId} skipped (pi holds ${describeStored(stored)})`);
+			return;
+		}
+		const live = stored.credential;
 
 		if (rt.identityPath && !identityPathReported.has(rt.providerId)) {
 			const path = rt.identityPath;
@@ -973,7 +1044,8 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			return;
 		}
 
-		const changed = !target.credential || !sameCredential(target.credential, live);
+		const previous = target.credential;
+		const changed = !previous || !sameCredential(previous, live);
 		const moved = Boolean(entry) && entry !== target;
 		target.credential = live;
 		if (moved) {
@@ -981,16 +1053,34 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				`identity ${rt.providerId}: credential belongs to ${target.name}, not ${entry?.name} (${via})`,
 			);
 		}
-		if (persist && changed) persistCredential(rt, target.name, live);
+		if (persist && changed) persistCredential(rt, target.name, live, previous);
 	}
 
 	function persistCredential(
 		rt: ProviderRuntime,
 		name: string,
 		credential: KeyState["credential"],
+		expected: KeyState["credential"],
 	): void {
 		if (!credential) return;
-		const result = writeBackCredentials(new Map([[`${rt.configName}\u0000${name}`, credential]]));
+		const key = `${rt.configName}\u0000${name}`;
+		const result = writeBackCredentials(new Map([[key, credential]]), {
+			expected: new Map([[key, expected]]),
+			identityPath: rt.identityPath,
+		});
+		if ("conflict" in result) {
+			trace(`persist refused ${rt.providerId} ${name} (${result.error})`);
+			const reportedKey = `${rt.providerId}\u0000${name}`;
+			if (!conflictReported.has(reportedKey)) {
+				conflictReported.add(reportedKey);
+				notify(
+					uiCtx,
+					`🔑 keygate: refused to write a refreshed ${rt.providerId} credential — ${result.error}. Nothing was written; another session changed that account.`,
+					"warning",
+				);
+			}
+			return;
+		}
 		if ("error" in result) {
 			trace(`persist failed ${rt.providerId} ${name} (${result.error})`);
 			if (!persistNotifyErrorNotified) {
@@ -1036,40 +1126,33 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		rememberExhausted(rt.providerId, key.name, record);
 	}
 
-	async function restoreSessionStartAccount(
-		providerId: string,
-		rt: ProviderRuntime,
-	): Promise<void> {
+	/**
+	 * Hand an accounts pool back: record what pi holds, and leave pi's credential store alone.
+	 *
+	 * There is no "session-start credential" to restore — keygate never moved a login aside to
+	 * install a pool account. A `/logout`, a stored API key, a newer `/login`, an expired
+	 * credential or an unreadable store is the user's own state: each is captured into the
+	 * pool when it can be attributed, and none is ever written back over.
+	 */
+	async function releaseAccount(providerId: string, rt: ProviderRuntime): Promise<void> {
 		if (!storeApi) return;
+		const stored = await readCredential(storeApi, providerId);
 		const active = rt.currentIndex >= 0 ? rt.keys[rt.currentIndex] : undefined;
-		await captureAccount(rt, active);
-		await captureDrift(rt);
-		const live = await captureCredential(storeApi, providerId);
-		const viable = (credential: KeyState["credential"]): credential is NonNullable<KeyState["credential"]> =>
-			credential !== undefined && credential.expires > Date.now();
-		let chosen = live;
-		let choice = live ? "pi's credential" : "";
-		if (!viable(chosen) && viable(active?.credential)) {
-			chosen = active.credential;
-			choice = `active pool account ${active.name}`;
-		}
-		if (!viable(chosen)) {
-			trace(
-				`oauth keep ${providerId} (nothing viable for handing to the next session; pi's credential ${live ? "is expired" : "is absent"} and no pool account can replace it — leaving pi's store untouched)`,
-			);
-			installedAccounts.delete(providerId);
-			rt.injecting = false;
-			return;
-		}
-		const remaining = chosen.expires - Date.now();
-		const result = await installCredential(storeApi, providerId, chosen);
-		if (result.ok) {
-			trace(`oauth keep ${providerId} (${choice}, expires in ${Math.round(remaining / 60_000)}m)`);
-		} else {
-			trace(`oauth keep failed ${providerId} (${result.error})`);
-		}
+		await captureAccount(rt, active, true, stored);
+		await captureDrift(rt, stored);
 		installedAccounts.delete(providerId);
 		rt.injecting = false;
+		const detail =
+			stored.kind === "oauth"
+				? stored.credential.expires > Date.now()
+					? "pi's login stays installed"
+					: "pi's expired login stays installed"
+				: stored.kind === "absent"
+					? "pi has no login, and none was restored"
+					: stored.kind === "non-oauth"
+						? "pi's non-OAuth credential is untouched"
+						: "pi's credential could not be read; nothing was written";
+		trace(`oauth release ${providerId} (${detail})`);
 	}
 
 	function isNewer(
@@ -1084,11 +1167,50 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		return incoming.refresh !== incumbent.refresh;
 	}
 
-	/** Reconcile pi's stored credential against the pool before any install overwrites it. */
-	async function captureDrift(rt: ProviderRuntime): Promise<void> {
-		if (!storeApi || rt.kind !== "oauth") return;
-		const live = await captureCredential(storeApi, rt.providerId);
-		if (!live) return;
+	/** What a reconciliation saw in pi's credential store for an accounts pool. */
+	type LiveAccount =
+		| { kind: "pool"; index: number }
+		| { kind: "unmatched" }
+		| { kind: "none" };
+
+	/** Make routing describe the account pi is actually using now. */
+	function adoptAccount(rt: ProviderRuntime, index: number, poolCopy: boolean): void {
+		const name = rt.keys[index]?.name;
+		if (name === undefined) return;
+		const previous = rt.currentIndex >= 0 ? rt.keys[rt.currentIndex]?.name : undefined;
+		const pinned = rt.pinned;
+		rt.pinned = false;
+		rt.pendingContinue = false;
+		rt.continuations = 0;
+		// Ownership follows proof: only the pool's own stored credential is keygate's to restore.
+		rt.injecting = poolCopy;
+		if (poolCopy) installedAccounts.add(rt.providerId);
+		else installedAccounts.delete(rt.providerId);
+		setActive(rt, index);
+		trace(
+			`oauth adopt ${rt.providerId} -> ${name} (pi holds ${poolCopy ? "the pool's stored credential" : "another login to that account"}; was ${previous ?? "(none)"}${pinned ? ", pin released" : ""})`,
+		);
+	}
+
+	/**
+	 * Reconcile pi's stored credential against the pool before any install overwrites it.
+	 *
+	 * Routing follows the credential, not the other way round: when pi holds an account other
+	 * than the one keygate believes is installed, the current entry, the saved pointer and the
+	 * pin all move to the account pi is really using.
+	 */
+	async function captureDrift(
+		rt: ProviderRuntime,
+		known?: StoredCredential,
+		prepare?: () => Promise<boolean>,
+	): Promise<LiveAccount> {
+		if (!storeApi || rt.kind !== "oauth") return { kind: "none" };
+		const stored = known ?? (await readCredential(storeApi, rt.providerId));
+		if (stored.kind !== "oauth") {
+			trace(`drift ${rt.providerId} (pi holds ${describeStored(stored)})`);
+			return { kind: "none" };
+		}
+		const live = stored.credential;
 		const detected = resolveIdentity(live, rt.identityPath);
 		const via = detected?.via ?? "no readable identity";
 		const attribution = attributeCredential({
@@ -1110,7 +1232,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 					"warning",
 				);
 			}
-			return;
+			return { kind: "unmatched" };
 		}
 		if (attribution.kind !== "match") {
 			trace(`drift unknown ${rt.providerId} (no pool slot matches login via ${via})`);
@@ -1123,39 +1245,62 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 					"warning",
 				);
 			}
-			return;
+			return { kind: "unmatched" };
 		}
 		const slot = rt.keys[attribution.index];
-		if (!slot) return;
-		if (!isNewer(live, slot.credential)) return;
-		const tripwire = checkTripwire({
-			target: slot,
-			credential: live,
-			identityPath: rt.identityPath,
-		});
-		if (!tripwire.ok) {
-			trace(`drift refused ${rt.providerId} (${tripwire.reason})`);
-			return;
+		if (!slot) return { kind: "unmatched" };
+		const previous = slot.credential;
+		if (isNewer(live, previous)) {
+			const tripwire = checkTripwire({
+				target: slot,
+				credential: live,
+				identityPath: rt.identityPath,
+			});
+			if (!tripwire.ok) {
+				trace(`drift refused ${rt.providerId} (${tripwire.reason})`);
+				return { kind: "unmatched" };
+			}
+			trace(`drift ${rt.providerId}: pi holds a newer credential for ${slot.name} (via ${attribution.via})`);
+			slot.credential = live;
+			persistCredential(rt, slot.name, live, previous);
 		}
-		trace(`drift ${rt.providerId}: pi holds a newer credential for ${slot.name} (via ${attribution.via})`);
-		slot.credential = live;
-		persistCredential(rt, slot.name, live);
+		if (rt.currentIndex !== attribution.index) {
+			// Routing to an account means removing anything that would shadow it first.
+			if (prepare && !(await prepare())) {
+				trace(`drift ${rt.providerId}: ${slot.name} stays out of effect (an API-key overlay could not be cleared)`);
+				return { kind: "none" };
+			}
+			// pi holds this account's credential exactly as the pool stored it when the copies match
+			// (secrets and expiry): then it is the pool's own credential, and keygate's to restore.
+			adoptAccount(rt, attribution.index, previous !== undefined && sameCredential(live, previous));
+		}
+		return { kind: "pool", index: attribution.index };
 	}
 
-	async function reconcileCredentials(): Promise<void> {
-		if (!storeApi) return;
+	async function reconcileCredentials(ctx: ExtensionContext): Promise<number> {
+		if (!storeApi) return 0;
+		let adopted = 0;
 		for (const rt of runtimes.values()) {
 			if (rt.kind !== "oauth") continue;
 			try {
-				await captureDrift(rt);
+				const wasInactive = rt.currentIndex < 0;
+				const live = await captureDrift(rt, undefined, () => ensureOverlayCleared(rt.providerId, ctx));
+				if (wasInactive && live.kind === "pool") adopted += 1;
 			} catch (error) {
 				trace(
 					`drift error ${rt.providerId} (${sanitizeErrorText(error)})`,
 				);
 			}
 		}
+		return adopted;
 	}
 
+	/** The one way in: reconcile what pi holds, then activate what the pools say. */
+	async function reconcileAndActivate(ctx: ExtensionContext): Promise<void> {
+		const adopted = await reconcileCredentials(ctx);
+		await activate(ctx);
+		if (adopted > 0) announceActivation(ctx);
+	}
 	async function swapToEntry(
 		rt: ProviderRuntime,
 		idx: number,
@@ -1166,7 +1311,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		if (rt.kind === "oauth") {
 			await captureAccount(rt, rt.keys[rt.currentIndex]);
 			if (!(await ensureOverlayCleared(rt.providerId, ctx))) return undefined;
-			if (!(await applyAccount(rt.providerId, entry, ctx))) return undefined;
+			if (!(await applyAccount(rt.providerId, rt, entry, ctx)).ok) return undefined;
 			setActive(rt, idx);
 			recordUse(entry);
 			await captureAccount(rt, entry);
@@ -1282,10 +1427,10 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			if (!key) continue;
 			if (providerCfg.kind === "oauth") {
 				if (storeApi) {
-					const live = await captureCredential(storeApi, providerId);
-					if (live && isNewer(live, key.credential)) {
+					const stored = await readCredential(storeApi, providerId);
+					if (stored.kind === "oauth" && isNewer(stored.credential, key.credential)) {
 						const attribution = attributeCredential({
-							credential: live,
+							credential: stored.credential,
 							states: rt.keys,
 							activeName: undefined,
 							expectedName: key.name,
@@ -1298,7 +1443,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 						}
 					}
 				}
-				if (!(await applyAccount(providerId, key, ctx))) continue;
+				if (!(await applyAccount(providerId, rt, key, ctx)).ok) continue;
 				setActive(rt, idx);
 				recordUse(key);
 				await captureAccount(rt, key);
@@ -1316,22 +1461,26 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				releaseCurrentLease(rt);
 			}
 		}
-		if ((newlyBootstrapped > 0 || accounted > 0) && !activationNotified) {
-			activationNotified = true;
-			const totalKeys = config.providers.reduce((sum, pool) => sum + (pool.keys?.length ?? 0), 0);
-			const totalAccounts = config.providers.reduce(
-				(sum, pool) => sum + (pool.accounts?.length ?? 0),
-				0,
-			);
-			const parts: string[] = [];
-			if (totalKeys > 0) parts.push(`${totalKeys} key(s)`);
-			if (totalAccounts > 0) parts.push(`${totalAccounts} account(s)`);
-			notify(
-				ctx.ui,
-				`🔑 keygate: active (${config.providers.length} provider(s), ${parts.join(", ")})`,
-				"info",
-			);
-		}
+		if (newlyBootstrapped > 0 || accounted > 0) announceActivation(ctx);
+	}
+
+	/** Tell the user once per session that keygate is routing. */
+	function announceActivation(ctx: ExtensionContext): void {
+		if (!config || activationNotified) return;
+		activationNotified = true;
+		const totalKeys = config.providers.reduce((sum, pool) => sum + (pool.keys?.length ?? 0), 0);
+		const totalAccounts = config.providers.reduce(
+			(sum, pool) => sum + (pool.accounts?.length ?? 0),
+			0,
+		);
+		const parts: string[] = [];
+		if (totalKeys > 0) parts.push(`${totalKeys} key(s)`);
+		if (totalAccounts > 0) parts.push(`${totalAccounts} account(s)`);
+		notify(
+			ctx.ui,
+			`🔑 keygate: active (${config.providers.length} provider(s), ${parts.join(", ")})`,
+			"info",
+		);
 	}
 
 	async function reloadAll(ctx: ExtensionContext): Promise<void> {
@@ -1344,7 +1493,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		}
 		for (const providerId of [...installedAccounts]) {
 			const rt = runtimes.get(providerId);
-			if (rt) await restoreSessionStartAccount(providerId, rt);
+			if (rt) await releaseAccount(providerId, rt);
 		}
 		injected.clear();
 		installedAccounts.clear();
@@ -1356,6 +1505,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		permanentSkip.clear();
 		identityPathReported.clear();
 		driftUnknownReported.clear();
+		conflictReported.clear();
 		activationNotified = false;
 		warningsReported = false;
 		stateWarningReported = false;
@@ -1396,7 +1546,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				key.failures = old.failures;
 			}
 		}
-		await activate(ctx);
+		await reconcileAndActivate(ctx);
 	}
 
 	async function resetAll(ctx: ExtensionContext): Promise<ResetResult> {
@@ -1407,7 +1557,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		}
 		for (const providerId of [...installedAccounts]) {
 			const rt = runtimes.get(providerId);
-			if (rt) await restoreSessionStartAccount(providerId, rt);
+			if (rt) await releaseAccount(providerId, rt);
 		}
 		injected.clear();
 		installedAccounts.clear();
@@ -1472,12 +1622,6 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		return false;
 	}
 
-	function hasOAuthRuntimes(): boolean {
-		for (const rt of runtimes.values()) {
-			if (rt.kind === "oauth") return true;
-		}
-		return false;
-	}
 
 	function needsStrategyAdvance(ctx: ExtensionContext): boolean {
 		if (paused) return false;
@@ -1744,8 +1888,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		servedByModel.clear();
 		paused = false;
 		ensurePrepared(ctx);
-		await reconcileCredentials();
-		await activate(ctx);
+		await reconcileAndActivate(ctx);
 		refreshQuotaInBackground(ctx, { force: true });
 	});
 
@@ -1758,8 +1901,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			rt.continuations = 0;
 			rt.pendingContinue = false;
 		}
-		if (hasOAuthRuntimes()) await reconcileCredentials();
-		await activate(ctx);
+		await reconcileAndActivate(ctx);
 		if (hasEndpointQuota()) {
 			const seeded = await seedQuotaFromCache(servingProviderId(ctx));
 			if (seeded) renderQuotaFooter(ctx);
@@ -1942,7 +2084,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		}
 		for (const providerId of [...installedAccounts]) {
 			const rt = runtimes.get(providerId);
-			if (rt) await restoreSessionStartAccount(providerId, rt);
+			if (rt) await releaseAccount(providerId, rt);
 		}
 		injected.clear();
 		installedAccounts.clear();
@@ -1962,6 +2104,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		permanentSkip.clear();
 		identityPathReported.clear();
 		driftUnknownReported.clear();
+		conflictReported.clear();
 		config = undefined;
 		uiCtx = undefined;
 		state = { version: 1, providers: {} };
@@ -2034,9 +2177,18 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			};
 		}
 		const idx = rt.keys.indexOf(entry);
-		const previous = rt.currentIndex >= 0 ? rt.keys[rt.currentIndex]?.name : undefined;
-		const installed = rt.kind === "keys" ? injected.has(found.providerId) : rt.injecting;
-		if (idx === rt.currentIndex && installed) {
+		let previous = rt.currentIndex >= 0 ? rt.keys[rt.currentIndex]?.name : undefined;
+		let alreadyUsing: boolean;
+		if (rt.kind === "oauth") {
+			// pi's stored credential is the only proof of what is installed, so reconcile it first:
+			// "already in use" must mean pi really holds this account, not that keygate thinks so.
+			const live = await captureDrift(rt, undefined, () => ensureOverlayCleared(rt.providerId, ctx));
+			previous = rt.currentIndex >= 0 ? rt.keys[rt.currentIndex]?.name : undefined;
+			alreadyUsing = live.kind === "pool" && live.index === idx && rt.injecting;
+		} else {
+			alreadyUsing = idx === rt.currentIndex && injected.has(found.providerId);
+		}
+		if (alreadyUsing) {
 			markOk(entry);
 			rt.pinned = true;
 			rt.pendingContinue = false;
@@ -2053,17 +2205,20 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			};
 		}
 		if (rt.kind === "oauth") {
-			await captureAccount(rt, rt.currentIndex >= 0 ? rt.keys[rt.currentIndex] : undefined);
 			if (!(await ensureOverlayCleared(rt.providerId, ctx))) {
 				return {
 					ok: false,
 					error: `could not clear the API-key overlay before installing ${entry.name} for ${rt.providerId}.`,
 				};
 			}
-			if (!(await applyAccount(rt.providerId, entry, ctx))) {
+			const installed = await applyAccount(rt.providerId, rt, entry, ctx);
+			if (!installed.ok) {
 				return {
 					ok: false,
-					error: `could not install ${entry.name} for ${rt.providerId}.`,
+					error:
+						installed.why === "changed"
+							? `pi's stored login for ${rt.providerId} changed while switching to ${entry.name} — nothing was installed. Try again.`
+							: `could not install ${entry.name} for ${rt.providerId}.`,
 				};
 			}
 			setActive(rt, idx);
@@ -2435,10 +2590,19 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				error: "pi's credential store is unavailable in this build — cannot capture an account.",
 			};
 		}
-		const credential = await captureCredential(store, providerId);
-		if (!credential) {
-			return { ok: false, error: `pi has no login for ${providerId}. Run /login first.` };
+		const stored = await readCredential(store, providerId);
+		if (stored.kind !== "oauth") {
+			return {
+				ok: false,
+				error:
+					stored.kind === "absent"
+						? `pi has no login for ${providerId}. Run /login first.`
+						: stored.kind === "non-oauth"
+							? `pi's stored credential for ${providerId} is not an OAuth login — nothing to capture.`
+							: `could not read pi's credential for ${providerId} — ${stored.error}.`,
+			};
 		}
+		const credential = stored.credential;
 		if (!found) {
 			const ensured = ensureProviderPool(requested, "oauth");
 			if ("error" in ensured) return { ok: false, error: ensured.error };
@@ -2473,10 +2637,12 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 					return { ok: false, error: `refused to replace ${target.name}: ${tripwire.reason}` };
 				}
 			}
-			const updated = writeBackPoolEntry(poolName, "update", {
-				name: target.name,
-				credential,
-			});
+			const updated = writeBackPoolEntry(
+				poolName,
+				"update",
+				{ name: target.name, credential, expected: target.credential },
+				{ identityPath },
+			);
 			if ("error" in updated) return { ok: false, error: updated.error };
 			if (updated.updated === 0) {
 				return { ok: true, action: "unchanged", name: target.name, updated: 0 };
@@ -2512,10 +2678,12 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 						return { ok: false, error: `refused to replace ${existing.name}: ${tripwire.reason}` };
 					}
 				}
-				const updated = writeBackPoolEntry(poolName, "update", {
-					name: existing.name,
-					credential,
-				});
+				const updated = writeBackPoolEntry(
+					poolName,
+					"update",
+					{ name: existing.name, credential, expected: existing.credential },
+					{ identityPath },
+				);
 				if ("error" in updated) return { ok: false, error: updated.error };
 				if (updated.updated === 0) {
 					return { ok: true, action: "unchanged", name: existing.name, updated: 0 };

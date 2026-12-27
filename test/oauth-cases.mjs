@@ -164,6 +164,11 @@ export const authJson = (access = "access-1", extra = {}) => ({
 
 const traceHas = (trace, needle) => trace.some((line) => line.includes(needle));
 const traceCount = (trace, prefix) => trace.filter((line) => line.startsWith(prefix)).length;
+/** True when an install is traced after the pool was released (what shutdown must never do). */
+const installedAfterRelease = (trace) => {
+	const released = trace.findLastIndex((line) => line.includes("oauth release"));
+	return released >= 0 && trace.slice(released).some((line) => line.includes("oauth install"));
+};
 
 export const oauthCases = [
 	// -------------------------------------------------------------------------
@@ -180,7 +185,7 @@ export const oauthCases = [
 			["exactly one request", keys.length === 1],
 			["carried the first account's OAuth bearer", keys[0] === ACCESS_1],
 			["never carried a pooled api key", !keys.includes("sk-a") && !keys.includes("sk-b")],
-			["trace: oauth install kroauth -> a1", traceHas(trace, "oauth install kroauth -> a1")],
+			["trace: pi's stored credential is adopted, never rewritten", traceHas(trace, "oauth adopt kroauth -> a1") && !traceHas(trace, "oauth install kroauth")],
 			["trace: no rotation", traceCount(trace, "rotate") === 0],
 			["trace: no api-key bootstrap for kroauth", !traceHas(trace, "bootstrap kroauth")],
 			["no runtime override was written", !traceHas(trace, "clear kroauth")],
@@ -386,7 +391,7 @@ export const oauthCases = [
 		expect: ({ authAfter, trace }) => [
 			["unrelated provider entry survived", authAfter?.["unrelated-provider"]?.key === "sk-must-survive"],
 			["the pool provider entry is still an OAuth credential", authAfter?.kroauth?.type === "oauth"],
-			["install ran", traceHas(trace, "oauth install kroauth")],
+			["the pool account was put in effect (installed or adopted)", traceHas(trace, "oauth install kroauth") || traceHas(trace, "oauth adopt kroauth")],
 		],
 	},
 	// -------------------------------------------------------------------------
@@ -403,8 +408,8 @@ export const oauthCases = [
 				["zero rotations", traceCount(trace, "rotate") === 0],
 				["trace: overload branch", traceHas(trace, "overload kroauth")],
 				["no exhaustion", !traceHas(trace, "exhausted")],
-				["no install churn (one install only)", traceCount(trace, "oauth install") === 1],
-			],
+			["no install churn (one install or adoption only)", traceCount(trace, "oauth install") + traceCount(trace, "oauth adopt") === 1],
+		],
 		},
 		// -------------------------------------------------------------------------
 		{
@@ -515,30 +520,24 @@ export const oauthCases = [
 	},
 	// -------------------------------------------------------------------------
 	{
-		// REGRESSION: shutdown must hand over a credential that can actually work.
+		// REGRESSION: shutdown must never write to pi's credential store.
 		//
-		// The session-start credential used to be reinstalled here. It is stale by then
-		// — pi rotated the access token in place, and keygate swapped accounts several
-		// times — so the next session began by 403ing against an expired token. The live
-		// case exited holding a credential whose `expires` was three hours in the past.
-		name: "oauth-shutdown-hands-over-the-active-account",
+		// The old handover reinstalled what it read, so a concurrent login (or a `/logout`)
+		// could be undone in the last instant of a session. Releasing an accounts pool now
+		// only RECORDS what pi holds; what matters is that the credential left behind is
+		// pi's own, untouched, and one that can actually work.
+		name: "oauth-shutdown-leaves-pis-credential-alone",
 		config: "accounts",
 		oauth: true,
 		auth: authJson(),
 		plan: { default: "ok", text: "PONG", repeatLast: true },
 		expect: ({ trace, authAfter }) => {
-			// pi's own store already holds a credential keygate installed, so the handover
-			// should keep it rather than swap in a snapshot. What matters is that the
-			// credential left behind is one that can actually work.
 			return [
-				["shutdown recorded what it handed over", /oauth keep kroauth/.test(trace.join("\n"))],
-				["the handover names which credential was kept", /oauth keep kroauth \(.+expires in \d+m\)/.test(trace.join("\n"))],
-				[
-					"and it reports pi's credential without an identity value, not an old snapshot",
-					traceHas(trace, "oauth keep kroauth (pi's credential, expires in"),
-				],
+				["shutdown recorded what it left in place", /oauth release kroauth/.test(trace.join("\n"))],
+				["it says pi's own login stays installed", traceHas(trace, "oauth release kroauth (pi's login stays installed)")],
+				["nothing was installed at shutdown", !traceHas(trace, "oauth install kroauth")],
 				["pi's store still holds an OAuth credential", authAfter?.kroauth?.type === "oauth"],
-				["the handed-over credential is the one pi held", authAfter?.kroauth?.accountId === "a1"],
+				["the credential left behind is the one pi held", authAfter?.kroauth?.access === "access-1"],
 				["and it is not expired", typeof authAfter?.kroauth?.expires === "number" && Number.isFinite(authAfter.kroauth.expires) && authAfter.kroauth.expires > Date.now()],
 				["the unrelated provider entry survived", authAfter?.["unrelated-provider"]?.key === "sk-must-survive"],
 			];
@@ -546,25 +545,21 @@ export const oauthCases = [
 	},
 	// -------------------------------------------------------------------------
 	{
-		// A pool whose active account is EXPIRED must not be installed at shutdown.
+		// A pool whose only account is EXPIRED must not be installed over pi's own login.
 		//
-		// This is the exact live failure: the expired session-start credential was put
-		// back, so the next session 403ed before a single request could succeed. Leaving
-		// pi's current credential — the one that was just working — is strictly better.
-		name: "oauth-shutdown-does-not-install-an-expired-account",
+		// Nothing in the pool can work, and pi holds a dead credential: replacing what pi
+		// holds is not "handing over", it is a write the user never asked for. Releasing
+		// records the expired login in the pool and leaves pi's store byte-for-byte alone.
+		name: "oauth-shutdown-leaves-an-expired-login-alone",
 		config: "accounts-dead-only",
 		oauth: true,
 		auth: authJson("stale-seed", { expires: 0 }),
 		plan: { default: "ok", text: "PONG", repeatLast: true },
 		expect: ({ trace, authAfter, configAfter }) => {
-			// The pool has one account and it cannot work, so there is nothing safe to
-			// hand over. The store must be left alone rather than rewritten with a dead
-			// credential, which would look like a successful handover while guaranteeing
-			// the next session starts broken.
 			const a1 = configAfter?.providers?.[0]?.accounts?.[0]?.credential;
 			return [
-				["shutdown refused to hand over anything", traceHas(trace, "nothing viable for handing to the next session")],
-				["and said why: pi's credential is expired", traceHas(trace, "pi's credential is expired")],
+				["shutdown says pi's expired login stays installed", traceHas(trace, "oauth release kroauth (pi's expired login stays installed)")],
+				["and nothing was installed once keygate released the pool", !installedAfterRelease(trace)],
 				["the pool's account was recorded as expired too", typeof a1?.expires === "number" && Number.isFinite(a1.expires) && a1.expires < Date.now()],
 				["pi's store was left untouched rather than given a dead credential", authAfter?.kroauth?.access === "access-dead"],
 			];

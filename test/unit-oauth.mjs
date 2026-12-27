@@ -18,6 +18,7 @@ const {
 	isOAuthCredential,
 	installCredential,
 	captureCredential,
+	readCredential,
 	clearOverlay,
 	hasStoredOAuthLogin,
 } = await import("../src/oauth.ts");
@@ -232,6 +233,70 @@ table("isOAuthCredential", [
 		missingClear.ok === false && /unavailable/i.test(missingClear.error),
 		JSON.stringify(missingClear),
 	);
+}
+
+// H3: the store read tells absence, a non-OAuth credential, a read error and an OAuth login apart,
+// so no caller has to guess which of those four situations it is looking at.
+{
+	const state = { value: undefined, fail: false };
+	const store = {
+		read: async () => {
+			if (state.fail) throw new Error("read blew up for https://auth.example/?code=LEAK_CODE");
+			return state.value;
+		},
+		modify: async (_id, fn) => {
+			const current = state.value === undefined ? undefined : { ...state.value };
+			const next = await fn(current);
+			if (next !== undefined) state.value = next;
+			return next;
+		},
+	};
+	state.value = OPENAI_CRED;
+	const oauth = await readCredential(store, "openai");
+	check("readCredential: an OAuth login is reported as one", oauth.kind === "oauth" && oauth.credential?.access === "access-x", JSON.stringify(oauth.kind));
+	state.value = undefined;
+	check("readCredential: no credential is absence, not a failure", (await readCredential(store, "openai")).kind === "absent");
+	state.value = { type: "api_key", key: "sk-x" };
+	check("readCredential: a stored API key is a non-OAuth credential", (await readCredential(store, "openai")).kind === "non-oauth");
+	state.fail = true;
+	const failed = await readCredential(store, "openai");
+	check(
+		failed.kind === "error" && typeof failed.error === "string" && !/LEAK_CODE|\?/.test(failed.error),
+		JSON.stringify(failed),
+	);
+	check("captureCredential still answers undefined for anything that is not an OAuth login", (await captureCredential(store, "openai")) === undefined);
+}
+
+// H3/H4: an install decides INSIDE modify(), from the current value pi actually holds.
+{
+	const state = { value: { type: "oauth", access: "someone-else", refresh: "r", expires: 1 } };
+	const seen = [];
+	const store = {
+		read: async () => state.value,
+		modify: async (_id, fn) => {
+			const current = { ...state.value };
+			const next = await fn(current);
+			seen.push(current);
+			if (next !== undefined) state.value = next;
+			return next;
+		},
+	};
+	const kept = await installCredential(store, "openai", VALID, {
+		guard: (current) => (current?.access === "someone-else" ? "keep" : "install"),
+	});
+	check(
+		"installCredential: a guard that says keep writes nothing and reports it",
+		kept.ok === true && kept.installed === false && state.value.access === "someone-else" && seen[0]?.access === "someone-else",
+		JSON.stringify({ kept, value: state.value }),
+	);
+	const installed = await installCredential(store, "openai", VALID, { guard: () => "install" });
+	check(
+		"installCredential: a guard that says install writes the blob",
+		installed.ok === true && installed.installed === true && state.value.access === "access-x",
+		JSON.stringify({ installed, value: state.value }),
+	);
+	const unguarded = await installCredential(store, "openai", { ...VALID, access: "unguarded" });
+	check("installCredential: without a guard the blob is written", unguarded.ok === true && state.value.access === "unguarded");
 }
 
 check("hasStoredOAuthLogin on an unknown provider is false", hasStoredOAuthLogin("kr-nonexistent") === false);
@@ -686,7 +751,11 @@ try {
 			refresh: "new-refresh",
 			expires: FAR_FUTURE + 1000,
 		};
-		const updated = writeBackCredentials(new Map([["openai\u0000a1", refreshed]]));
+		// What the caller last saw in that slot (the seed above holds it on disk).
+		const seen = new Map([
+			["openai\u0000a1", { ...OPENAI_CRED, access: "old-access", refresh: "old-refresh", expires: 1000, accountId: "keep-me" }],
+		]);
+		const updated = writeBackCredentials(new Map([["openai\u0000a1", refreshed]]), { expected: seen });
 		check("writeBackCredentials reports one update", updated.updated === 1, JSON.stringify(updated));
 
 		const after = JSON.parse(readFileSync(persistFile, "utf8"));
@@ -704,11 +773,10 @@ try {
 			["preserves maxRetries", after.maxRetries, 3],
 		]);
 
-		const again = writeBackCredentials(new Map([["openai\u0000a1", refreshed]]));
+		const again = writeBackCredentials(new Map([["openai\u0000a1", refreshed]]), { expected: seen });
 		check("an identical credential is a no-op", again.updated === 0, JSON.stringify(again));
 		check("no-op write does not rewrite the file", readFileSync(persistFile, "utf8") === JSON.stringify(after, null, 2) + "\n");
-		check("an unknown pool is a no-op", writeBackCredentials(new Map([["ghost\u0000a9", VALID]])).updated === 0);
-
+		check("an unknown pool is a no-op", writeBackCredentials(new Map([["ghost\u0000a9", VALID]]), { expected: new Map() }).updated === 0);
 		// External-backed credentials (`$ENV` / `@file`) are never rewritten.
 		const externalFile = join(persistDir, "external.json");
 		writeFileSync(externalFile, JSON.stringify(VALID), "utf8");
@@ -739,6 +807,7 @@ try {
 				["openai\u0000env", refreshed],
 				["openai\u0000file", refreshed],
 			]),
+			{ expected: new Map() },
 		);
 		check("external-backed credentials are skipped by writeBackCredentials", externalWrite.updated === 0, JSON.stringify(externalWrite));
 		check("external-backed config is left untouched", readFileSync(externalConfig, "utf8") === externalBefore);
@@ -784,7 +853,8 @@ try {
 		};
 		const controller = createKeyGateController(pi);
 		const events = [];
-		let stored = { ...baseCredential };
+		// A stale, opaque login pi held before keygate started: the pool installs its own account.
+		let stored = { ...baseCredential, access: "seed-access", refresh: "seed-refresh", expires: 1 };
 		const notifications = [];
 		const registry = {
 			runtime: {

@@ -68,7 +68,9 @@ add/remove), `/keygate reset`, or a new session. The pin also updates the saved 
 `pi-keygate-state.json`.
 
 For keys pools, lease takeover happens before installing the key; if install fails the previous lease
-is restored. For OAuth pools, any stale runtime API-key overlay is cleared before installing.
+is restored. For OAuth pools, pi's stored credential is reconciled first, so "already using" is only
+reported when pi really holds that account; any stale runtime API-key overlay is cleared before
+installing, and a login that lands in pi's store during the switch is kept (try again).
 
 ### `add` and `import`
 
@@ -200,10 +202,13 @@ Pool exhaustion is never silenced. All notifications use the `🔑 keygate:` pre
 
 ### `reset` and `reload`
 
-`/keygate reset` hands providers back to pi's own credentials immediately: clears runtime API-key
-overlays, restores session-start OAuth credentials where viable, releases leases, clears `active`
-pointers in state, and sets a **paused** flag. While paused, `message_end` / `before_agent_start`
-errors or turns do not reinstall overlays or rotate. Persistent `exhausted` records are preserved.
+`/keygate reset` hands providers back to pi immediately: clears runtime API-key overlays, releases
+leases, clears `active` pointers in state, and sets a **paused** flag. For an `accounts` pool it
+records whatever pi's credential store holds into the pool account it belongs to, and never writes
+to that store — keygate keeps no session-start credential to restore, so a `/logout`, a stored API
+key, a newer `/login` or an expired credential stay exactly as you left them. While paused,
+`message_end` / `before_agent_start` errors or turns do not reinstall overlays or rotate. Persistent
+`exhausted` records are preserved.
 Routing stays paused on errors until `/keygate reload` (or a new session), which re-reads config,
 clears the pause, re-applies pools while still skipping exhausted keys.
 

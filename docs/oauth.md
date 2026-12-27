@@ -119,11 +119,16 @@ and the pool rotates away.
 The write-back is scoped and conservative: only inline-object credentials are updated (`$ENV` and
 `@file` references stay the user's), only credential fields change (extras such as `accountId`,
 `clientId`, `scopes` are preserved), and identical values are a no-op so a normal run never rewrites
-config. Writes are atomic (`0600`, temp + rename) under a cross-process lock. If a write fails you get
-one warning and the session continues. On `session_shutdown`, keygate captures the active account and
-hands over a viable credential (preferring pi's live credential; otherwise the active pool account if
-unexpired). If nothing is viable it leaves pi's store untouched rather than installing an expired
-credential.
+config. Writes are atomic (`0600`, temp + rename) under a cross-process lock. Under that lock the
+entry is also checked against the credential keygate last saw in the slot: when another session
+replaced it with a different account — or two entries on disk share the name — the write is
+**refused** with a warning and nothing changes, instead of putting the old account back over the new
+one. If a write fails for any other reason you get one warning and the session continues.
+
+On `session_shutdown` and `/keygate reset`, keygate records whatever pi's credential store holds
+into the pool account it belongs to, and **never writes to pi's store**. Keygate keeps no
+session-start credential to put back: a `/logout`, a stored API key, a newer `/login`, an expired
+credential or a store that cannot be read are all left exactly as they are.
 
 ## Attributing a refreshed credential
 
@@ -183,7 +188,15 @@ Safeguards:
   because a refresh token cannot be recovered. Only stable identifiers are compared (the rotating
   refresh token is excluded unless you explicitly chose it in `identityPath`).
 
-Both refusals are traced and surfaced as a warning naming the provider.
+- **Another writer is refused.** Under the config write lock, the on-disk credential is compared
+  with the one keygate last saw in that slot; a different account (or two entries sharing the name)
+  means nothing is written.
+
+Routing follows pi's credential, not the other way round. When keygate finds pi signed in as
+another pooled account — through `/login`, another window, or anything else writing `auth.json` —
+the current entry, the saved `active` pointer and any pin all move to the account pi really holds,
+instead of reinstalling the one keygate used to know about.
+Every refusal is traced and surfaced as a warning naming the provider.
 
 > **Security:** prefer `$ENV` / `@file` over inlining credentials, keep `0600`. Keygate logs account
 > **names** and masked keys only; tokens are never printed.
@@ -208,8 +221,8 @@ deleted entry is ignored and the pool resumes at its first available entry. The 
 skipped when unchanged, and never writes tokens or key values.
 
 Keygate persists the active name on every switch and resumes there next session (falling forward
-past cooled/exhausted entries). `/keygate reset` clears active pointers, restores pi's credentials,
-releases leases, and pauses routing; also clears active pointers in state while **preserving**
-persistent `exhausted` records so pausing never revives depleted keys. `/keygate reload` or the next
+past cooled/exhausted entries). `/keygate reset` clears active pointers and API-key overlays,
+records what pi holds for accounts pools — without writing to pi's credential store —,
+releases leases, and pauses routing; it also clears active pointers in state while **preserving**
 session resumes routing and still skips exhausted keys. Re-enable depleted keys explicitly with
 `/keygate enable <provider> [name|--all]` or the TUI.
