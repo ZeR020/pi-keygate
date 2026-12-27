@@ -261,7 +261,7 @@ const userPath = attributeCredential({
 check("the user's identityPath is tried before detection", userPath.kind === "match" && userPath.name === "slot-1");
 check("and is reported as the user's path", userPath.kind === "match" && userPath.source === "user-path");
 
-// `/keyrouter add` must find the account by identity even when pi refreshed
+// `/keygate add` must find the account by identity even when pi refreshed
 // the access and refresh tokens. The configured path is authoritative.
 const sameAccountDifferentTokens = attributeCredential({
 	credential: cred({ accountId: "acct-123", access: "new-access", refresh: "new-refresh" }),
@@ -315,7 +315,7 @@ const fallback = attributeCredential({
 	expectedName: "b",
 	installedByUs: true,
 });
-check("the active pointer is used when keyrouter installed the credential", fallback.kind === "active-fallback", `got ${fallback.kind}`);
+check("the active pointer is used when keygate installed the credential", fallback.kind === "active-fallback", `got ${fallback.kind}`);
 check("the fallback names the active slot", fallback.kind === "active-fallback" && fallback.name === "b");
 
 // The guard: WITHOUT install tracking, that same case must refuse. This is the
@@ -327,8 +327,8 @@ const unguarded = attributeCredential({
 	expectedName: "b",
 	installedByUs: false,
 });
-check("the fallback is refused when keyrouter did not install it", unguarded.kind === "none", `got ${unguarded.kind}`);
-check("and the refusal says why", /not installed by keyrouter/.test(unguarded.kind === "none" ? unguarded.reason : ""), unguarded.kind === "none" ? unguarded.reason : "");
+check("the fallback is refused when keygate did not install it", unguarded.kind === "none", `got ${unguarded.kind}`);
+check("and the refusal says why", /not installed by keygate/.test(unguarded.kind === "none" ? unguarded.reason : ""), unguarded.kind === "none" ? unguarded.reason : "");
 
 // A pointer naming a different slot than the caller's expectation is not a licence to guess.
 const mismatchedPointer = attributeCredential({

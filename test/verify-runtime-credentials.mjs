@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // =============================================================================
-// verify-runtime-credentials.mjs — probe pi 1.0.0's credential store
+// verify-runtime-credentials.mjs — probe pi's credential store
 // =============================================================================
 //
-// pi-keyrouter's OAuth pools depend on facts about pi's credential storage that
+// pi-keygate's OAuth pools depend on facts about pi's credential storage that
 // are NOT part of the public extension API. This script is the evidence for
 // each of them, run against a temp auth.json. It never touches ~/.pi.
 //
@@ -16,16 +16,16 @@
 //   4. A stored `type:"oauth"` credential resolves to real auth; an injected
 //      api_key on an OAuth-only provider resolves to NOTHING. That asymmetry is
 //      precisely why OAuth pools must not use the runtime overlay.
-//   5. A read-only store throws from modify, so keyrouter can degrade.
+//   5. A read-only store throws from modify, so pi-keygate can degrade.
 //
 //   node test/verify-runtime-credentials.mjs
 //
-// Reference builds verified: pi 1.0.0.
+// Reference builds verified: pi 1.0.0 and pi 1.11.0.
 
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	ModelRegistry,
 	ModelRuntime,
@@ -60,7 +60,7 @@ const write = (data) => writeFileSync(authPath, JSON.stringify(data, null, 2) + 
 try {
 	// -----------------------------------------------------------------------
 	// Baseline: what auth methods do the builtin providers actually declare?
-	// This is the source of truth for keyrouter's skip logic.
+	// This is the source of truth for pi-keygate's skip logic.
 	// -----------------------------------------------------------------------
 	const builtins = builtinCatalog.builtinProviders();
 	log(`builtin providers: ${builtins.length}`);
@@ -72,7 +72,7 @@ try {
 	log(`  api_key-only : ${apiKeyOnly} provider(s)`);
 
 	check(
-		"the catalog exposes at least one OAuth-only provider (the case keyrouter must not overlay)",
+		"the catalog exposes at least one OAuth-only provider (the case pi-keygate must not overlay)",
 		oauthOnly.length > 0,
 	);
 	check(
@@ -106,7 +106,7 @@ try {
 	);
 	check("credentials is the runtime's own store (identity, not a copy)", viaFacade === runtime.credentials);
 	// modify() must be callable on RuntimeCredentials itself: it delegates to the
-	// AuthStorage one hop down, so keyrouter never needs to reach `.store`.
+	// AuthStorage one hop down, so pi-keygate never needs to reach `.store`.
 	check("modify is on RuntimeCredentials (delegates to the store)", typeof runtime.credentials.modify === "function");
 
 	// -----------------------------------------------------------------------
@@ -136,7 +136,7 @@ try {
 	check("modify() persisted to auth.json", JSON.parse(readFileSync(authPath, "utf8"))[PROVIDER]?.access === "access-2");
 
 	// -----------------------------------------------------------------------
-	// 4. `undefined` means "no change". keyrouter must never rely on it to write.
+	// 4. `undefined` means "no change". pi-keygate must never rely on it to write.
 	// -----------------------------------------------------------------------
 	const noChange = await runtime.credentials.modify(PROVIDER, async () => undefined);
 	check("modify() returning undefined reports the current value", noChange?.access === "access-2");
@@ -204,7 +204,7 @@ try {
 	// openai-codex converts its blob into a bearer string. So the mere presence of
 	// `auth.apiKey` proves NOTHING about whether an overlay is installed. The only
 	// trustworthy discriminator is `source` ("OAuth" vs "runtime"), which is also
-	// what `getProviderAuthStatus()` reports. keyrouter must key off that.
+	// what `getProviderAuthStatus()` reports. pi-keygate must key off that.
 	check(
 		"removing the overlay restores the stored OAuth credential",
 		restored?.source === "OAuth",
@@ -217,7 +217,7 @@ try {
 	);
 	log(`  after remove: source=${restored?.source} authKeys=${Object.keys(restored?.auth ?? {}).join(",")}`);
 
-	// getProviderAuthStatus is the signal keyrouter's /status uses, so pin its
+	// getProviderAuthStatus is the signal /keygate status uses, so pin its
 	// semantics. IMPORTANT: its vocabulary DIFFERS from getAuth().source —
 	// status says "runtime"/"stored"/"environment", while getAuth() says
 	// "runtime"/"OAuth"/"environment". Both report "runtime" for an overlay, so
@@ -260,14 +260,23 @@ try {
 	}
 
 	// -----------------------------------------------------------------------
-	// 9. Read-only store: modify() throws, so keyrouter must catch and degrade
+	// 9. Read-only store: modify() throws, so pi-keygate must catch and degrade
 	//    to inert with one actionable warning instead of failing a turn.
-	//    Not exported from the package root, hence the absolute-URL import.
+	//    Not exported from the package root, so derive the package root from the
+	//    resolved pi entry (or an explicit PI_PKG_ROOT override) and import by URL.
 	// -----------------------------------------------------------------------
-	const authStorageUrl = pathToFileURL(
-		join(process.env.PI_PKG_ROOT ?? "", "dist", "core", "auth-storage.js"),
-	).href;
-	const mod = await import(authStorageUrl).catch(() => undefined);
+	const pkgRoot = (() => {
+		if (process.env.PI_PKG_ROOT) return process.env.PI_PKG_ROOT;
+		try {
+			return dirname(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))));
+		} catch {
+			return undefined;
+		}
+	})();
+	const authStorageUrl = pkgRoot
+		? pathToFileURL(join(pkgRoot, "dist", "core", "auth-storage.js")).href
+		: undefined;
+	const mod = authStorageUrl ? await import(authStorageUrl).catch(() => undefined) : undefined;
 	if (mod?.ReadOnlyAuthStorage) {
 		const ro = new mod.ReadOnlyAuthStorage(authPath);
 		let threw = false;
@@ -278,10 +287,10 @@ try {
 			threw = true;
 			message = error instanceof Error ? error.message : String(error);
 		}
-		check("read-only store throws from modify() (keyrouter must catch this)", threw);
+		check("read-only store throws from modify() (pi-keygate must catch this)", threw);
 		log(`  read-only modify() message: ${JSON.stringify(message)}`);
 	} else {
-		log("SKIP  ReadOnlyAuthStorage unavailable (set PI_PKG_ROOT to the pi package root)");
+		log(`SKIP  ReadOnlyAuthStorage unavailable (looked under ${pkgRoot ?? "(unresolved package root)"}; set PI_PKG_ROOT to the pi package root)`);
 	}
 } finally {
 	rmSync(dir, { recursive: true, force: true });

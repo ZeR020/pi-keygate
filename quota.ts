@@ -214,7 +214,7 @@ export const EXHAUSTION_CAP_MS = 15 * 60_000;
 export const BAR_WIDTH = 14;
 
 /**
- * One row of `/keyrouter quota` output. Defined here (not in index.ts) so the
+ * One row of `/keygate quota` output. Defined here (not in index.ts) so the
  * formatter can be tested without building a runtime.
  */
 export interface QuotaRow {

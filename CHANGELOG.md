@@ -1,22 +1,97 @@
 # Changelog
 
-Notable changes to **pi-keyrouter**.
+Notable changes to **pi-keygate**.
 
-Versions `0.1.0` – `0.4.0` were published by the original author
-([prevmaintainer](https://github.com/prevmaintainer)) as part of the
-[pi-soly](https://github.com/prevmaintainer/pi-soly) monorepo under
-`packages/pi-keyrouter`. `1.0.0` onward is the fork maintained at
-[jeryjs/pi-keyrouter](https://github.com/jeryjs/pi-keyrouter).
-
-Entries for `0.1.0` – `0.4.0` are reconstructed from the published npm
-artifacts: the `pi-keyrouter` registry metadata (versions, publish dates,
-`gitHead`) and the `0.4.0` package contents. Version-level attribution is
-therefore firm; which change landed in which exact minor version is inferred
-from those artifacts and marked as such. Entries from `1.0.0` on are written
-from the repository history directly.
+`pi-keygate` is an independent MIT-licensed fork of `@jeryjs/pi-keyrouter` v1.13.4,
+preserving the original attribution to [jeryjs](https://github.com/jeryjs) and
+[prevmaintainer](https://github.com/prevmaintainer). Entries below `1.13.4` are the
+upstream `pi-keyrouter` release history and are kept for provenance. Versions
+`0.1.0` – `0.4.0` were published by prevmaintainer as part of the pi-soly monorepo;
+`1.0.0` – `1.13.4` were maintained at jeryjs/pi-keyrouter.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] — 2026-12-26
+
+First standalone `pi-keygate` release. Full rename from `keyrouter` to `keygate`
+(`/keygate`, `~/.pi/agent/pi-keygate.json`, `~/.pi/agent/pi-keygate-state.json`,
+`PI_KEYGATE_CONFIG`, `PI_KEYGATE_STATE`, `PI_KEYGATE_TRACE`, `.pi-keygate-leases/`,
+`pi-keygate.retry`, `keygate-quota`), while preserving the MIT license and original
+attribution.
+
+### Added
+
+- **3-tab interactive TUI** opened by bare `/keygate` (**Pools**, **Triggers**, **Settings**)
+  with `Tab`/`Shift+Tab`, logged-in/pooled provider filtering, `+ Add provider`, provider detail
+  view, trigger overrides, global settings, pin/switch, re-enable exhausted, and remove with
+  confirmation. Headless bare `/keygate` falls back to command help.
+- **Bulk API-key import** in both the TUI (multi-line paste box or `.txt` file) and CLI
+  `/keygate import`: accepts `key` or `label=key` per line, trims blanks/comments, deduplicates,
+  validates minimum length, auto-creates `0600` config, and never prints secrets.
+- **Separate runtime state store** (`state.ts`, `pi-keygate-state.json`, atomic `0600`) for `active`
+  entry names and persistent `exhausted` records. Credit-exhausted API keys stay skipped across
+  restarts until re-enabled via `/keygate enable` or TUI; replacing a key clears its record; OAuth
+  quota hits use temporary cooldowns.
+- **Configurable triggers** globally and per provider: `quota` (default **ON**), `rateLimit`
+  (default **OFF**), `authError` (ON), `refreshFailed` (ON). Per-provider `triggers` override or
+  inherit global; `rotateOnQuota` remains a legacy alias for `triggers.quota`.
+- **Five source-verified provider adapters** (`river`, `neuralwatt`, `fireworks`, `openai-codex`,
+  `openai`) plus a safe generic fallback that keeps routine `429` rate limits mentioning quota/budget
+  from permanently exhausting API keys.
+- **Modular architecture**: `index.ts` lifecycle wiring, `types.ts`, `config.ts`, `state.ts`,
+  `adapters.ts`, `rotation.ts`, `oauth.ts`, `identity.ts`, `lease.ts`, `notification.ts`, `quota.ts`,
+  `quota-probe.ts`, `quota-cache.ts`, `commands.ts`, `tui.ts`.
+- **New CLI subcommands and completions**: `import`, `enable`, `triggers`, `help`, plus full
+  `/keygate` argument completions for pools, entries, strategies, triggers, notifications, and quota.
+- **OpenAI ChatGPT OAuth support** on the dual-auth `openai` provider: `clientId`/`scopes` preserved
+  across config load, credential-store install/capture, and write-back; stale runtime API-key
+  overlays cleared before installing an accounts pool; subscription 429 codes classified as quota.
+- **Clean settle continuation** via pi's `agent_before_settle` context projection (`context_edit`
+  omits the trailing error attempt for byte-for-byte retry, with a minimal hidden
+  `pi-keygate.retry` fallback when needed).
+
+### Changed
+
+- **Hot-path safety/perf**: key swaps and exhaustion write only `pi-keygate-state.json`; config is
+  never rewritten on the hot path. Provider resolution uses `getProvider` fast path; per-turn
+  OAuth/quota/strategy work is skipped when unused.
+- **Reset semantics**: `/keygate reset` clears overlays/active pointers, restores OAuth credentials,
+  releases leases, and pauses routing on errors until `/keygate reload` or next session, while
+  preserving persistent `exhausted` records.
+- **Pi v1.11.0 compatibility**: capability-checked runtime APIs; overlay detection uses
+  `getProviderAuthStatus().source === "runtime"` / `hasRuntimeApiKey()`; `tsconfig.json` includes all
+  runtime modules.
+- **Public docs** updated for `pi-keygate` (README, CHANGELOG, configuration, commands, oauth, quota,
+  provider recipes, development), including the River cold-start catalog note and all five adapters.
+
+### Fixed
+
+- `identityPath` precedence (explicit path now checked before auto-detection).
+- `session_start` reconciles OAuth credentials before installing/activating; pre-install drift is
+  captured; `reloadAll` compares OAuth credentials with `sameCredential`.
+- Config/state atomic writers validate root object/`providers` array, never quote parser errors that
+  may contain secrets, and never overwrite corrupt JSON.
+- `/keygate account` refuses ambiguous matches and claims the lease before installing a key (restoring
+  on failure); `/keygate add` OAuth path returns instead of falling through to usage.
+- Lease filename delimiter encoding, owner re-verification after `utimesSync`, safer stale takeover,
+  and 0-byte mid-creation file handling.
+- Rotation wrap-around at the last index, `compareQuotaUrgency` antisymmetry/`NaN` guard,
+  `pickQuotaFirst` spent-balance skip, and `pickStalest` fallback.
+- Anchored `parseDuration`, quota-probe header precedence and case-insensitive `Content-Type`,
+  schema `required: ["name"]`.
+- Test-suite fixes: fake server preset metadata/`byKey` bleed/`record()` return, e2e renames and new
+  cases (default credit exhaustion across restart, rate-limit OFF default, reset stays paused),
+  prompt-driver cleanup on exit/timeout, diagnostic detail printing, OAuth/schema/notification tests,
+  and runtime credential probe resolution.
+
+### Removed
+
+- Upstream-only clutter: `tools/sync-watch/`, `paseo.json`, legacy `~/.pi/keyrouter.json` migration,
+  deprecated `match` field, buggy `sweepRefresh` / sweep-lease subsystem, upstream maintainer
+  skill/references, orphaned test probes, and handoff doc.
+- Ceremonial essay comments, duplicated config writers, do-nothing wrappers, and redundant
+  hollow/copy-pasted tests.
 
 ## [1.13.4] — 2026-12-24
 

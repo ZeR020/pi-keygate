@@ -1,11 +1,11 @@
 // =============================================================================
-// router-provider.ts — fixture virtual models for pi-keyrouter's router tests
+// router-provider.ts — fixture virtual models for pi-keygate's router tests
 // =============================================================================
 //
 // Registered with `-e` alongside the extension under test. A virtual model is a
 // selectable catalog entry (`ctx.model` names it) that routes each request to a
 // physical models.json provider; assistant messages record that physical
-// provider. That gap is what keyrouter must bridge: strategy/quota decisions
+// provider. That gap is what keygate must bridge: strategy/quota decisions
 // target the physical pool, while response hooks carry no provider at all.
 //
 //   auto      -> krtest/fake-gpt          (one pool behind the router)

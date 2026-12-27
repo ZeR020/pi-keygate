@@ -804,7 +804,7 @@ check(
 );
 
 // ---------------------------------------------------------------------------
-// 6. Formatting — footer tokens and the /keyrouter quota table
+// 6. Formatting — footer tokens and the /keygate quota table
 // ---------------------------------------------------------------------------
 
 const footerSnap = {
@@ -2500,7 +2500,7 @@ check(
 // 12. quota urgency — compareQuotaUrgency and the ONE 'spent' predicate
 // ---------------------------------------------------------------------------
 //
-// `compareQuotaUrgency` is the order `/keyrouter quota` lists under
+// `compareQuotaUrgency` is the order `/keygate quota` lists under
 // `quota-first`, built from the comparison the PICKER selects with. The last
 // case is the regression the fix wave closed: an `unlimited` bucket also reading
 // `usedPct: 100` (GitHub Copilot's `premium_interactions` shape) was treated as
@@ -2648,7 +2648,7 @@ check("isBucketSpent: remaining 5 is NOT spent", isBucketSpent(quotaBucket({ rem
 	);
 
 	// `isRankableBucket` is the ONE answer to "can an ordering rank this reading".
-	// Two callers ask it — the `/keyrouter quota` table (which shows an order only
+	// Two callers ask it — the `/keygate quota` table (which shows an order only
 	// with TWO or more rankable readings) and `compareQuotaUrgency`'s tier — so a
 	// disagreement between them would be a table in an order the picker would never
 	// take. The last block pins the delegation itself against the tier rule the

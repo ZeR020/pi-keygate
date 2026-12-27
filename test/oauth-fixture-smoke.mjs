@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // =============================================================================
-// oauth-fixture-smoke.mjs — prove the OAuth fixture works WITHOUT keyrouter
+// oauth-fixture-smoke.mjs — prove the OAuth fixture works WITHOUT keygate
 // =============================================================================
 //
 // Step 3 gate for the OAuth-pool work. Before trusting any rotation assertion,
@@ -8,7 +8,7 @@
 // registered, pi alone resolves the OAuth credential and sends
 // `Authorization: Bearer oauth:<access>`.
 //
-// This is deliberately keyrouter-free. If it fails, the problem is the fixture
+// This is deliberately keygate-free. If it fails, the problem is the fixture
 // or the pi API — not the pool logic — which is exactly what makes it a useful
 // gate. It also pins the two behaviours the pool depends on:
 //
@@ -219,7 +219,7 @@ try {
 	// -----------------------------------------------------------------------
 	// 2. Credential inside pi's 5-minute validity window: pi refreshes it and
 	//    persists the rotated blob by itself. This is the behaviour the pool must
-	//    copy back, and the reason keyrouter never refreshes anything.
+	//    copy back, and the reason keygate never refreshes anything.
 	// -----------------------------------------------------------------------
 	rmSync(OAUTH_LOG, { force: true });
 	writeFileSync(
@@ -248,7 +248,7 @@ try {
 
 	const after2 = JSON.parse(readFileSync(authPath, "utf8"));
 	check(
-		"pi PERSISTED the rotated credential itself (keyrouter must not)",
+		"pi PERSISTED the rotated credential itself (keygate must not)",
 		typeof after2.kroauth?.access === "string" && after2.kroauth.access.startsWith("refreshed-"),
 		`access=${after2.kroauth?.access}`,
 	);
@@ -260,7 +260,7 @@ try {
 
 	// -----------------------------------------------------------------------
 	// 3. A dead refresh token surfaces as an auth error naming the provider.
-	//    keyrouter classifies off this message, so its shape is pinned here.
+	//    keygate classifies off this message, so its shape is pinned here.
 	// -----------------------------------------------------------------------
 	rmSync(OAUTH_LOG, { force: true });
 	writeFileSync(

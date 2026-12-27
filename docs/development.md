@@ -1,80 +1,104 @@
 # Development
 
-_See the [README](../README.md) for what pi-keyrouter is and how to install it._
+_See the [README](../README.md) for what pi-keygate is and how to install it._
 
 ```bash
 bun install
 bun x tsc --noEmit -p tsconfig.json          # strict + noUncheckedIndexedAccess
-node test/fake-openai-server.mjs --selftest  # the fake server's own plan engine
-node test/unit-oauth.mjs                     # config parsing, store guards, /keyrouter args (no pi needed)
-node test/verify-runtime-credentials.mjs     # probes pi's credential-store behaviour
-node test/oauth-fixture-smoke.mjs            # proves the OAuth fixture works WITHOUT keyrouter
-node test/unit-identity.mjs                  # credential->account attribution, incl. the incident replay
-node test/run.mjs                            # end-to-end, 37 cases
+npm test                                     # all unit suites + fake-server selftest + e2e
+npm run test:probe                           # probes pi's runtime credential-store behavior
+npm pack --dry-run --json                    # verify publish contents (zero private docs)
 ```
 
-Slash commands only exist in the interactive TUI, so `/keyrouter account` cannot be reached from a
-`--print` run. Its argument handling is therefore a pure exported function (`parseCommandArgs`)
-covered by `unit-oauth.mjs`, and the effect of a switch — including pi's refreshed-blob capture and
-the shutdown restore — is exercised live in the TUI and by the automatic-rotation cases.
-
-`test/run.mjs` starts `test/fake-openai-server.mjs` on an OS-assigned free port, spawns real
-`pi --print` runs against an **isolated** agent dir and keyrouter config, and asserts on
-independent signals: which `Authorization` header each request carried (the proof of rotation),
-keyrouter's trace log, pi's final output, and — for OAuth cases — a log written by the fixture
-provider's own refresh hook.
-
-> Nothing touches `~/.pi`. The suite sha256s your real `~/.pi/agent/auth.json` before and after
-> and **fails the run** if it changed. That check is a release blocker, because the OAuth tests
-> write credentials.
-
-The API-key cases use the `krtest` provider (api-key auth). The OAuth cases additionally load
-`test/fixture/oauth-provider.ts`, which registers `kroauth` — an **OAuth-only** provider with no
-`apiKey` auth method, mirroring `openai-codex`. That is what makes the tests meaningful: an
-api-key overlay on such a provider resolves to nothing, so every request proves keyrouter used the
-credential store rather than the overlay. The fixture also models **refresh-token rotation**, so a
-credential that keyrouter failed to sync back is rejected as already-used instead of silently
-working.
-
-The fake server is scriptable — `sequence` for per-request steps, `byKey` to pin a key's fate,
-plus presets for `hang`, `drop` and `badJson`:
+`npm test` runs every unit suite in order:
 
 ```bash
-node test/fake-openai-server.mjs --port 8791
-curl -X POST 127.0.0.1:8791/__admin/plan -d '{"byKey":{"sk-a":429},"default":"ok"}'
-curl 127.0.0.1:8791/__admin/log          # shows the key per request
+node test/unit-state.mjs          # separate atomic state store, persistence, corrupt recovery
+node test/unit-config.mjs         # config defaults, triggers, atomic writer, bulk key parser
+node test/unit-adapters.mjs       # 5 provider adapters + generic fallback classification
+node test/unit-rotation-lease.mjs # pure selection, wrap-around, leases
+node test/unit-runtime.mjs        # extension lifecycle wiring, reconciliation, reset pause, settle
+node test/unit-commands.mjs       # /keygate parsing, completions, planners, handlers
+node test/unit-tui.mjs            # 3-tab TUI models, rendering, bulk paste/file import
+node test/unit-oauth.mjs          # OAuth guards, schema, config/notifications, openai OAuth
+node test/unit-identity.mjs       # credential -> account attribution, tripwire, incident replay
+node test/unit-quota.mjs          # quota parsing/formatting/probing/cache
+node test/fake-openai-server.mjs --selftest
+node test/run.mjs                 # end-to-end against real pi + fake OpenAI server
 ```
 
-Useful runner flags: `node test/run.mjs rotate` (filter), `oauth-` (just the OAuth cases),
-`--verbose`, `--keep-open`.
+Useful runner flags: `node test/run.mjs rotate` (filter), `oauth-` (OAuth cases), `--verbose`,
+`--keep-open`. `node test/oauth-fixture-smoke.mjs` proves the OAuth fixture works without the
+extension; `node test/verify-runtime-credentials.mjs` is the Pi runtime credential probe.
 
-> The `verify-runtime-credentials.mjs` probe documents the pi 1.0.0 behaviour this design rests
-> on; keep it green when bumping pi. It also prints which built-in providers are OAuth-only vs
-> dual-auth, which is the data behind the skip rules.
+## End-to-end suite
+
+`test/run.mjs` starts `test/fake-openai-server.mjs` on an OS-assigned free port, spawns real pi runs
+against an **isolated** agent dir, config, and state file, and asserts on independent signals:
+
+1. **server log** — which `Authorization` header each request carried (proof of rotation);
+2. **extension trace** — decisions logged via `PI_KEYGATE_TRACE` (credential names only);
+3. **pi output / RPC events** — recovery, notifications, UI status lines, handled commands;
+4. **fixture files after the run** — `pi-keygate.json`, `pi-keygate-state.json`, `auth.json`, OAuth
+   refresh logs, quota-cache files.
+
+> Nothing touches `~/.pi`. The suite sha256s your real `~/.pi/agent/auth.json` before and after and
+> **fails the run** if it changed.
+
+API-key cases use the `krtest` provider (models.json api-key auth). OAuth cases load
+`test/fixture/oauth-provider.ts`, which registers `kroauth` — an **OAuth-only** provider with no
+`apiKey` auth method, mirroring `openai-codex`. An api-key overlay on such a provider would resolve
+to nothing, so every request proves keygate used the credential store. The fixture models rotating
+refresh tokens so a credential keygate failed to sync back fails as already-used instead of silently
+working. The fake server is scriptable with `sequence` (per-request steps), `byKey` (per-key overrides
+that do not bleed into sequence steps), string shorthands with full preset metadata, `hang`, `drop`,
+`badJson`, header scripting, and `usage.byKey` for per-entry quota probes.
+
+Multi-run cases (`runs: [...]`) reuse the same config/state across separate pi processes to test
+persistence across restart (e.g. exhausted keys survive restart). Each run resets the server plan/log
+and trace file while keeping the state file.
+
+## Source layout
 
 ```
-index.ts          entry point: events, rotation, continuation
-rotation.ts       pure key-pick / cooldown logic
-config.ts         config load, $ENV expansion, path override
-schema.json        JSON Schema for IDE completion and validation
-types.ts          shared types
-notification.ts   ui.notify lines
+index.ts          extension entry: hooks, controller actions, hot-path failover, continuation
+types.ts          shared config/state/adapter/quota types
+config.ts         config load/normalize, triggers, unified locked atomic updateConfigFile, bulk keys
+state.ts          separate atomic 0600 pi-keygate-state.json (active + persistent exhausted)
+adapters.ts       5 source-verified provider adapters + generic fallback classifier
+rotation.ts       pure entry selection, strategy, quota urgency, availability
+oauth.ts          Pi credential-store install/capture/clearOverlay helpers
+identity.ts       JWT/JSON/base64 identity attribution & overwrite tripwire
+lease.ts          cross-process wx leases with pid/race checks
+notification.ts   gated notifications (all/quiet/silent; exhaustion always shown)
+quota.ts          quota parsing/merge/formatting; quota-probe.ts HTTP prober; quota-cache.ts shared cache
+commands.ts       /keygate parsing, completions, planners, CLI handlers
+tui.ts            3-tab interactive TUI (Pools / Triggers / Settings) + bulk import
+schema.json       JSON Schema for pi-keygate.json
 test/
-  fake-openai-server.mjs  scriptable OpenAI-compatible endpoint
-  run.mjs                 e2e suite
-  fixture/                isolated agent dir + configs
+  fake-openai-server.mjs  scriptable OpenAI-compatible test endpoint
+  run.mjs                 e2e suite (API-key + quota + router + OAuth cases)
+  fixture/                isolated agent dir, models, OAuth/router provider fixtures
+  unit-*.mjs              focused unit suites listed above
 ```
 
----
+## Notes for contributors
+
+- Keep `/keygate` command handlers in `commands.ts` and TUI code in `tui.ts`; `index.ts` wires them
+  and owns lifecycle/runtime state. Do not duplicate command handlers in `index.ts`.
+- Hot path invariant: key swaps/exhaustion write only `pi-keygate-state.json`, never
+  `pi-keygate.json`, and never wrap `globalThis.fetch` or mutate provider requests.
+- Never log/notify/trace raw keys, tokens, or JSON parser messages that may quote secrets. Use
+  masked `••••last4` and entry names only.
+- Config/state/cache writes must remain atomic `0600` under a lock and never overwrite corrupt JSON.
+- `.dev-docs/` and `docs/superpowers/` are private, gitignored, and excluded from npm (`package.json`
+  `files` + `npm pack --dry-run --json` check).
+- The runtime credential probe (`test/verify-runtime-credentials.mjs`) resolves pi's package install
+  path (or `PI_PKG_ROOT` override) to reach the non-exported `ReadOnlyAuthStorage`; keep it green when
+  bumping pi.
 
 ## Publishing
 
-Releases go out from `.github/workflows/publish.yml`, triggered by pushing a `v*` tag. The workflow
-typechecks first, fails if the tag does not match `package.json`, then publishes with
-`--provenance`.
-
-There is **no npm token in this repo**. npm no longer accepts TOTP 2FA, and is retiring
-bypass-2FA tokens for direct publishing, so publishing authenticates through **Trusted Publishing**:
-the job's OIDC identity (`permissions: id-token: write`) is exchanged by npm for publish rights. To
-set it up, add a trusted publisher on npm for the `@jeryjs` scope pointing at this repo and the
-`publish.yml` workflow.
+Releases publish from `.github/workflows/publish.yml` on a `v*` tag after typechecking and verifying
+the tag matches `package.json`. The workflow uses npm Trusted Publishing / provenance; configure the
+trusted publisher for the package's repository and workflow before tagging.

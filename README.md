@@ -1,160 +1,234 @@
-# 🔑 pi-keyrouter
+# 🔑 pi-keygate
 
-**Credential pools for [pi](https://pi.dev) — injected into providers you already have.**
+**Unified credential pools for [pi](https://pi.dev) — native API-key and OAuth rotation without custom providers or fetch hacks.**
 
-Multiple API keys **or multiple OAuth logins** per provider · automatic 429/401/403 failover ·
-no custom providers, no fetch hacks.
+Multiple API keys **or multiple OAuth logins** per provider · configurable failure triggers ·
+persistent credit-exhaustion tracking · 3-tab interactive TUI · bulk key import ·
+no custom providers, no `globalThis.fetch` wrappers.
 
-Built for **pi 1.0.0**. Auth, retries, OAuth, refresh, storage and headers stay entirely inside pi;
-this extension only chooses which credential pi resolves.
+Built for **pi 1.11.0** (and compatible with the pi 1.0.0 credential APIs). Auth, retries, OAuth,
+refresh, storage, and headers stay entirely inside pi; `pi-keygate` only chooses which credential pi
+resolves. Requests are byte-for-byte native except for the credential.
 
-> Originally created by [prevmaintainer](https://github.com/prevmaintainer). Forked, maintained, and substantially improved by [jeryjs](https://github.com/jeryjs).
->
-> Release notes for every version, including the original `0.1.0` – `0.4.0` line, are in
-> [CHANGELOG.md](./CHANGELOG.md).
+> `pi-keygate` is an independent MIT-licensed fork of `@jeryjs/pi-keyrouter` v1.13.4.
+> Original project by [prevmaintainer](https://github.com/prevmaintainer), maintained and improved by
+> [jeryjs](https://github.com/jeryjs), with work also from
+> [lowern1ght](https://github.com/lowern1ght). This fork is maintained by
+> [ZeR020](https://github.com/ZeR020). See [LICENSE](./LICENSE) and [CHANGELOG.md](./CHANGELOG.md).
 
 ```bash
-pi install npm:@jeryjs/pi-keyrouter
-# create ~/.pi/agent/pi-keyrouter.json with your keys or accounts
+pi install npm:pi-keygate
+# or: pi install git:github.com/ZeR020/pi-keygate
+# create ~/.pi/agent/pi-keygate.json (or just run /keygate to create a pool in the TUI)
 /reload
+/keygate
 ```
-
-Want to stay on top of the latest changes? `pi install git:github.com/jeryjs/pi-keyrouter` works too.
 
 ---
 
 ## What it does
 
-`~/.pi/agent/pi-keyrouter.json` declares a **pool** per provider id. There are two kinds:
+`~/.pi/agent/pi-keygate.json` declares a **pool** per provider id. There are two kinds:
 
-- **`keys`** — several API keys. keyrouter puts the active key into pi's *runtime credential
-  overlay*, the same mechanism `pi --api-key` uses. The overlay wins over `auth.json` and
-  environment variables, so every request for that provider carries your pooled key.
-- **`accounts`** — several stored OAuth logins. keyrouter installs the active one into pi's
-  **credential store**, because `auth.json` holds exactly one credential per provider id and pi
-  has nowhere to keep the rest. pi still owns the OAuth flow, the refresh, and the headers.
+- **`keys`** — several API keys. `pi-keygate` installs the active key through pi's native runtime
+  credential overlay (`setRuntimeApiKey`), the same mechanism `pi --api-key` uses, so it wins over
+  `auth.json` and environment variables.
+- **`accounts`** — several stored OAuth logins. `pi-keygate` installs the active account through
+  pi's own credential store (`runtime.credentials.modify`), preserving provider-specific fields
+  such as `accountId`, `clientId`, and `scopes`. pi still owns the OAuth flow, refresh, storage, and
+  headers.
 
-When a request fails, keyrouter reads the error off the assistant message (`message_end`), marks
-the active credential bad, and installs the next one. pi's own retry then uses it — and for error
-classes pi refuses to retry (401/403, quota), keyrouter asks for one extra request at pi's
-`agent_before_settle` boundary.
+Runtime state lives in a separate file: **`~/.pi/agent/pi-keygate-state.json`** (atomic `0600`).
+It stores the last active entry per provider and persistent `exhausted` records for depleted API
+keys. `~/.pi/agent/pi-keygate.json` stays clean for configuration and credentials, and hot-path key
+swaps never rewrite it.
 
-**It never registers a provider.** Pools point at provider ids that already exist — built-ins like
-`google` or `anthropic`, ids from `models.json`, and ids owned by **other extensions** such as
-`cx-providers`. Nothing is shadowed, merged, or unregistered, so it cannot stomp on another
-extension's provider config.
+When a request fails, `pi-keygate` reads the error from the assistant message (`message_end`),
+classifies it with the provider adapters, applies the configured triggers, marks the active
+credential, and installs the next one. For error classes pi does not retry (401/403, billing/quota),
+it asks for one extra request at `agent_before_settle` using pi's native context projection — no
+synthetic user-visible message is injected when a clean context edit is possible.
 
-```
-user prompt
-   → pi resolves auth for provider "tokenharbor"   → pool key A (runtime overlay)
-   → provider answers 429
-   → message_end: mark A bad, install pool key B  → overlay updated
-   → pi's built-in retry                          → request uses B
+**It never registers a provider, never wraps `fetch`, and never mutates request headers or bodies.**
+Pools point at provider ids that already exist — built-ins like `fireworks`, `openai`,
+`openai-codex`, `anthropic`, `google`; `models.json` ids; and ids owned by third-party extensions
+such as `pi-river` and `@aliou/pi-neuralwatt`.
 
-user prompt
-   → pi resolves auth for provider "cline"        → pool account #1 (credential store)
-   → provider answers 401 (pi will not retry this)
-   → message_end: capture pi's refreshed blob, install account #2
-   → agent_before_settle: one extra request       → request uses account #2
-```
+---
+
+## Default trigger policy
+
+Triggers can be set globally and overridden per provider. The defaults are chosen so common cases
+work out of the box without surprising permanent exhaustion:
+
+| Trigger | Default | Behavior |
+|---|---|---|
+| `quota` (credit/quota exhaustion) | **ON** | `keys`: mark persistently `exhausted` and rotate. `accounts`: temporary cooldown and rotate. |
+| `rateLimit` (HTTP 429 / rate limits) | **OFF** | Enable globally or per provider when you want 429s to rotate (e.g. OAuth subscription pools). |
+| `authError` (401/403) | **ON** | Cooldown and rotate. |
+| `refreshFailed` (OAuth refresh failure) | **ON** | OAuth accounts only: cooldown and rotate away from a dead login. |
+
+Exhausted API keys stay skipped across pi restarts until you re-enable them with
+`/keygate enable <provider> [name|--all]` or `[r] Re-enable exhausted` in the TUI. Replacing a
+key's secret under the same name clears its exhaustion record automatically. OAuth quota limits use
+temporary cooldowns because subscription windows reset.
+
+`/keygate reset` hands providers back to pi's own credentials, clears active pointers/overlays,
+and **pauses routing** until `/keygate reload` or the next session — while preserving persistent
+`exhausted` records so paused routing never accidentally revives dead keys.
+
+---
+
+## Built-in provider adapters
+
+Five small, source-verified adapters sit before the generic classifier (custom `rotationTriggers`
+can still add matches):
+
+| Provider | Adapter behavior |
+|---|---|
+| **`river`** (`pi-river`) | Allows API-key pooling even when `pi-river`'s `/login` stored a pseudo-OAuth API-key blob. `402` → quota; `429`/`503` → rate-limited; `401`/`403` → unauthorized. |
+| **`neuralwatt`** (`@aliou/pi-neuralwatt`) | `402` + `economic_hold_exceeded` / `X-Economic-Hold-Exceeded: true` / `"reserved by in-flight requests"` / scoped session-allowance messages → ignored (temporary hold, not dead key). Other `402` balance depletion → quota. `429` (even with `concurrent_budget_exceeded`) / `503` → rate-limited. `401`/`403` → unauthorized. Works with `X-Allowance-Remaining-USD` as a free quota header. |
+| **`fireworks`** (built-in) | `402` → quota; `412` + `Account … is suspended` → quota; other `412` (e.g. LoRA load failure) → ignored. `429` (even with `quota_exceeded`) / `503` → rate-limited; `401`/`403` → unauthorized. |
+| **`openai-codex`** (built-in, OAuth-only) | Usage-limit `429`s (`usage_limit_reached`, `spend_limit_reached`, `usage_not_included`, `credit_balance_exhausted`, `organization_usage_limit_exceeded`, `"You have hit your ChatGPT usage limit"`) → quota, honoring `resets_at` / `"Try again in ~N min"`. Generic `429` → rate-limited. Refresh errors → refresh-failed. |
+| **`openai`** (built-in, dual-auth) | ChatGPT subscription `429` codes (`subscription_sharing_usage_limit_exceeded` and workspace variant) → quota on accounts pools. OpenAI billing `insufficient_quota` / `"exceeded your current quota"` → quota (persistent on keys pools). Generic `429` → rate-limited; `401`/`403` → unauthorized; token-request failures → refresh-failed. |
+
+The generic fallback preserves the same safe split: strict billing depletion (`402`, `insufficient_quota`,
+`insufficient_credits`, `credit_balance_exhausted`, `out of budget`, `payment required`, `billing`)
+is quota; broad `quota exceeded`/`usage limit` wording on an API-key `429` is **rate-limited** (never
+permanent key death); `429` / rate-limit wording is rate-limited; `401`/`403` is unauthorized.
+
+> **River cold-start catalog note:** `pi-river` may fetch its model catalog at startup with only a
+> seed credential. If you use a `river` pool with no key in `auth.json` or `RIVER_API_KEY`, the initial
+> cold-start `/v1/models` load may need one seed key; once the catalog is loaded, pooled keys can serve
+> requests normally.
 
 ---
 
 ## Configuration
 
-**`~/.pi/agent/pi-keyrouter.json` only** — user-level, never project-scoped, because API keys are personal
-credentials that must not be overridable by a repo you clone. A config still at the old `~/.pi/keyrouter.json`
-location is moved here on the first start.
+**`~/.pi/agent/pi-keygate.json` only** — user-level, never project-scoped, because API keys are
+personal credentials that must not be overridable by a repository you clone.
+`PI_KEYGATE_CONFIG` overrides the config path, `PI_KEYGATE_STATE` overrides the state path, and
+`PI_KEYGATE_TRACE` logs credential **names** only (never secrets).
 
 ```json5
 {
-  "$schema": "https://raw.githubusercontent.com/jeryjs/pi-monorepo/refs/heads/main/packages/pi-keyrouter/schema.json", // optional: editor completion + validation
+  "$schema": "https://raw.githubusercontent.com/ZeR020/pi-keygate/refs/heads/main/schema.json", // optional
   "providers": [
     {
-      "name": "tokenharbor",     // provider id pi knows: a built-in, a models.json id, or another extension's
+      "name": "fireworks",        // provider id pi knows
       "keys": [
-        { "name": "primary", "value": "$TOKENHARBOR_API_KEY" }, // env ref — prefer this
-        { "name": "backup",  "value": "thk_live_..." }          // literal works, but keeps the secret on disk
+        { "name": "primary", "value": "$FIREWORKS_API_KEY" },
+        { "name": "backup",  "value": "$FIREWORKS_API_KEY_2" }
       ],
-      "takeoverOAuth": false,    // inject pooled keys even when pi holds a stored OAuth login
-      "strategy": "failover",    // failover | round-robin | stalest-first | random | quota-first
-      "rotationTriggers": { "quota": ["insufficient_credits"] }, // extra error patterns that rotate (regex)
-      "active": "backup"         // written by keyrouter: the entry the last session ended on
+      "triggers": { "rateLimit": true }, // optional per-provider override
+      "strategy": "failover"      // failover | round-robin | stalest-first | random | quota-first
     },
     {
-      "name": "anthropic",
+      "name": "openai",
       "accounts": [
-        { "name": "personal", "credential": "@~/.pi/accounts/anthropic-personal.json" }, // file ref
-        { "name": "work",     "credential": "$ANTHROPIC_WORK_CREDENTIAL" }              // env ref
+        { "name": "personal", "credential": "$OPENAI_CHATGPT_OAUTH" },
+        { "name": "work",     "credential": "@~/.pi/accounts/openai-work.json" }
       ],
-      "strategy": "quota-first", // spend the window that resets soonest, keep fresh quota
-      "rotateOnQuota": true,     // accounts pools rotate on account-level quota/billing errors
-      "sweepRefresh": false,     // refresh idle accounts at session start
-      "identityPath": "access:email", // where this account's identity lives inside its credential
-      "leases": true,            // one credential per concurrent pi process
-      "quota": {
-        "from": "headers",       // free: the numbers ride on responses keyrouter already sees
-        "headers": { "fiveHourUsed": "anthropic-ratelimit-unified-5h-utilization", "fiveHourReset": "anthropic-ratelimit-unified-5h-reset" },
-        // The header carries a 0-1 fraction, hence `unit: "ratio"`. The OAuth usage endpoint
-        // reports the same window as `utilization` on a 0-100 scale, where `unit` is `percent`.
-        // Any other bucket key is a display value: "requests": "req_used" renders as {{five_hour.requests}}.
-        "quotas": [{ "id": "five_hour", "primary": true, "unit": "ratio", "usedPct": "fiveHourUsed", "resetAt": "fiveHourReset" }]
-      }
+      "identityPath": "access:email"
     }
   ],
-  "maxRetries": 3,               // rotations per provider before giving up
-  "cooldownMs": 60000,           // how long a failed key stays bad
-  "overloadedCooldownMs": 30000, // provider-wide pause on "overloaded"/529
-  "notifications": "all"         // "all" | "quiet" | "silent"
+  "triggers": { "quota": true, "rateLimit": false, "authError": true, "refreshFailed": true },
+  "maxRetries": 3,
+  "cooldownMs": 60000,
+  "overloadedCooldownMs": 30000,
+  "leases": true,
+  "notifications": "all"          // "all" | "quiet" | "silent"
 }
 ```
 
-`$NAME` / `${NAME}` expand from the environment at load time. A key whose variable is missing is
-dropped; if that empties the pool, the provider is skipped with a warning. A provider takes **either**
-`keys` (API keys) **or** `accounts` (OAuth logins), never both. `$schema` is optional — keyrouter
-ignores it at runtime, preserves it when writing the file back, and never adds it.
-`PI_KEYROUTER_CONFIG=/path/to/file` overrides the config path (the test suite relies on it).
+`$NAME` / `${NAME}` expand from the environment at load time (unresolved references drop the
+entry). `credential` accepts an inline object, `$ENV` holding a JSON string, or `@file` (with `~`
+expansion). A provider takes **either** `keys` **or** `accounts`, never both.
 
-Every field, default and caveat: [docs/configuration.md](docs/configuration.md). Real `quota` blocks,
-one per provider: [docs/provider-recipes.md](docs/provider-recipes.md).
+Every field, default, trigger/rotation rule, adapter, and lease caveat:
+[docs/configuration.md](docs/configuration.md). Quota blocks and provider recipes:
+[docs/provider-recipes.md](docs/provider-recipes.md). OAuth attribution and refresh handling:
+[docs/oauth.md](docs/oauth.md).
 
-## Strategies
+---
 
-Set `strategy` per provider. All act only at turn boundaries and never pick a cooled-down entry.
+## 3-tab TUI and bulk key import
 
-| `strategy` | Use it when |
-|---|---|
-| `"failover"` (default) | Stay on the current entry until it fails. |
-| `"round-robin"` | Spread the load, and keep every account exercised and refreshed. |
-| `"stalest-first"` | Serve the account whose token expires soonest (`accounts` pools only). |
-| `"random"` | No fixed pattern at all. |
-| `"quota-first"` | Spend the allowance that is about to expire first, keeping fresh quota. Needs a `quota` block, reads each entry once so the ordering has numbers to compare, and from then on refreshes only the entry in effect. |
+Run bare **`/keygate`** in an interactive terminal to open the polished tabbed TUI. It shows only
+providers you already have a `keygate` pool for or are logged into via `/login` (never a wall of
+unused providers), and lets you edit everything without touching JSON:
+
+- **Pools** — switch/pin entries, add a provider (`[a] Add provider` searchable picker or custom id),
+  create a `keys` or `accounts` pool, capture the current `/login`, add a single key, **bulk add keys**
+  via a multi-line paste box (`key` or `label=key` per line) **or import from a `.txt` file**, re-enable
+  exhausted keys, and remove entries with confirmation.
+- **Triggers** — toggle global defaults and per-provider `Inherit global` / `ON` / `OFF` overrides;
+  changes persist immediately and apply live.
+- **Settings** — edit `maxRetries`, `cooldownMs`, `overloadedCooldownMs`, `notifications`, `leases`,
+  per-provider `strategy`, `takeoverOAuth`, and optional quota footer.
+
+Use `Tab` / `Shift+Tab` to switch tabs. Every change writes atomically to `pi-keygate.json` and
+applies live without `/reload`. In headless/print mode bare `/keygate` falls back to command help.
+
+Bulk paste and `.txt` import accept `key` or `label=key` per line, trim blank lines and `#` comments,
+skip duplicates with a summary, reject keys shorter than 8 characters, auto-create a `0600` config
+when needed, and never print raw secrets.
+
+---
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `/keyrouter status [provider]` | Live pool state: active entry, install state, usage, cooldowns, expiries. |
-| `/keyrouter account <provider> [name\|index]` | Pin one credential; with no operand, list the choices. |
-| `/keyrouter strategy <provider> [value]` | Show or set how the next entry is picked. |
-| `/keyrouter quota [provider] [--all]` | What each entry has left, listed best-first by reset time when at least two rows can be ranked (pool order otherwise); `--all` fetches fresh numbers for every entry. |
-| `/keyrouter reload` | Re-read `~/.pi/agent/pi-keyrouter.json`. |
+| `/keygate` | Open the 3-tab TUI (headless: print command help). |
+| `/keygate status [provider]` | Live pool state: active entry, install state, usage, triggers, cooldowns, exhaustion, expiries. |
+| `/keygate account <provider> [name\|index]` | Pin/switch a credential; with no operand, list choices. |
+| `/keygate add <provider> [name]` | Add/update a key or capture the current OAuth login. |
+| `/keygate import <provider> <filePath>` | Bulk-import API keys from a `.txt` file. |
+| `/keygate enable <provider> [name\|--all]` | Re-enable exhausted API-key entries. |
+| `/keygate remove <provider> <name\|index>` | Remove a key or account from a pool. |
+| `/keygate strategy <provider> [strategy]` | Show or set a pool's rotation strategy. |
+| `/keygate triggers [provider] [key] [on\|off\|inherit]` | Show or set global/provider triggers. |
+| `/keygate quota [provider] [--all]` | Show quota readings; `--all` probes every entry now. |
+| `/keygate notifications [all\|quiet\|silent]` | Show or set notification volume. |
+| `/keygate reset` | Hand providers back to pi, clear active state, and pause routing until `/keygate reload` or next session. |
+| `/keygate reload` | Re-read config and resume routing. |
+| `/keygate help` | Show command syntax. |
 
-`/keyrouter` alone prints every command's syntax. The rest — `add`, `remove`, `reset`,
-`notifications` — is in [docs/commands.md](docs/commands.md).
+Full command reference and examples: [docs/commands.md](docs/commands.md).
+
+---
+
+## Strategies
+
+Set `strategy` per provider. Turn-boundary strategies never select a cooled/benched/exhausted entry
+or disturb a manual pin.
+
+| `strategy` | Use it when |
+|---|---|
+| `"failover"` (default) | Stay on the current entry until it fails. |
+| `"round-robin"` | Spread load and keep accounts exercised/refreshed. |
+| `"stalest-first"` | Serve the account whose OAuth token expires soonest (`accounts` pools only). |
+| `"random"` | No fixed pattern. |
+| `"quota-first"` | Spend the allowance whose window resets soonest, keeping fresh quota. Needs a `quota` block; initializes with one read per entry, then refreshes the active entry only. |
+
+---
 
 ## Documentation
 
 | File | What is in it |
 |---|---|
-| [docs/configuration.md](docs/configuration.md) | Every provider field, rotation rules, `rotationTriggers`, leases, compatibility. |
-| [docs/quota.md](docs/quota.md) | Quota: both sources and their cost, every field, templates, `quota-first`, known limitations. |
-| [docs/provider-recipes.md](docs/provider-recipes.md) | Copy-paste quota configs per provider, with the traps. |
-| [docs/oauth.md](docs/oauth.md) | Rotating OAuth logins, refresh attribution, resuming across sessions. |
-| [docs/commands.md](docs/commands.md) | The full command reference. |
-| [docs/development.md](docs/development.md) | Tests and publishing. |
+| [docs/configuration.md](docs/configuration.md) | Every provider field, trigger policy, adapters, rotation rules, `rotationTriggers`, leases, state file, Pi compatibility. |
+| [docs/quota.md](docs/quota.md) | Quota sources and cost, every field, templates, `quota-first`, known limitations. |
+| [docs/provider-recipes.md](docs/provider-recipes.md) | Copy-paste quota configs and provider adapter notes with traps. |
+| [docs/oauth.md](docs/oauth.md) | Rotating OAuth logins, OpenAI ChatGPT OAuth / Codex, refresh attribution, resuming across sessions. |
+| [docs/commands.md](docs/commands.md) | Full command reference. |
+| [docs/development.md](docs/development.md) | Tests, architecture, and publishing. |
 | [CHANGELOG.md](./CHANGELOG.md) | Release notes. |
 
 ## License
 
-MIT
+MIT. Original `pi-keyrouter` copyright and attribution to
+[jeryjs](https://github.com/jeryjs) / [prevmaintainer](https://github.com/prevmaintainer) preserved
+in [LICENSE](./LICENSE) and [package.json](./package.json).

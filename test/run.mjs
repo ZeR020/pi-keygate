@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 // =============================================================================
-// run.mjs — end-to-end tests for pi-keyrouter against the fake OpenAI server.
+// run.mjs — end-to-end tests for pi-keygate against the fake OpenAI server.
 // =============================================================================
 //
 // Boots test/fake-openai-server.mjs, points a THROWAWAY pi instance at it
-// (isolated agent dir + isolated keyrouter config, extension loaded with -e),
+// (isolated agent dir + isolated keygate config, extension loaded with -e),
 // runs real `pi --print` requests, and asserts on three independent signals:
 //
 //   1. server log — which `Authorization` key each request carried. That is the
 //      proof rotation actually happened (pi resolved a different key).
-//   2. trace log  — what keyrouter decided (PI_KEYROUTER_TRACE); key NAMES only.
+//   2. trace log  — what keygate decided (PI_KEYGATE_TRACE); key NAMES only.
 //   3. pi output  — whether the turn finally succeeded.
 //
 // The provider's own models.json key is `sk-models-json-baseline` and is NOT in
@@ -43,7 +43,8 @@ const ROOT = resolve(HERE, "..");
 const FIXTURE = join(HERE, "fixture");
 const AGENT_DIR = join(FIXTURE, "agent");
 const PI_HOME = join(FIXTURE, "pi-home");
-const KEYROUTER_CONFIG = join(PI_HOME, "keyrouter.json");
+const KEYGATE_CONFIG = join(PI_HOME, "pi-keygate.json");
+const KEYGATE_STATE = join(PI_HOME, "pi-keygate-state.json");
 const ARTIFACTS = join(HERE, "artifacts");
 const TRACE = join(ARTIFACTS, "trace.log");
 const SERVER_LOG = join(ARTIFACTS, "server.log");
@@ -105,17 +106,27 @@ function readAuthJson() {
 }
 
 /**
- * Parse the fixture keyrouter config after a run.
+ * Parse the fixture keygate config after a run.
  *
  * This is the OBSERVABLE PROOF that a captured credential was persisted: pi
  * writes a refreshed pair to its own store, and only a write-back puts it in
- * keyrouter's config. Without it the pool would keep installing the access token
+ * keygate's config. Without it the pool would keep installing the access token
  * from an account's last login and every account would look dead.
  */
-function readKeyrouterConfig() {
-	if (!existsSync(KEYROUTER_CONFIG)) return undefined;
+function readKeygateConfig() {
+	if (!existsSync(KEYGATE_CONFIG)) return undefined;
 	try {
-		return JSON.parse(readFileSync(KEYROUTER_CONFIG, "utf8"));
+		return JSON.parse(readFileSync(KEYGATE_CONFIG, "utf8"));
+	} catch {
+		return undefined;
+	}
+}
+
+/** Parse the fixture pi-keygate-state.json after a run. */
+function readKeygateState() {
+	if (!existsSync(KEYGATE_STATE)) return undefined;
+	try {
+		return JSON.parse(readFileSync(KEYGATE_STATE, "utf8"));
 	} catch {
 		return undefined;
 	}
@@ -181,7 +192,7 @@ const keepOpen = argv.includes("--keep-open");
 const filters = argv.filter((a) => !a.startsWith("--"));
 
 // ---------------------------------------------------------------------------
-// keyrouter configs (written per case)
+// keygate configs (written per case)
 // ---------------------------------------------------------------------------
 const POOL = (...keys) => ({
 	providers: [{ name: "krtest", keys: keys.map(([name, value]) => ({ name, value })) }],
@@ -258,7 +269,7 @@ const QUOTA_SORT_POOL = (strategy, extra = {}) => ({
  * `later` resets in two and is 10% spent.
  *
  * Both are WINDOWS with a reset instant and neither is spent, so the only thing
- * that separates them is the reset — which is what `/keyrouter quota` lists by,
+ * that separates them is the reset — which is what `/keygate quota` lists by,
  * whatever the strategy. `later` therefore leads the pool order and trails the
  * ranked order, which is what makes "sorted" and "pool order" distinguishable.
  */
@@ -271,8 +282,16 @@ const QUOTA_SORT_PLAN = {
 	},
 };
 
+const withRateLimit = (config) => ({
+	...config,
+	triggers: { ...(config.triggers ?? {}), rateLimit: true },
+});
+
 const CONFIGS = {
-	abc: POOL(["A", "sk-a"], ["B", "sk-b"], ["C", "sk-c"]),
+	// Rate-limit rotation requires the explicit opt-in (default is OFF).
+	abc: withRateLimit(POOL(["A", "sk-a"], ["B", "sk-b"], ["C", "sk-c"])),
+	// The same pool with pure default triggers (quota ON, rateLimit OFF).
+	"abc-default": POOL(["A", "sk-a"], ["B", "sk-b"], ["C", "sk-c"]),
 	// A provider-specific trigger makes an otherwise non-rotatable API-key error
 	// rotate this pool.
 	"abc-custom-trigger": {
@@ -281,13 +300,12 @@ const CONFIGS = {
 			{
 				name: "krtest",
 				keys: [{ name: "A", value: "sk-a" }, { name: "B", value: "sk-b" }, { name: "C", value: "sk-c" }],
-				rotationTriggers: { quota: ["insufficient_credits"] },
+				rotationTriggers: { quota: ["CUSTOM_DEAD"] },
 			},
 		],
 	},
 	// Same pool with the status lines turned down: the setting must gate only
 	// ui.notify, never the rotation machinery itself.
-	"abc-quiet": { ...POOL(["A", "sk-a"], ["B", "sk-b"], ["C", "sk-c"]), notifications: "quiet" },
 	// Same pool, but explicitly allowed to shadow a stored OAuth login.
 	"abc-takeover": {
 		...POOL(["A", "sk-a"], ["B", "sk-b"], ["C", "sk-c"]),
@@ -299,11 +317,12 @@ const CONFIGS = {
 			},
 		],
 	},
-	// One key only: nothing left to rotate to, so keyrouter must declare the pool
+	// One key only: nothing left to rotate to, so keygate must declare the pool
 	// exhausted and hand the provider back to pi's own credential.
-	single: POOL(["A", "sk-a"]),
+	single: withRateLimit(POOL(["A", "sk-a"])),
 	// A valid pool plus a provider id pi does not know.
 	"with-ghost": {
+		triggers: { rateLimit: true },
 		providers: [
 			{ name: "krtest", keys: [{ name: "A", value: "sk-a" }, { name: "B", value: "sk-b" }] },
 			{ name: "ghost-not-registered", keys: [{ name: "G", value: "sk-g" }] },
@@ -312,7 +331,7 @@ const CONFIGS = {
 	// The same pool with a saved `active` position: a previous session rotated off
 	// A, so this one must resume there instead of restarting at the first key.
 	"abc-resume": {
-		providers: [{ name: "krtest", active: "B", keys: [{ name: "A", value: "sk-a" }, { name: "B", value: "sk-b" }] }],
+		providers: [{ name: "krtest", keys: [{ name: "A", value: "sk-a" }, { name: "B", value: "sk-b" }] }],
 	},
 	// The same pool with leases turned off for this provider: a claim held by
 	// another process must be ignored, so the run starts on the first entry.
@@ -330,7 +349,7 @@ const CONFIGS = {
 	// entry rather than pick something arbitrary or fail.
 	"abc-stale-active": {
 		providers: [
-			{ name: "krtest", active: "deleted-key", keys: [{ name: "A", value: "sk-a" }, { name: "B", value: "sk-b" }] },
+			{ name: "krtest", keys: [{ name: "A", value: "sk-a" }, { name: "B", value: "sk-b" }] },
 		],
 	},
 	// Keys from the environment, plus a pool referencing a missing variable.
@@ -342,7 +361,7 @@ const CONFIGS = {
 	},
 
 	// --- quota wiring (driven over RPC, see runPiRpc) ------------------------
-	// `/keyrouter quota` ranks its rows by reset time (best-first) whenever it has
+	// `/keygate quota` ranks its rows by reset time (best-first) whenever it has
 	// TWO or more readings an ordering can rank (`isRankableBucket`), and keeps the
 	// pool's own order below that — whatever the STRATEGY. Three configs of the same
 	// pair of entries pin the rule: both readings under `quota-first`, both readings
@@ -351,10 +370,10 @@ const CONFIGS = {
 	// `active: "sooner"` puts the entry in effect on the SECOND row, so a table that
 	// kept pool order (later, sooner) is distinguishable from a ranked one
 	// (sooner, later) even when only that entry has a reading.
-	"quota-sort-failover": QUOTA_SORT_POOL("failover", { active: "sooner" }),
+	"quota-sort-failover": QUOTA_SORT_POOL("failover"),
 	// ONE rankable reading: `later` is the entry in effect and its probe is scripted
 	// to fail, so it reports nothing and the table has no pair to rank.
-	"quota-one-reading": QUOTA_SORT_POOL("quota-first", { active: "sooner" }),
+	"quota-one-reading": QUOTA_SORT_POOL("quota-first"),
 	// The REMOVED `quota.endpoint.scope`, deliberately left in this fixture: it is the
 	// DETECTOR for "probing is limited to the entry in effect". Before the removal the
 	// value `"all"` made one pass read BOTH entries; the field is now ignored, so the
@@ -408,7 +427,7 @@ const CONFIGS = {
 	// can only come from the promotion itself. `ttlMs: 0` is "always read": a TTL-gated
 	// pass would otherwise swallow the very read the case is about.
 	"quota-promote-refresh": {
-		...POOL(["A", "sk-a"], ["B", "sk-b"], ["C", "sk-c"]),
+		...withRateLimit(POOL(["A", "sk-a"], ["B", "sk-b"], ["C", "sk-c"])),
 		providers: [
 			{
 				name: "krtest",
@@ -503,16 +522,18 @@ const CONFIGS = {
 
 	// --- OAuth account pools (provider `kroauth`, OAuth-only) ----------------
 	accounts: ACCOUNTS(OAUTH_ACCOUNTS),
+	"accounts-rate-limit": ACCOUNTS(OAUTH_ACCOUNTS, { triggers: { rateLimit: true } }),
 	"accounts-3": ACCOUNTS(OAUTH_ACCOUNTS_3),
 	// Credential shapes that must come from the POOL: the first account is
 	// installed at session start, replacing anything seeded into auth.json.
 	"accounts-expiring-first": ACCOUNTS(OAUTH_ACCOUNTS_EXPIRING_FIRST),
+	"accounts-expiring-first-rate-limit": ACCOUNTS(OAUTH_ACCOUNTS_EXPIRING_FIRST, { triggers: { rateLimit: true } }),
 	"accounts-dead-first": ACCOUNTS(OAUTH_ACCOUNTS_DEAD_FIRST),
 	"accounts-dead-second": ACCOUNTS(OAUTH_ACCOUNTS_DEAD_SECOND),
 	"accounts-dead-only": ACCOUNTS(OAUTH_ACCOUNTS_DEAD_ONLY),
 	// rotateOnQuota disabled: a quota error must NOT rotate.
 	"accounts-no-quota": ACCOUNTS(OAUTH_ACCOUNTS, { rotateOnQuota: false }),
-	// Points an account pool at the API-key-only fixture provider. keyrouter must
+	// Points an account pool at the API-key-only fixture provider. keygate must
 	// refuse it: installing a blob on a provider with no OAuth auth resolves to
 	// nothing, so the pool would silently do harm.
 	"accounts-wrong-provider": {
@@ -520,13 +541,9 @@ const CONFIGS = {
 	}
 };
 
-// Strategy-swap notifications (`notifyAdvance`): the same pools as the quota
-// cases above, with the volume setting turned. The swap itself must be identical
-// at every level — only the line shown differs.
-for (const level of ["quiet", "silent"]) {
-	CONFIGS[`quota-first-${level}`] = { ...CONFIGS["quota-sort-quota-first"], notifications: level };
-	CONFIGS[`round-robin-${level}`] = { ...CONFIGS["quota-promote-refresh"], notifications: level };
-}
+// Strategy-swap notifications (`notifyAdvance`): the same pool as the quota
+// case above, with quiet notifications turned on (unit-oauth covers the gates).
+CONFIGS["quota-first-quiet"] = { ...CONFIGS["quota-sort-quota-first"], notifications: "quiet" };
 // Same quota-first pool with entry leases off: the shared quota cache is not a lease
 // and must still seed and record readings for it.
 const QUOTA_NO_LEASES = QUOTA_SORT_POOL("quota-first");
@@ -583,7 +600,7 @@ CONFIGS["quota-error-order"] = {
 // Two round-robin pools: only the provider in effect (krtest) may advance at a turn
 // boundary; the inactive kralt pool must stay where it was bootstrapped.
 CONFIGS["strategy-active-only"] = {
-	...POOL(["A", "sk-a"], ["B", "sk-b"]),
+	...withRateLimit(POOL(["A", "sk-a"], ["B", "sk-b"])),
 	providers: [
 		{ name: "krtest", strategy: "round-robin", keys: [{ name: "A", value: "sk-a" }, { name: "B", value: "sk-b" }] },
 		{ name: "kralt", strategy: "round-robin", keys: [{ name: "X", value: "sk-alt-x" }, { name: "Y", value: "sk-alt-y" }] },
@@ -592,7 +609,7 @@ CONFIGS["strategy-active-only"] = {
 // Same quota-first pair with the SECOND entry already in effect: a cache seeded
 // before the pick keeps `sooner`, while a missing seed degrades to round-robin
 // and would advance to `later`. That makes the before_agent_start seed observable.
-CONFIGS["quota-cache-seed-before-pick"] = QUOTA_SORT_POOL("quota-first", { active: "sooner" });
+CONFIGS["quota-cache-seed-before-pick"] = QUOTA_SORT_POOL("quota-first");
 // Switching from krtest to kralt with a cached reading for kralt: model_select must
 // seed the footer before the command response and without any usage request.
 CONFIGS["quota-switch-cache"] = {
@@ -602,7 +619,6 @@ CONFIGS["quota-switch-cache"] = {
 		{
 			name: "kralt",
 			strategy: "quota-first",
-			active: "sooner",
 			keys: [{ name: "later", value: "sk-alt-later" }, { name: "sooner", value: "sk-alt-sooner" }],
 			quota: {
 				from: ["endpoint"],
@@ -753,8 +769,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function piBaseEnv() {
 	return {
 		PI_CODING_AGENT_DIR: AGENT_DIR,
-		PI_KEYROUTER_CONFIG: KEYROUTER_CONFIG,
-		PI_KEYROUTER_TRACE: TRACE,
+		PI_KEYGATE_CONFIG: KEYGATE_CONFIG,
+		PI_KEYGATE_STATE: KEYGATE_STATE,
+		PI_KEYGATE_TRACE: TRACE,
 		PI_OFFLINE: "1",
 		PI_SKIP_VERSION_CHECK: "1",
 		PI_TELEMETRY: "0",
@@ -852,8 +869,12 @@ async function runPiRpc(prompts, extraEnv, opts = {}) {
 		let stdout = "";
 		let stderr = "";
 		let timedOut = false;
+		let finished = false;
 		let buffered = "";
 		const events = [];
+		const finish = () => {
+			finished = true;
+		};
 		const onLine = (line) => {
 			if (!line.trim()) return;
 			try {
@@ -877,16 +898,19 @@ async function runPiRpc(prompts, extraEnv, opts = {}) {
 		});
 		child.stderr.on("data", (d) => (stderr += d));
 		child.on("error", (error) => {
+			finish();
 			clearTimeout(timer);
 			done({ stdout, stderr: `${stderr}\nspawn error: ${error.message}`, code: -1, timedOut, events });
 		});
 		child.on("close", (code) => {
+			finish();
 			clearTimeout(timer);
 			if (buffered.trim()) onLine(buffered);
 			done({ stdout, stderr, code: code ?? -1, timedOut, events });
 		});
 
 		const send = (command) => {
+			if (finished) return;
 			try {
 				child.stdin.write(JSON.stringify(command) + "\n");
 			} catch {
@@ -897,7 +921,7 @@ async function runPiRpc(prompts, extraEnv, opts = {}) {
 		// `handled` and opens no turn at all.
 		const waitPrompt = async (before) => {
 			const deadline = Date.now() + PI_TIMEOUT_MS;
-			while (Date.now() < deadline) {
+			while (!finished && Date.now() < deadline) {
 				const slice = events.slice(before);
 				if (slice.some((event) => event.type === "agent_settled")) return;
 				if (
@@ -912,32 +936,40 @@ async function runPiRpc(prompts, extraEnv, opts = {}) {
 				}
 				await sleep(40);
 			}
-			timedOut = true;
-			child.kill("SIGTERM");
+			if (!finished) {
+				timedOut = true;
+				child.kill("SIGTERM");
+			}
 		};
 		const waitResponse = async (before, command) => {
 			const deadline = Date.now() + PI_TIMEOUT_MS;
-			while (Date.now() < deadline) {
+			while (!finished && Date.now() < deadline) {
 				if (events.slice(before).some((event) => event.type === "response" && event.command === command)) {
 					return;
 				}
 				await sleep(40);
 			}
-			timedOut = true;
-			child.kill("SIGTERM");
+			if (!finished) {
+				timedOut = true;
+				child.kill("SIGTERM");
+			}
 		};
 		(async () => {
 			// Let session_start finish (bootstrap + its FORCED quota pass) first.
 			await sleep(500);
+			if (finished) return;
 			if (opts.bootUsageHits) {
 				const deadline = Date.now() + 8000;
-				while (Date.now() < deadline) {
+				while (!finished && Date.now() < deadline) {
 					if (usageHits(await serverRequestLog()).length >= opts.bootUsageHits) break;
 					await sleep(50);
 				}
 			}
+			if (finished) return;
 			if (opts.afterBoot) await opts.afterBoot();
+			if (finished) return;
 			for (const prompt of prompts) {
+				if (finished) return;
 				const before = events.length;
 				if (typeof prompt === "string") {
 					send({ id: `p${before}`, type: "prompt", message: prompt });
@@ -946,12 +978,15 @@ async function runPiRpc(prompts, extraEnv, opts = {}) {
 					send({ id: `p${before}`, ...prompt });
 					await waitResponse(before, prompt.type);
 				}
+				if (finished) return;
 				// `turn_end` fires a fire-and-forget refresh; let it finish before the
 				// next prompt and before the parent counts server hits.
 				await sleep(400);
 			}
-			child.stdin.end();
-		})().catch(() => child.kill("SIGTERM"));
+			if (!finished) child.stdin.end();
+		})().catch(() => {
+			if (!finished) child.kill("SIGTERM");
+		});
 	});
 }
 
@@ -1031,7 +1066,7 @@ const advanceLines = (events, strategy) =>
 		.map((event) => event.message);
 // The shared quota cache lives in the leases folder (see quota-cache.ts). These
 // helpers write what ANOTHER session would have left there, before pi starts.
-const quotaCacheDir = () => join(AGENT_DIR, "extensions", ".pi-keyrouter-leases");
+const quotaCacheDir = () => join(AGENT_DIR, "extensions", ".pi-keygate-leases");
 const quotaCacheFile = (entry, suffix, providerId = "krtest") => join(quotaCacheDir(), `${providerId}.${entry}${suffix}`);
 const seedQuotaCache = async (entry, usedPct, resetInMs, providerId = "krtest") => {
 	const { mkdirSync } = await import("node:fs");
@@ -1056,7 +1091,7 @@ const claimQuotaEntry = async (entry) => {
 	writeFileSync(quotaCacheFile(entry, ".quota-claim"), `${process.pid}\n`, "utf8");
 };
 /**
- * The entry names of a `/keyrouter quota` table, in the order the table lists them.
+ * The entry names of a `/keygate quota` table, in the order the table lists them.
  *
  * `formatQuotaTable` pads each name into a row, so a name's FIRST occurrence in
  * the message is its row: ordering the names by that offset is what turns the
@@ -1114,31 +1149,12 @@ const cases = [
 			["no settle continuation for a pi-retryable error", !traceHas(trace, "continue ")],
 		],
 	},
-	{
-		name: "quiet-notifications-still-rotate",
-		config: "abc-quiet",
-		// `notifications` gates only the ui.notify status lines, and those are
-		// invisible in print mode anyway — so the proof here is that the pool
-		// machinery is untouched: same walk, same trace, same recovery as
-		// rotate-on-429. (The gating itself is pinned in unit-oauth.mjs, where a
-		// fake UI can observe the notify calls.)
-		plan: { byKey: { "sk-a": 429 }, default: "ok", text: "PONG" },
-		expect: ({ keys, trace, pi }) => [
-			["pi recovered and printed PONG", /PONG/.test(pi.stdout)],
-			["first request used sk-a", keys[0] === "sk-a"],
-			["a later request used sk-b", keys.includes("sk-b")],
-			["trace: rotate A -> B (rotation untouched)", traceHas(trace, "rotate krtest A -> B")],
-			["trace: 429 rate-limited", traceHas(trace, "429 rate-limited")],
-			["trace: no exhaustion", !traceHas(trace, "exhausted")],
-			["trace: B marked ok", traceHas(trace, "success krtest key=B")],
-			["no settle continuation for a pi-retryable error", !traceHas(trace, "continue ")],
-		],
-	},
+
 	{
 		name: "rotate-on-401",
 		config: "abc",
 		// pi does NOT retry 401, so recovery here proves the settle-time
-		// continuation: keyrouter rotates the key and asks for one more request.
+		// continuation: keygate rotates the key and asks for one more request.
 		plan: { byKey: { "sk-a": 401 }, default: "ok", text: "PONG" },
 		expect: ({ keys, trace, pi }) => [
 			["pi recovered and printed PONG", /PONG/.test(pi.stdout)],
@@ -1163,7 +1179,7 @@ const cases = [
 	{
 		name: "server-500-is-not-a-key-failure",
 		config: "abc",
-		// 500 is pi-retryable but is NOT a key problem: keyrouter must leave the
+		// 500 is pi-retryable but is NOT a key problem: keygate must leave the
 		// key alone and let pi's own retry succeed on the same key.
 		plan: { sequence: [500, "ok"], default: "ok", text: "PONG" },
 		expect: ({ keys, trace, pi }) => [
@@ -1192,6 +1208,7 @@ const cases = [
 	{
 		name: "resumes-saved-active-key",
 		config: "abc-resume",
+		state: { version: 1, providers: { krtest: { active: "B" } } },
 		plan: { default: "ok", text: "PONG" },
 		expect: ({ keys, trace, pi }) => [
 			["pi printed PONG", pi.code === 0 && /PONG/.test(pi.stdout)],
@@ -1207,7 +1224,7 @@ const cases = [
 		// Another live process holds the FIRST entry of the pool: this run must
 		// start on the next one instead of piling onto the same credential.
 		before: () => {
-			const leaseDir = join(AGENT_DIR, "extensions", ".pi-keyrouter-leases");
+			const leaseDir = join(AGENT_DIR, "extensions", ".pi-keygate-leases");
 			mkdirSync(leaseDir, { recursive: true });
 			writeFileSync(join(leaseDir, "krtest.A.lease"), `${process.ppid}\n`, "utf8");
 		},
@@ -1225,7 +1242,7 @@ const cases = [
 		// The same live claim as the case above, but this provider opted out of
 		// leases: it must not skip the claimed entry.
 		before: () => {
-			const leaseDir = join(AGENT_DIR, "extensions", ".pi-keyrouter-leases");
+			const leaseDir = join(AGENT_DIR, "extensions", ".pi-keygate-leases");
 			mkdirSync(leaseDir, { recursive: true });
 			writeFileSync(join(leaseDir, "krtest.A.lease"), `${process.ppid}\n`, "utf8");
 		},
@@ -1240,6 +1257,7 @@ const cases = [
 	{
 		name: "stale-active-falls-back-to-first",
 		config: "abc-stale-active",
+		state: { version: 1, providers: { krtest: { active: "deleted-key" } } },
 		plan: { default: "ok", text: "PONG" },
 		expect: ({ keys, trace, pi }) => [
 			["pi printed PONG", pi.code === 0 && /PONG/.test(pi.stdout)],
@@ -1251,31 +1269,36 @@ const cases = [
 		name: "rotation-saves-active-key",
 		config: "abc",
 		plan: { byKey: { "sk-a": 429 }, default: "ok", text: "PONG" },
-		expect: ({ keys, trace, pi, configAfter }) => [
+		expect: ({ keys, trace, pi, configAfter, stateAfter }) => [
 			["pi recovered and printed PONG", /PONG/.test(pi.stdout)],
 			["rotated off sk-a onto sk-b", keys.includes("sk-b")],
 			// Saved at the rotation itself, not at shutdown: a session that died
 			// mid-rotation would still leave the right position behind.
-			["the active key was written back to the config", configAfter?.providers?.[0]?.active === "B", JSON.stringify(configAfter?.providers?.[0])],
-			["only the name is stored", JSON.stringify(configAfter?.providers?.[0]?.active) === '"B"'],
+			["the active key was saved in pi-keygate-state.json", stateAfter?.providers?.krtest?.active === "B", JSON.stringify(stateAfter)],
+			["the hot path did not write active into pi-keygate.json", configAfter?.providers?.[0]?.active === undefined, JSON.stringify(configAfter?.providers?.[0])],
 			["the pool's keys are unchanged", configAfter?.providers?.[0]?.keys?.length === 3],
 		],
 	},
 	{
 		name: "exhaustion-clears-override",
 		config: "single",
-		// One key, 429 forever: nothing to rotate to, so keyrouter must hand the
-		// provider back to pi's own credential. The proof is pi's later retries
-		// carrying the models.json baseline key instead of the pool key.
-		plan: { sequence: [429], repeatLast: true },
-		expect: ({ keys, trace, pi }) => [
-			["pi surfaced an error", pi.code !== 0 || /429|rate.?limit|error/i.test(joined(pi))],
+		// One key, 402 credit exhaustion forever (quota trigger is ON by default):
+		// nothing to rotate to, so keygate marks it persistently exhausted and hands
+		// the provider back to pi's own credential.
+		plan: { sequence: [402], repeatLast: true },
+		expect: ({ keys, trace, pi, stateAfter }) => [
+			["pi surfaced an error", pi.code !== 0 || /402|quota|error/i.test(joined(pi))],
 			["first request used pool key sk-a", keys[0] === "sk-a"],
-			["later retries fell back to the baseline key", keys.slice(1).length > 0 && keys.slice(1).every((k) => k === BASELINE_KEY)],
+			["no later request used a pool key", keys.every((k) => k === "sk-a")],
 			["zero rotations (single-key pool)", traceCount(trace, "rotate") === 0],
 			["trace: exhausted", traceHas(trace, "exhausted krtest")],
 			["override cleared BEFORE the exhausted line", orderedBefore(trace, "clear krtest", "exhausted krtest")],
 			["exactly one clear (exhaustion; shutdown had nothing left)", traceCount(trace, "clear") === 1],
+			[
+				"the exhausted key persisted in pi-keygate-state.json",
+				stateAfter?.providers?.krtest?.exhausted?.A?.status === 402,
+				JSON.stringify(stateAfter),
+			],
 		],
 	},
 	{
@@ -1292,17 +1315,19 @@ const cases = [
 		],
 	},
 	{
-		name: "quota-402-is-not-rotatable",
-		config: "abc",
-		// "insufficient_quota" + "quota exceeded" are NON_RETRYABLE in pi: the
-		// request is not retried, so keyrouter must not touch the pool.
+		name: "quota-402-rotates-by-default",
+		config: "abc-default",
+		// Credit exhaustion is ON by default for API-key pools: a 402 billing
+		// failure rotates to the next key and persists the depleted one as exhausted.
 		plan: { byKey: { "sk-a": 402 }, default: "ok", text: "PONG" },
-		expect: ({ keys, trace }) => [
-			["exactly one request (pi gave up)", keys.length === 1],
-			["still sk-a — no rotation", keys[0] === "sk-a"],
-			["trace: ignored as non-rotatable", traceHas(trace, "ignore krtest")],
-			["zero rotations", traceCount(trace, "rotate") === 0],
-			["zero overloads", traceCount(trace, "overload") === 0],
+		expect: ({ keys, trace, pi, stateAfter, configAfter }) => [
+			["pi recovered and printed PONG", pi.code === 0 && /PONG/.test(pi.stdout)],
+			["first request used sk-a", keys[0] === "sk-a"],
+			["a later request used sk-b", keys.includes("sk-b")],
+			["trace: rotated A -> B on 402 quota", traceHas(trace, "rotate krtest A -> B (402 quota)"), trace.join(" | ")],
+			["continuation requested (402 is non-retryable)", traceHas(trace, "continue krtest")],
+			["A was persisted exhausted with status 402", stateAfter?.providers?.krtest?.exhausted?.A?.status === 402, JSON.stringify(stateAfter)],
+			["hot path did not rewrite pi-keygate.json", configAfter?.providers?.[0]?.keys?.length === 3 && configAfter?.providers?.[0]?.active === undefined],
 		],
 	},
 	{
@@ -1311,10 +1336,10 @@ const cases = [
 		plan: {
 			byKey: {
 				"sk-a": {
-					status: 402,
-					type: "insufficient_credits",
-					code: "insufficient_credits",
-					message: "Insufficient balance. Your Credits balance is $-0.00",
+					status: 400,
+					type: "provider_error",
+					code: "CUSTOM_DEAD",
+					message: "CUSTOM_DEAD: provider-specific balance marker",
 				},
 			},
 			default: "ok",
@@ -1325,8 +1350,8 @@ const cases = [
 			["first request used sk-a", keys[0] === "sk-a"],
 			["a later request used sk-b", keys.includes("sk-b")],
 			["trace: rotate A -> B", traceHas(trace, "rotate krtest A -> B")],
-			["trace: 402 quota", traceHas(trace, "402 quota")],
-			["continuation requested (402 is non-retryable)", traceHas(trace, "continue krtest")],
+			["trace: classified as quota by the custom trigger", traceHas(trace, "400 quota")],
+			["continuation requested (400 is non-retryable)", traceHas(trace, "continue krtest")],
 		],
 	},
 	{
@@ -1383,7 +1408,7 @@ const cases = [
 		config: "abc",
 		// Every key is bad and pi never retries 401, so each leg depends on a
 		// settle-time continuation. The pool walks A -> B -> C, and the pick after
-		// C is a *cooled* key, so `pendingContinue` stays false: keyrouter stops
+		// C is a *cooled* key, so `pendingContinue` stays false: keygate stops
 		// asking for more requests instead of looping forever.
 		plan: { byKey: { "sk-a": 401, "sk-b": 401, "sk-c": 401 } },
 		expect: ({ keys, trace, pi }) => [
@@ -1398,7 +1423,7 @@ const cases = [
 	},
 	{
 		// A stored OAuth credential owns the provider in pi's resolver, so an
-		// injected api_key would shadow the user's login. keyrouter must leave it
+		// injected api_key would shadow the user's login. keygate must leave it
 		// completely alone: no bootstrap, and the request is pi's to fail.
 		name: "stored-oauth-login-is-never-shadowed",
 		config: "abc",
@@ -1436,7 +1461,7 @@ const cases = [
 		name: "quota-headers-captured-without-a-request",
 		config: "quota-headers",
 		rpc: true,
-		prompts: ["Reply with exactly: PONG", "/keyrouter quota"],
+		prompts: ["Reply with exactly: PONG", "/keygate quota"],
 		plan: {
 			default: {
 				status: 200,
@@ -1449,8 +1474,8 @@ const cases = [
 		},
 		expect: ({ events, keys, log }) => {
 			const usage = usageHits(log);
-			const footer = lastStatus(events, "keyrouter-quota");
-			const table = lastNotify(events, "keyrouter: quota");
+			const footer = lastStatus(events, "keygate-quota");
+			const table = lastNotify(events, "keygate: quota");
 			return [
 				["one turn completed", events.some((event) => event.type === "agent_settled")],
 				["exactly one chat request", keys.length === 1],
@@ -1517,14 +1542,14 @@ const cases = [
 		// Wait for the endpoint probe so the header capture lands on an entry that
 		// ALREADY has the endpoint-only bucket — the ordering the old code broke.
 		bootUsageHits: 1,
-		prompts: ["Reply with exactly: PONG", "/keyrouter quota"],
+		prompts: ["Reply with exactly: PONG", "/keygate quota"],
 		plan: {
 			default: { status: 200, headers: { "x-ratelimit-used-percent": "55" } },
 			text: "PONG",
 			usage: { status: 200, body: { ep_used: 40, ep_reset: "2027-01-01T00:00:00Z" } },
 		},
 		expect: ({ events, log }) => {
-			const table = lastNotify(events, "keyrouter: quota");
+			const table = lastNotify(events, "keygate: quota");
 			const usage = usageHits(log);
 			return [
 				["the endpoint-only bucket SURVIVED the header capture", /endpoint_only 40%/.test(table), table],
@@ -1534,7 +1559,7 @@ const cases = [
 		},
 	},
 	{
-		// WIRING: `/keyrouter quota` ranks its rows by reset time — best-first —
+		// WIRING: `/keygate quota` ranks its rows by reset time — best-first —
 		// whenever at least TWO rows carry a reading an ordering can rank. Section 12 of
 		// the unit suite covers the comparator and `isRankableBucket`; nothing covered
 		// the call site, so the whole sort could have been missing (or, as it used to be,
@@ -1550,10 +1575,10 @@ const cases = [
 		rpc: true,
 		// Wait for the forced session_start pass, which initialises both entries.
 		bootUsageHits: 2,
-		prompts: ["Reply with exactly: PONG", "/keyrouter quota"],
+		prompts: ["Reply with exactly: PONG", "/keygate quota"],
 		plan: QUOTA_SORT_PLAN,
 		expect: ({ events, log }) => {
-			const table = lastNotify(events, "keyrouter: quota");
+			const table = lastNotify(events, "keygate: quota");
 			const usage = usageHits(log);
 			const order = tableRowOrder(table, ["later", "sooner"]);
 			return [
@@ -1574,7 +1599,7 @@ const cases = [
 		},
 	},
 	{
-		// `/keyrouter quota` sorts whatever the STRATEGY — but only when it has TWO rows
+		// `/keygate quota` sorts whatever the STRATEGY — but only when it has TWO rows
 		// an ordering can rank. A `failover` pool reads just the entry in effect, so its
 		// first reading is the only one it will ever take on its own; the second comes
 		// from `--all`, which is the user explicitly asking for fresh numbers for every
@@ -1582,13 +1607,14 @@ const cases = [
 		// table ranks them even though `failover` has no quota order of its own.
 		name: "quota-all-refreshes-every-entry-and-then-sorts",
 		config: "quota-sort-failover",
+		state: { version: 1, providers: { krtest: { active: "sooner" } } },
 		rpc: true,
 		// The forced session_start pass reads the entry in effect (`sooner`), only.
 		bootUsageHits: 1,
-		prompts: ["/keyrouter quota --all"],
+		prompts: ["/keygate quota --all"],
 		plan: QUOTA_SORT_PLAN,
 		expect: ({ events, log }) => {
-			const table = lastNotify(events, "keyrouter: quota");
+			const table = lastNotify(events, "keygate: quota");
 			const order = tableRowOrder(table, ["later", "sooner"]);
 			return [
 				[
@@ -1613,18 +1639,19 @@ const cases = [
 		// float it to the top — exactly what must not happen.
 		name: "one-rankable-reading-keeps-pool-order",
 		config: "quota-one-reading",
+		state: { version: 1, providers: { krtest: { active: "sooner" } } },
 		rpc: true,
 		// The `quota-first` initialisation reads both entries once, even though one of
 		// them fails: the initialisation is a pass, not a success.
 		bootUsageHits: 2,
-		prompts: ["Reply with exactly: PONG", "/keyrouter quota"],
+		prompts: ["Reply with exactly: PONG", "/keygate quota"],
 		plan: {
 			default: "ok",
 			text: "PONG",
 			usage: { body: { used_pct: 10, reset_at: "2h0m0s" }, byKey: { "sk-later": 500 } },
 		},
 		expect: ({ events }) => {
-			const table = lastNotify(events, "keyrouter: quota");
+			const table = lastNotify(events, "keygate: quota");
 			const order = tableRowOrder(table, ["later", "sooner"]);
 			return [
 				["the failing entry reports no reading", /later\s+ERR: HTTP 500/.test(table), table],
@@ -1646,12 +1673,13 @@ const cases = [
 		// here belongs to `sooner`, the SECOND row, so the two orders differ.
 		name: "failover-pool-reads-one-entry-and-keeps-pool-order",
 		config: "quota-sort-failover",
+		state: { version: 1, providers: { krtest: { active: "sooner" } } },
 		rpc: true,
 		bootUsageHits: 1,
-		prompts: ["Reply with exactly: PONG", "/keyrouter quota"],
+		prompts: ["Reply with exactly: PONG", "/keygate quota"],
 		plan: QUOTA_SORT_PLAN,
 		expect: ({ events, log }) => {
-			const table = lastNotify(events, "keyrouter: quota");
+			const table = lastNotify(events, "keygate: quota");
 			const usage = usageHits(log);
 			const order = tableRowOrder(table, ["later", "sooner"]);
 			return [
@@ -1681,10 +1709,10 @@ const cases = [
 		config: "quota-scope-leftover",
 		rpc: true,
 		bootUsageHits: 1,
-		prompts: ["Reply with exactly: PONG", "/keyrouter quota"],
+		prompts: ["Reply with exactly: PONG", "/keygate quota"],
 		plan: QUOTA_SORT_PLAN,
 		expect: ({ events, log, trace }) => {
-			const table = lastNotify(events, "keyrouter: quota");
+			const table = lastNotify(events, "keygate: quota");
 			const usage = usageHits(log);
 			const migration = trace.filter((line) => line.includes("quota.endpoint.scope"));
 			return [
@@ -1711,7 +1739,7 @@ const cases = [
 		config: "quota-two-pools",
 		rpc: true,
 		bootUsageHits: 1,
-		prompts: ["Reply with exactly: PONG", "/keyrouter quota"],
+		prompts: ["Reply with exactly: PONG", "/keygate quota"],
 		plan: QUOTA_SORT_PLAN,
 		expect: ({ log, trace }) => {
 			const own = usageHitsFor(log, QUOTA_USAGE_PATH);
@@ -1739,42 +1767,43 @@ const cases = [
 		rpc: true,
 		prompts: ["Reply with exactly: PONG"],
 		plan: { default: "ok", text: "PONG" },
-		expect: ({ trace, keys, pi, configAfter }) => {
-			const kralt = configAfter?.providers?.find((provider) => provider.name === "kralt");
+		expect: ({ trace, keys, pi, stateAfter, configAfter }) => {
+			const kralt = stateAfter?.providers?.kralt;
 			return [
 				["pi printed PONG", pi.code === 0 && /PONG/.test(pi.stdout)],
 				["the active pool advanced A -> B", traceHas(trace, "advance krtest A -> B"), trace.join(" | ")],
 				["the inactive pool did not advance", !traceHas(trace, "advance kralt") && kralt?.active === "X", `${trace.join(" | ")} /// ${JSON.stringify(kralt)}`],
 				["the request went out on the advanced key", keys.includes("sk-b"), JSON.stringify(keys)],
+				["hot path retained active state outside pi-keygate.json", configAfter?.providers?.find((p) => p.name === "krtest")?.active === undefined],
 			];
 		},
 	},
 	{
-		// `/keyrouter account` is a sticky pin: round-robin must not advance the pool
+		// `/keygate account` is a sticky pin: round-robin must not advance the pool
 		// off the chosen entry on the next turn boundaries.
 		name: "account-pin-is-sticky-across-turns",
 		config: "strategy-active-only",
 		rpc: true,
-		prompts: ["/keyrouter account krtest B", "Reply with exactly: PONG", "Reply with exactly: PONG"],
+		prompts: ["/keygate account krtest B", "Reply with exactly: PONG", "Reply with exactly: PONG"],
 		plan: { default: "ok", text: "PONG" },
-		expect: ({ trace, keys, pi, configAfter }) => {
+		expect: ({ trace, keys, pi, stateAfter }) => {
 			const chats = keys;
-			const krtest = configAfter?.providers?.find((provider) => provider.name === "krtest");
+			const krtest = stateAfter?.providers?.krtest;
 			return [
 				["pi finished both prompts", pi.code === 0],
 				["both requests used the pinned key B", chats.length === 2 && chats.every((key) => key === "sk-b"), JSON.stringify(chats)],
-				["the strategy skipped the pinned pool (trace)", traceCount(trace, "advance skip krtest (pinned)") === 2, trace.join(" | ")],
+				["the strategy never advanced the pinned pool (trace)", traceCount(trace, "advance krtest") === 0, trace.join(" | ")],
 				["the saved active stayed on B", krtest?.active === "B", JSON.stringify(krtest)],
 			];
 		},
 	},
 	{
-		// The pin is runtime state: `/keyrouter reload` clears it and the strategy
+		// The pin is runtime state: `/keygate reload` clears it and the strategy
 		// picks normally again (round-robin advances B -> A on the next prompt).
 		name: "account-pin-is-cleared-by-reload",
 		config: "strategy-active-only",
 		rpc: true,
-		prompts: ["/keyrouter account krtest B", "/keyrouter reload", "Reply with exactly: PONG"],
+		prompts: ["/keygate account krtest B", "/keygate reload", "Reply with exactly: PONG"],
 		plan: { default: "ok", text: "PONG" },
 		expect: ({ trace, keys, pi }) => [
 			["pi finished", pi.code === 0],
@@ -1787,7 +1816,7 @@ const cases = [
 		name: "account-pin-is-cleared-by-failure-rotation",
 		config: "strategy-active-only",
 		rpc: true,
-		prompts: ["/keyrouter account krtest B", "Reply with exactly: PONG"],
+		prompts: ["/keygate account krtest B", "Reply with exactly: PONG"],
 		plan: { byKey: { "sk-b": 429 }, default: "ok", text: "PONG" },
 		expect: ({ trace, keys }) => [
 			["the pinned key was tried first", keys[0] === "sk-b", JSON.stringify(keys)],
@@ -1830,18 +1859,6 @@ const cases = [
 		],
 	},
 	{
-		name: "advance-quota-first-silent-is-silent",
-		config: "quota-first-silent",
-		rpc: true,
-		bootUsageHits: 2,
-		prompts: ["Reply with exactly: PONG"],
-		plan: QUOTA_SORT_PLAN,
-		expect: ({ events, trace }) => [
-			["the swap still happened", traceHas(trace, "advance krtest later -> sooner"), trace.join(" | ")],
-			["...but silent shows no swap line", advanceLines(events, "quota-first").length === 0, JSON.stringify(advanceLines(events, "quota-first"))],
-		],
-	},
-	{
 		// Same pool as promoted-entry-is-refreshed: round-robin walks A -> B at the
 		// first turn boundary. At "all" every strategy swap is shown, round-robin
 		// included (the owner's call: the line is "all"-only, not quota-first-only).
@@ -1859,17 +1876,6 @@ const cases = [
 		},
 	},
 	{
-		name: "advance-round-robin-quiet-is-silent",
-		config: "round-robin-quiet",
-		rpc: true,
-		prompts: ["Reply with exactly: PONG"],
-		plan: { byKey: { "sk-b": 429 }, default: "ok", text: "PONG", usage: { status: 200, body: { used_pct: 10, reset_at: "1h0m0s" } } },
-		expect: ({ events, trace }) => [
-			["the pool advanced A -> B (trace)", traceHas(trace, "advance krtest A -> B"), trace.join(" | ")],
-			["quiet shows no swap line for round-robin", advanceLines(events, "round-robin").length === 0, JSON.stringify(advanceLines(events, "round-robin"))],
-		],
-	},
-	{
 		// The whole pool is read in ONE pass (quota-first initialises every entry), and
 		// each answer is held for 600 ms. Side by side, the four requests reach the
 		// server within a few ms of each other; one at a time they would be 600 ms apart.
@@ -1877,7 +1883,7 @@ const cases = [
 		config: "quota-parallel",
 		rpc: true,
 		bootUsageHits: 4,
-		prompts: ["/keyrouter quota"],
+		prompts: ["/keygate quota"],
 		plan: { default: "ok", text: "PONG", usage: { status: 200, delayMs: 600, body: { used_pct: 10, reset_at: "2h0m0s" } } },
 		expect: ({ log }) => {
 			const at = usageHits(log).map((entry) => Date.parse(entry.at));
@@ -1893,7 +1899,7 @@ const cases = [
 		config: "quota-serial",
 		rpc: true,
 		bootUsageHits: 4,
-		prompts: ["/keyrouter quota"],
+		prompts: ["/keygate quota"],
 		plan: { default: "ok", text: "PONG", usage: { status: 200, delayMs: 600, body: { used_pct: 10, reset_at: "2h0m0s" } } },
 		expect: ({ log }) => {
 			const at = usageHits(log).map((entry) => Date.parse(entry.at));
@@ -1912,7 +1918,7 @@ const cases = [
 		config: "quota-error-order",
 		rpc: true,
 		bootUsageHits: 2,
-		prompts: ["Reply with exactly: PONG", "/keyrouter quota"],
+		prompts: ["Reply with exactly: PONG", "/keygate quota"],
 		plan: {
 			default: "ok",
 			text: "PONG",
@@ -1923,7 +1929,7 @@ const cases = [
 			},
 		},
 		expect: ({ events }) => {
-			const table = lastNotify(events, "keyrouter: quota");
+			const table = lastNotify(events, "keygate: quota");
 			return [
 				["the pool line reports the first target's failure, not the first to finish", /last probe failed: HTTP 500/.test(table), table],
 				["...and not the faster entry's", !/last probe failed: HTTP 503/.test(table), table],
@@ -1940,10 +1946,10 @@ const cases = [
 			await seedQuotaCache("later", 10, 2 * 3600_000);
 			await seedQuotaCache("sooner", 90, 3600_000);
 		},
-		prompts: ["Reply with exactly: PONG", "/keyrouter quota"],
+		prompts: ["Reply with exactly: PONG", "/keygate quota"],
 		plan: QUOTA_SORT_PLAN,
 		expect: ({ events, log, trace }) => {
-			const table = lastNotify(events, "keyrouter: quota");
+			const table = lastNotify(events, "keygate: quota");
 			const order = tableRowOrder(table, ["later", "sooner"]);
 			return [
 				["no usage request was made — the shared cache answered", usageHits(log).length === 0, JSON.stringify(usageHits(log).map((entry) => entry.key))],
@@ -1963,10 +1969,10 @@ const cases = [
 			await seedQuotaCache("later", 10, 2 * 3600_000);
 			await seedQuotaCache("sooner", 90, 3600_000);
 		},
-		prompts: ["Reply with exactly: PONG", "/keyrouter quota"],
+		prompts: ["Reply with exactly: PONG", "/keygate quota"],
 		plan: QUOTA_SORT_PLAN,
 		expect: ({ events, log, trace }) => {
-			const table = lastNotify(events, "keyrouter: quota");
+			const table = lastNotify(events, "keygate: quota");
 			const order = tableRowOrder(table, ["later", "sooner"]);
 			return [
 				["no usage request was made — the shared cache answered despite leases:false", usageHits(log).length === 0, JSON.stringify(usageHits(log).map((entry) => entry.key))],
@@ -1976,7 +1982,7 @@ const cases = [
 		},
 	},
 	{
-		// `/keyrouter quota <pool>` on a pool that is not serving: it must show what
+		// `/keygate quota <pool>` on a pool that is not serving: it must show what
 		// another session cached instead of `no reading yet`, with no network.
 		name: "quota-table-seeds-inactive-pool-from-cache",
 		config: "quota-two-pools",
@@ -1985,10 +1991,10 @@ const cases = [
 			await seedQuotaCache("X", 10, 2 * 3600_000, "kralt");
 			await seedQuotaCache("Y", 90, 3600_000, "kralt");
 		},
-		prompts: ["/keyrouter quota kralt"],
+		prompts: ["/keygate quota kralt"],
 		plan: QUOTA_SORT_PLAN,
 		expect: ({ events, log }) => {
-			const table = lastNotify(events, "keyrouter: quota");
+			const table = lastNotify(events, "keygate: quota");
 			const order = tableRowOrder(table, ["X", "Y"]);
 			return [
 				["the inactive pool made no usage request", usageHitsFor(log, `${QUOTA_USAGE_PATH}/alt`).length === 0, JSON.stringify(usageHits(log).map((entry) => entry.path))],
@@ -2002,6 +2008,7 @@ const cases = [
 		// the seed, quota-first has no readings and round-robin advances sooner -> later.
 		name: "quota-seed-before-pick-uses-cache-first-turn",
 		config: "quota-cache-seed-before-pick",
+		state: { version: 1, providers: { krtest: { active: "sooner" } } },
 		rpc: true,
 		before: async () => {
 			await claimQuotaEntry("later");
@@ -2045,6 +2052,7 @@ const cases = [
 		// from the fire-and-forget refresh.
 		name: "quota-seed-on-model-select-before-response",
 		config: "quota-switch-cache",
+		state: { version: 1, providers: { kralt: { active: "sooner" } } },
 		rpc: true,
 		before: async () => {
 			await seedQuotaCache("later", 10, 2 * 3600_000, "kralt");
@@ -2054,7 +2062,7 @@ const cases = [
 		plan: QUOTA_SORT_PLAN,
 		expect: ({ events, log, trace }) => {
 			const responseIndex = events.findIndex((event) => event.type === "response" && event.command === "set_model");
-			const statusIndex = events.findIndex((event, index) => index < responseIndex && event.type === "extension_ui_request" && event.method === "setStatus" && event.statusKey === "keyrouter-quota" && typeof event.statusText === "string" && event.statusText.length > 0);
+			const statusIndex = events.findIndex((event, index) => index < responseIndex && event.type === "extension_ui_request" && event.method === "setStatus" && event.statusKey === "keygate-quota" && typeof event.statusText === "string" && event.statusText.length > 0);
 			return [
 				["set_model succeeded", responseIndex !== -1],
 				["the cached pool made no usage request", usageHitsFor(log, `${QUOTA_USAGE_PATH}/alt`).length === 0, JSON.stringify(usageHits(log).map((entry) => entry.path))],
@@ -2073,7 +2081,7 @@ const cases = [
 			await claimQuotaEntry("later");
 			await claimQuotaEntry("sooner");
 		},
-		prompts: ["Reply with exactly: PONG", "/keyrouter quota"],
+		prompts: ["Reply with exactly: PONG", "/keygate quota"],
 		plan: QUOTA_SORT_PLAN,
 		expect: ({ log, trace }) => {
 			const claimsKept = ["later", "sooner"].every((entry) => existsSync(quotaCacheFile(entry, ".quota-claim")) && readFileSync(quotaCacheFile(entry, ".quota-claim"), "utf8").trim() === String(process.pid));
@@ -2239,7 +2247,7 @@ const cases = [
 		rpc: true,
 		router: true,
 		routerModel: "two-pool",
-		prompts: ["Reply with exactly: PONG", "Reply with exactly: PONG", "/keyrouter quota krtest"],
+		prompts: ["Reply with exactly: PONG", "Reply with exactly: PONG", "/keygate quota krtest"],
 		plan: {
 			byKey: {
 				"sk-a": { status: 200, headers: { "x-ratelimit-remaining-requests": "9", "x-ratelimit-reset-requests": "6m0s" } },
@@ -2249,7 +2257,7 @@ const cases = [
 			text: "PONG",
 		},
 		expect: ({ events, keys, trace, log, pi }) => {
-			const table = lastNotify(events, "keyrouter: quota");
+			const table = lastNotify(events, "keygate: quota");
 			return [
 				["pi finished", pi.code === 0],
 				["the router alternated krtest -> kralt", JSON.stringify(keys) === JSON.stringify(["sk-a", "sk-alt-x"]), JSON.stringify(keys)],
@@ -2266,7 +2274,7 @@ const cases = [
 		name: "account-repin-after-exhaustion-reinstalls-key",
 		config: "single",
 		rpc: true,
-		prompts: ["Reply with exactly: PONG", "/keyrouter account krtest A", "Reply with exactly: PONG"],
+		prompts: ["Reply with exactly: PONG", "/keygate account krtest A", "Reply with exactly: PONG"],
 		plan: { sequence: [429], default: "ok", text: "PONG" },
 		expect: ({ keys, trace, pi }) => [
 			["pi finished", pi.code === 0],
@@ -2276,6 +2284,68 @@ const cases = [
 			["re-pin went through the install path", traceHas(trace, "manual krtest A -> A"), trace.join(" | ")],
 			["no 'already using' pin line", !traceHas(trace, "pin krtest A"), trace.join(" | ")],
 		],
+	},
+	{
+		name: "rate-limit-is-off-by-default",
+		config: "abc-default",
+		plan: { byKey: { "sk-a": 429 }, default: "ok", text: "PONG" },
+		expect: ({ keys, trace, pi, stateAfter }) => [
+			["pi surfaced the 429 rather than rotating", pi.code !== 0 || /429|rate.?limit|error/i.test(joined(pi))],
+			["every request stayed on sk-a", keys.length >= 1 && keys.every((key) => key === "sk-a"), JSON.stringify(keys)],
+			["no pooled alternate key was used", !keys.includes("sk-b") && !keys.includes("sk-c")],
+			["trace: rate-limit trigger disabled -> ignored", traceHas(trace, "ignore krtest (rate limited)"), trace.join(" | ")],
+			["zero rotations", traceCount(trace, "rotate") === 0],
+			["no continuation requested", !traceHas(trace, "continue ")],
+			["no persistent exhaustion for a rate limit", stateAfter?.providers?.krtest?.exhausted === undefined, JSON.stringify(stateAfter)],
+		],
+	},
+	{
+		// Default credit-exhaustion failover + persistent exhausted across restart:
+		// run 1 depletes A and continues on B; run 2 (new pi process, same state)
+		// skips A, starts on B, then depletes B and rotates to C.
+		name: "default-credit-exhaustion-persists-across-restart",
+		config: "abc-default",
+		runs: [
+			{ plan: { byKey: { "sk-a": 402 }, default: "ok", text: "PONG" } },
+			{ plan: { byKey: { "sk-a": 402, "sk-b": 402 }, default: "ok", text: "PONG" } },
+		],
+		expect: ({ runs, configAfter }) => {
+			const [r1, r2] = runs;
+			return [
+				["run 1 recovered and printed PONG", r1?.pi.code === 0 && /PONG/.test(r1.pi.stdout)],
+				["run 1 used sk-a then sk-b", r1?.keys[0] === "sk-a" && r1.keys.includes("sk-b"), JSON.stringify(r1?.keys)],
+				["run 1 traced 402 quota rotation A -> B", traceHas(r1.trace, "rotate krtest A -> B (402 quota)"), r1.trace.join(" | ")],
+				["run 1 persisted A exhausted with status 402", r1?.stateAfter?.providers?.krtest?.exhausted?.A?.status === 402, JSON.stringify(r1?.stateAfter)],
+				["run 1 persisted active B", r1?.stateAfter?.providers?.krtest?.active === "B", JSON.stringify(r1?.stateAfter)],
+				["run 2 restarted on sk-b (exhausted A skipped) and did not request A", r2?.keys[0] === "sk-b" && !r2.keys.includes("sk-a"), JSON.stringify(r2?.keys)],
+				["run 2 recovered on sk-c after B depleted", r2?.keys[1] === "sk-c" && /PONG/.test(r2.pi.stdout), JSON.stringify(r2?.keys)],
+				["run 2 traced 402 quota rotation B -> C", traceHas(r2.trace, "rotate krtest B -> C (402 quota)"), r2.trace.join(" | ")],
+				["run 2 persisted both A and B exhausted", r2?.stateAfter?.providers?.krtest?.exhausted?.A?.status === 402 && r2.stateAfter.providers.krtest.exhausted.B?.status === 402, JSON.stringify(r2?.stateAfter)],
+				["run 2 persisted active C", r2?.stateAfter?.providers?.krtest?.active === "C", JSON.stringify(r2?.stateAfter)],
+				["both runs left pi-keygate.json free of active/exhausted hot-path fields", configAfter?.providers?.[0]?.active === undefined && configAfter?.providers?.[0]?.exhausted === undefined && configAfter?.providers?.[0]?.keys?.length === 3, JSON.stringify(configAfter)],
+			];
+		},
+	},
+	{
+		// After `/keygate reset`, routing stays paused: an error on pi's own
+		// credentials must not silently reinstall the pool overlay or rotate.
+		name: "reset-stays-paused-on-errors",
+		config: "abc-default",
+		rpc: true,
+		prompts: ["/keygate reset", "Reply with exactly: PONG"],
+		plan: { default: { status: 401, message: "401 Unauthorized" }, text: "PONG" },
+		expect: ({ events, keys, trace, pi, stateAfter }) => {
+			const resetNotice = lastNotify(events, "keygate stays off");
+			return [
+				["reset command reported paused routing", resetNotice.includes("keygate stays off until you call /keygate reload"), resetNotice],
+				["request after reset used pi's own baseline key", keys.length === 1 && keys[0] === BASELINE_KEY, JSON.stringify(keys)],
+				["no pooled key was reinstalled after reset", !keys.some((key) => key === "sk-a" || key === "sk-b" || key === "sk-c")],
+				["error after reset did not rotate or continue", traceCount(trace, "rotate") === 0 && !traceHas(trace, "continue "), trace.join(" | ")],
+				["no second bootstrap after reset", traceCount(trace, "bootstrap krtest") === 1, trace.join(" | ")],
+				["reset cleared active state", stateAfter?.providers?.krtest?.active === undefined, JSON.stringify(stateAfter)],
+				["pi surfaced the 401", pi.code !== 0 || /401|unauthorized|Incorrect API/i.test(joined(pi))],
+			];
+		},
 	},
 	...oauthCases,
 	];
@@ -2310,7 +2380,7 @@ async function prepareFixture() {
 	// The credential leases live in the agent dir's extensions folder, so they
 	// land here. Start from an empty directory: a claim left by a previous run
 	// belongs to a process that no longer exists and would only be stale noise.
-	rmSync(join(AGENT_DIR, "extensions", ".pi-keyrouter-leases"), { recursive: true, force: true });
+	rmSync(join(AGENT_DIR, "extensions", ".pi-keygate-leases"), { recursive: true, force: true });
 	const modelsPath = join(AGENT_DIR, "models.json");
 	const fixture = {
 		providers: {
@@ -2334,7 +2404,7 @@ async function prepareFixture() {
 			// A SECOND registered provider, so a config can hold a pool for a provider
 			// that is not the one in effect — which is what makes "the pool of a provider
 			// that is not current is not probed" assertable at all (an unregistered name
-			// is dropped by keyrouter before any probing could be considered).
+			// is dropped by keygate before any probing could be considered).
 			kralt: {
 				name: "KR Alt (fake-openai-server)",
 				baseUrl: `${BASE}/v1`,
@@ -2366,7 +2436,7 @@ async function prepareFixture() {
 }
 
 function writeConfig(name) {
-	writeFileSync(KEYROUTER_CONFIG, JSON.stringify(CONFIGS[name], null, 2) + "\n", "utf8");
+	writeFileSync(KEYGATE_CONFIG, JSON.stringify(CONFIGS[name], null, 2) + "\n", "utf8");
 }
 
 // ---------------------------------------------------------------------------
@@ -2396,7 +2466,7 @@ async function main() {
 	console.log(`extension      ${EXTENSION_ENTRY}`);
 	console.log(`fake server    ${BASE}`);
 	console.log(`pi agent dir   ${AGENT_DIR}`);
-	console.log(`keyrouter cfg  ${KEYROUTER_CONFIG}\n`);
+	console.log(`keygate cfg  ${KEYGATE_CONFIG}\n`);
 
 	const selected = filters.length ? cases.filter((c) => filters.some((f) => c.name.includes(f))) : cases;
 	if (selected.length === 0) {
@@ -2408,14 +2478,16 @@ async function main() {
 	const results = [];
 	for (const c of selected) {
 		writeConfig(c.config);
+		if (existsSync(KEYGATE_STATE)) rmSync(KEYGATE_STATE);
+		if (c.state !== undefined) {
+			writeFileSync(KEYGATE_STATE, JSON.stringify(c.state, null, 2) + "\n", "utf8");
+		}
 		// The credential leases live in the agent dir's extensions folder, so they
 		// land in the fixture. Every case starts without any: a claim left by the
 		// previous run belongs to a process that no longer exists.
-		rmSync(join(AGENT_DIR, "extensions", ".pi-keyrouter-leases"), { recursive: true, force: true });
+		rmSync(join(AGENT_DIR, "extensions", ".pi-keygate-leases"), { recursive: true, force: true });
 		if (c.before) await c.before();
 		if (existsSync(TRACE)) rmSync(TRACE);
-		await admin("/__admin/reset");
-		await admin("/__admin/plan", c.plan);
 
 		const t0 = Date.now();
 		// auth.json is pi's stored-credential file for the isolated agent dir.
@@ -2428,30 +2500,57 @@ async function main() {
 		// fixture's refresh hook writes here. Removed per case so a leftover log
 		// cannot make a later case look refreshed.
 		if (existsSync(OAUTH_LOG)) rmSync(OAUTH_LOG);
-		const pi = c.rpc
-			? await runPiRpc(c.prompts ?? ["Reply with exactly: PONG"], c.env ?? {}, {
-					// A case-level option; the driver polls the server log for it.
-					bootUsageHits: c.bootUsageHits,
-					...(c.afterBoot ? { afterBoot: c.afterBoot } : {}),
-					...(c.oauth ? OAUTH_RUN_OPTS(c) : {}),
-					...(c.router ? ROUTER_RUN_OPTS(c) : {}),
-				})
-			: await runPi(c.env ?? {}, c.oauth ? OAUTH_RUN_OPTS(c) : undefined);
-		const log = await serverRequestLog();
-		const trace = readTrace();
+
+		const runDefs = Array.isArray(c.runs) && c.runs.length > 0 ? c.runs : [{}];
+		const runs = [];
+		for (let runIndex = 0; runIndex < runDefs.length; runIndex++) {
+			const runDef = runDefs[runIndex] ?? {};
+			if (runIndex > 0) {
+				// New pi process, same config/state: clear only transient leases/trace.
+				rmSync(join(AGENT_DIR, "extensions", ".pi-keygate-leases"), { recursive: true, force: true });
+			}
+			if (existsSync(TRACE)) rmSync(TRACE);
+			await admin("/__admin/reset");
+			await admin("/__admin/plan", runDef.plan ?? c.plan);
+			const env = { ...(c.env ?? {}), ...(runDef.env ?? {}) };
+			const useRpc = runDef.rpc ?? c.rpc;
+			const prompts = runDef.prompts ?? c.prompts ?? ["Reply with exactly: PONG"];
+			const runOpts = {
+				// A case-level option; the driver polls the server log for it.
+				bootUsageHits: runDef.bootUsageHits ?? c.bootUsageHits,
+				...((runDef.afterBoot ?? c.afterBoot) ? { afterBoot: runDef.afterBoot ?? c.afterBoot } : {}),
+				...(c.oauth ? OAUTH_RUN_OPTS(c) : {}),
+				...(c.router ? ROUTER_RUN_OPTS(c) : {}),
+			};
+			const pi = useRpc
+				? await runPiRpc(prompts, env, runOpts)
+				: await runPi(env, c.oauth ? { ...OAUTH_RUN_OPTS(c), env: { ...OAUTH_RUN_OPTS(c).env, ...env } } : undefined);
+			const log = await serverRequestLog();
+			const trace = readTrace();
+			runs.push({
+				log,
+				trace,
+				keys: keysOf(log),
+				statuses: statusesOf(log),
+				pi,
+				events: pi.events ?? [],
+				oauthLog: readOauthLog(),
+				// Read back AFTER each run so a case can assert on what keygate left
+				// behind — e.g. a sibling provider entry survived its writes, or a
+				// refreshed credential was persisted into the pool config/state.
+				authAfter: readAuthJson(),
+				configAfter: readKeygateConfig(),
+				stateAfter: readKeygateState(),
+			});
+		}
+		const last = runs[runs.length - 1];
 		const ctx = {
-			log,
-			trace,
-			keys: keysOf(log),
-			statuses: statusesOf(log),
-			pi,
-			events: pi.events ?? [],
-			oauthLog: readOauthLog(),
-			// Read back AFTER the run so a case can assert on what keyrouter left
-			// behind — e.g. that a sibling provider entry survived its writes, or that a
-			// refreshed credential was persisted back into the pool config.
+			...last,
+			runs,
+			// Read back AFTER the final run as explicit top-level fields too.
 			authAfter: readAuthJson(),
-			configAfter: readKeyrouterConfig(),
+			configAfter: readKeygateConfig(),
+			stateAfter: readKeygateState(),
 		};
 
 		const problems = [];
@@ -2461,7 +2560,9 @@ async function main() {
 		} catch (error) {
 			problems.push(`expect() threw: ${error.message}`);
 		}
-		for (const [label, pass] of checks) if (!pass) problems.push(label);
+		for (const [label, pass, detail] of checks) {
+			if (!pass) problems.push(detail === undefined ? label : `${label}  (${detail})`);
+		}
 
 		const secs = ((Date.now() - t0) / 1000).toFixed(1);
 		results.push({ ...c, ok: problems.length === 0, problems, ctx, secs });

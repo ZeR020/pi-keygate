@@ -258,7 +258,7 @@ export function attributeCredential(args: {
 	states: ReadonlyArray<Pick<KeyState, "name" | "credential">>;
 	activeName: string | undefined;
 	expectedName: string | undefined;
-	/** True when keyrouter itself installed the credential currently in pi. */
+	/** True when keygate itself installed the credential currently in pi. */
 	installedByUs: boolean;
 	identityPath?: string | undefined;
 }): Attribution {
@@ -304,7 +304,7 @@ export function attributeCredential(args: {
 	// BOTH hold:
 	//   - the pointer names the very slot being written, so this is not a guess
 	//     about some other slot, and
-	//   - keyrouter installed the credential currently in pi, so the pointer and
+	//   - keygate installed the credential currently in pi, so the pointer and
 	//     the live credential describe the same thing.
 	// Without the second condition, a credential the user installed by hand would
 	// be stamped onto whatever slot happened to be marked active.
@@ -316,7 +316,7 @@ export function attributeCredential(args: {
 	if (!installedByUs) {
 		return {
 			kind: "none",
-			reason: "no identifying field resolved, and pi's credential was not installed by keyrouter",
+			reason: "no identifying field resolved, and pi's credential was not installed by keygate",
 		};
 	}
 	if (expectedName === undefined) {

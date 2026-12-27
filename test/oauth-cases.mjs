@@ -9,10 +9,10 @@
 //     It has no `apiKey` auth method, so a runtime api_key overlay resolves to
 //     NO auth at all (verified against openai-codex in
 //     test/verify-runtime-credentials.mjs). Every request therefore proves which
-//     account keyrouter installed into pi's credential store.
+//     account keygate installed into pi's credential store.
 //   * A seeded auth.json holding one or more accounts.
 //   * A per-case oauth log, written by the fixture's `refreshToken` hook, which
-//     is how "did pi refresh, and did keyrouter refresh" becomes observable.
+//     is how "did pi refresh, and did keygate refresh" becomes observable.
 //
 // Accounts are seeded directly into auth.json (pi's own format) rather than
 // through /login, because the tests must never run an interactive flow.
@@ -25,9 +25,9 @@ export const ACCESS_3 = "oauth:access-3";
 const FAR_FUTURE = () => Date.now() + 24 * 60 * 60 * 1000;
 
 /**
- * One account entry as keyrouter's config sees it.
+ * One account entry as keygate's config sees it.
  *
- * `accountId` doubles as the account's identity: keyrouter reads it through
+ * `accountId` doubles as the account's identity: keygate reads it through
  * `detectIdentity`, so tests exercise the same identity path a real provider's
  * claims would drive. The fixture's `access` values are opaque on purpose, so
  * without this every capture would report "no readable identity" and the
@@ -49,7 +49,7 @@ const account = (name, access, extra = {}) => ({
  * Accounts whose credential needs a specific shape: a dead refresh token, or one
  * close enough to expiry that pi refreshes it on first use.
  *
- * These MUST live in the pool config rather than the `auth.json` seed. keyrouter
+ * These MUST live in the pool config rather than the `auth.json` seed. keygate
  * installs the pool's FIRST account at session start, so anything seeded into the
  * store is replaced before the first request — a seeded near-expiry or dead
  * credential would never be the one that runs.
@@ -63,7 +63,7 @@ export const OAUTH_ACCOUNTS_EXPIRING_FIRST = [
 			refresh: "refresh-1",
 			// Inside pi's ~5 minute validity window, so pi refreshes on first use.
 			expires: Date.now() + 60_000,
-			// Identity, for the same reason `account()` carries one: keyrouter reads it
+			// Identity, for the same reason `account()` carries one: keygate reads it
 			// to attribute a captured credential to a slot.
 			accountId: "a1",
 		},
@@ -112,7 +112,7 @@ export const OAUTH_ACCOUNTS_DEAD_SECOND = [
 /**
  * A pool whose ONLY account is dead, with an already-expired access token.
  *
- * This is the case the shutdown guard exists for. keyrouter installs the account at
+ * This is the case the shutdown guard exists for. keygate installs the account at
  * session start, pi fails to refresh it, and rotation has nowhere to go (one entry),
  * so the active account stays dead. Handing that to the next session guarantees it
  * starts by failing, which is exactly the live symptom.
@@ -145,7 +145,7 @@ export const OAUTH_ACCOUNTS_3 = [
 
 /**
  * The `auth.json` seed for a run: one stored account, plus an unrelated
- * provider entry that must survive every write keyrouter makes.
+ * provider entry that must survive every write keygate makes.
  */
 export const authJson = (access = "access-1", extra = {}) => ({
 	kroauth: {
@@ -191,7 +191,7 @@ export const oauthCases = [
 		// 429 IS in pi's retryable set, so pi's own retry picks the new account up
 		// and no settle continuation is needed.
 		name: "oauth-rotate-on-429",
-		config: "accounts",
+		config: "accounts-rate-limit",
 		oauth: true,
 		auth: authJson(),
 		plan: { byKey: { [ACCESS_1]: 429 }, default: "ok", text: "PONG" },
@@ -281,12 +281,12 @@ export const oauthCases = [
 	},
 	// -------------------------------------------------------------------------
 	{
-		// A dead refresh token: pi refuses to resolve auth, keyrouter classifies the
+		// A dead refresh token: pi refuses to resolve auth, keygate classifies the
 		// failure and rotates to a usable account. pi's own refresh attempt is the
-		// only refresh here — keyrouter must never add one.
+		// only refresh here — keygate must never add one.
 		//
 		// The dead credential is account a1's POOL entry, not an auth.json seed:
-		// keyrouter installs account a1 at session start, so whatever is in the
+		// keygate installs account a1 at session start, so whatever is in the
 		// store beforehand is replaced before the first request.
 		name: "oauth-dead-refresh-token-rotates",
 		config: "accounts-dead-first",
@@ -304,15 +304,15 @@ export const oauthCases = [
 	// -------------------------------------------------------------------------
 	{
 		// pi owns refresh, and its rotated tokens MUST reach the pool. pi rotates the
-		// refresh token too, so if keyrouter failed to copy the refreshed blob back,
+		// refresh token too, so if keygate failed to copy the refreshed blob back,
 		// a later return to account a1 would install a consumed refresh token and the
 		// fixture (which models rotation, like a real provider) would reject it with
 		// invalid_grant. So "we came back to a1 and still succeeded" is the proof.
 		//
 		// The near-expiry credential is account a1's POOL entry, not an auth.json
-		// seed: keyrouter installs account a1 at session start.
-		name: "oauth-pi-refreshes-and-keyrouter-syncs-back",
-		config: "accounts-expiring-first",
+		// seed: keygate installs account a1 at session start.
+		name: "oauth-pi-refreshes-and-keygate-syncs-back",
+		config: "accounts-expiring-first-rate-limit",
 		oauth: true,
 		auth: authJson(),
 		plan: { sequence: [429, 429, 429, "ok"], default: "ok", text: "PONG", repeatLast: true },
@@ -333,7 +333,7 @@ export const oauthCases = [
 					["a1 was not refreshed a second time (the captured blob was reused)", refreshedOnce],
 					["the stale access token was never sent", !keys.includes(ACCESS_1)],
 					["the rotated refresh token was never reused (no invalid_grant)", keys[3] === ACCESS_2],
-					["keyrouter never refreshed anything itself", !(oauthLog ?? []).some((l) => /keyrouter/.test(l))],
+					["keygate never refreshed anything itself", !(oauthLog ?? []).some((l) => /keygate/.test(l))],
 					["the pool walked a1(refreshed) -> a2 -> a1(refreshed) -> a2", keys[0] === keys[2] && keys[1] === ACCESS_2 && keys[3] === ACCESS_2],
 					["at least two rotations happened", traceCount(trace, "rotate") >= 2],
 				];
@@ -376,7 +376,7 @@ export const oauthCases = [
 		// A pool account must not leak across providers, and the unrelated
 		// provider entry in auth.json must be byte-identical afterwards. This is
 		// the guard against pi's whole-file read-modify-write clobbering a real
-		// login (or against keyrouter writing auth.json out of band).
+		// login (or against keygate writing auth.json out of band).
 		name: "oauth-preserves-unrelated-auth-entries",
 		config: "accounts",
 		oauth: true,
@@ -408,7 +408,7 @@ export const oauthCases = [
 		// -------------------------------------------------------------------------
 		{
 			// THE REGRESSION CASE. pi refreshes lazily and writes the rotated pair only
-			// to its own store. keyrouter holds its own copy of each account, so if a
+			// to its own store. keygate holds its own copy of each account, so if a
 			// capture is not written back, installs keep presenting the access token
 			// from an account's LAST LOGIN (~1h of life). After any real use that token
 			// is expired and every account in the pool looks dead.
@@ -426,8 +426,8 @@ export const oauthCases = [
 				return [
 					["pi recovered", /PONG/.test(pi.stdout)],
 					["pi refreshed the expired account", /oauth:refreshed-/.test(String(keys[0]))],
-					["the refreshed credential was written back to keyrouter.json", typeof a1?.access === "string" && a1.access.startsWith("refreshed-")],
-					["the persisted expiry moved forward, not left at login time", typeof a1?.expires === "number" && a1.expires > Date.now()],
+					["the refreshed credential was written back to keygate.json", typeof a1?.access === "string" && a1.access.startsWith("refreshed-")],
+					["the persisted expiry moved forward, not left at login time", typeof a1?.expires === "number" && Number.isFinite(a1.expires) && a1.expires > Date.now()],
 					["the refresh token was carried through", typeof a1?.refresh === "string" && a1.refresh.startsWith("refresh-")],
 					["the write was traced", traceHas(trace, "persist kroauth a1")],
 				];
@@ -460,12 +460,12 @@ export const oauthCases = [
 		// Without the drift check the pool kept its old copy and then installed it OVER
 		// the new login on the next rotation, so the account failed with invalid_grant
 		// despite having just been authenticated. Observed live: five `/login`s and not
-		// one trace line, with the new refresh token absent from keyrouter.json.
+		// one trace line, with the new refresh token absent from keygate.json.
 		name: "oauth-login-drift-is-recorded",
 		config: "accounts-expiring-first",
 		oauth: true,
 		auth: authJson(),
-		// a1 is the account keyrouter installs, and its near-expiry credential makes pi
+		// a1 is the account keygate installs, and its near-expiry credential makes pi
 		// refresh on first use. The hook then stamps a2's identity onto the result, so pi
 		// ends up holding a credential for an account OTHER than the one installed —
 		// which is the state a `/login` as another account produces.
@@ -493,7 +493,7 @@ export const oauthCases = [
 		// A drift that resolves to NO pool slot must be reported, never written.
 		//
 		// pi holding a login the pool does not contain is normal — the user signed into
-		// an account they never added — and adding it is their decision, not keyrouter's.
+		// an account they never added — and adding it is their decision, not keygate's.
 		// The pool WILL overwrite it on the next rotation, so staying quiet would lose a
 		// working login without a word.
 		name: "oauth-login-drift-into-unknown-account-is-reported",
@@ -517,7 +517,7 @@ export const oauthCases = [
 		// REGRESSION: shutdown must hand over a credential that can actually work.
 		//
 		// The session-start credential used to be reinstalled here. It is stale by then
-		// — pi rotated the access token in place, and keyrouter swapped accounts several
+		// — pi rotated the access token in place, and keygate swapped accounts several
 		// times — so the next session began by 403ing against an expired token. The live
 		// case exited holding a credential whose `expires` was three hours in the past.
 		name: "oauth-shutdown-hands-over-the-active-account",
@@ -526,7 +526,7 @@ export const oauthCases = [
 		auth: authJson(),
 		plan: { default: "ok", text: "PONG", repeatLast: true },
 		expect: ({ trace, authAfter }) => {
-			// pi's own store already holds a credential keyrouter installed, so the handover
+			// pi's own store already holds a credential keygate installed, so the handover
 			// should keep it rather than swap in a snapshot. What matters is that the
 			// credential left behind is one that can actually work.
 			return [
@@ -535,7 +535,7 @@ export const oauthCases = [
 				["and it reports pi's credential, not an old snapshot", traceHas(trace, "pi's credential for a1")],
 				["pi's store still holds an OAuth credential", authAfter?.kroauth?.type === "oauth"],
 				["the handed-over credential is the one pi held", authAfter?.kroauth?.accountId === "a1"],
-				["and it is not expired", typeof authAfter?.kroauth?.expires === "number" && authAfter.kroauth.expires > Date.now()],
+				["and it is not expired", typeof authAfter?.kroauth?.expires === "number" && Number.isFinite(authAfter.kroauth.expires) && authAfter.kroauth.expires > Date.now()],
 				["the unrelated provider entry survived", authAfter?.["unrelated-provider"]?.key === "sk-must-survive"],
 			];
 		},
@@ -561,7 +561,7 @@ export const oauthCases = [
 			return [
 				["shutdown refused to hand over anything", traceHas(trace, "nothing viable for handing to the next session")],
 				["and said why: pi's credential is expired", traceHas(trace, "pi's credential is expired")],
-				["the pool's account was recorded as expired too", typeof a1?.expires === "number"],
+				["the pool's account was recorded as expired too", typeof a1?.expires === "number" && Number.isFinite(a1.expires) && a1.expires < Date.now()],
 				["pi's store was left untouched rather than given a dead credential", authAfter?.kroauth?.access === "access-dead"],
 			];
 		},

@@ -113,7 +113,7 @@ export interface KeyGateConfig {
 	warnings?: string[];
 }
 
-/** Compatibility alias while modules transition from keyrouter naming. */
+/** Compatibility alias while modules transition from keygate naming. */
 export type KeyRouterConfig = KeyGateConfig;
 
 export type KeyStatus =

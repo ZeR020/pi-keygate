@@ -1,8 +1,9 @@
 # Quota
 
-_See the [README](../README.md) for what pi-keyrouter is and how to install it._
+_See the [README](../README.md) for what pi-keygate is and how to install it._
 
-keyrouter reacts to a 429 by rotating. Quota is the other half: knowing *before* the next request
+`pi-keygate` rotates on credit/quota exhaustion by default (and on rate limits when
+`triggers.rateLimit` is enabled). Quota readings are the other half: knowing *before* the next request
 which credential still has room, so entries can be ordered, a spent one skipped, and a bar shown.
 Ready-made configs per provider: [provider-recipes.md](provider-recipes.md).
 
@@ -14,8 +15,8 @@ Ready-made configs per provider: [provider-recipes.md](provider-recipes.md).
   is checked at pi's own moments (turn end, session start, model select).
 - **A bench, until its own reset.** A reading can take *its own* entry out of selection, and only on
   the allowance the pool's `quota` block marks as primary. The rules are spelled out below, because
-  exclusion is the one place a reading changes what keyrouter is allowed to do.
-- **Nothing is written back.** Readings and benches live in the session; the config is never edited.
+  exclusion is the one place a reading changes what keygate is allowed to do.
+- **Config is never edited.** Readings and benches live in the session; shared readings may be cached in `~/.pi/agent/extensions/.pi-keygate-leases/*.quota-cache.json` for other sessions, never in `pi-keygate.json`.
 
 ## The exclusion policy
 
@@ -52,7 +53,7 @@ Exclusion is deliberately narrow. These are the rules the code implements, and n
 
 | `from` | What it costs | Where it works |
 |---|---|---|
-| `"headers"` | **Nothing.** The numbers ride on responses keyrouter already receives through `after_provider_response`. | Providers that echo their own limits: Anthropic subscription logins (`anthropic-ratelimit-unified-*`), any OpenAI-compatible API (`x-ratelimit-*`), anything reporting a remaining or limit header. |
+| `"headers"` | **Nothing.** The numbers ride on responses keygate already receives through `after_provider_response`. | Providers that echo their own limits: Anthropic subscription logins (`anthropic-ratelimit-unified-*`), any OpenAI-compatible API (`x-ratelimit-*`), anything reporting a remaining or limit header. |
 | `"endpoint"` | **One request per TTL for the pool** (60s by default), sent with the credential of the entry in effect — plus one request per entry on a `quota-first` pool's first pass. | Providers with a usage URL: tokenharbor, OpenRouter, DeepSeek, GitHub Copilot, Codex, Gemini. |
 
 Both may be declared, and the readings are **merged bucket by bucket**, not chosen between. A reading
@@ -72,7 +73,7 @@ reads all 11 once (the initialisation below, which gives the ordering numbers to
 that one request a minute while it is in use: 11 + 60 in its first hour and 60 in each hour after,
 instead of 660. A pool running any other strategy reads the entry in effect and nothing else, so it
 costs that one request a minute from the start. An idle session reads nothing at all — there are no
-timers, and a probe is only ever considered at pi's own moments. `/keyrouter quota --all` is the
+timers, and a probe is only ever considered at pi's own moments. `/keygate quota --all` is the
 on-demand full read: one request per entry, when you ask for it.
 
 **What is read, and what ages.** Probing follows the provider in effect, and inside that pool the entry
@@ -94,9 +95,9 @@ not as of now. A window whose `resetAt` is already at or before now is stale —
 the window that just rolled over, not the next one — and is treated as unranked (like a reading with no
 reset time) until a fresh probe replaces it. The worst case is bounded by the 429 path that has always existed — an entry promoted on
 an old number can turn out emptier than the reading said, the request that proves it fails, and
-keyrouter rotates off it and cools it down like any other rate limit. What you get for that trade is
+keygate rotates off it and cools it down like any other rate limit. What you get for that trade is
 the request not being made: a config with two providers spends the probe quota of the one you are
-using, and a pool of eleven costs one request a minute rather than eleven. `/keyrouter quota --all` is
+using, and a pool of eleven costs one request a minute rather than eleven. `/keygate quota --all` is
 how you buy the full read back on demand.
 
 **The TTL throttles attempts, not readings.** A probe that *fails* is retried on the same TTL, not on
@@ -104,7 +105,7 @@ the next turn or the next request, so a usage endpoint that is broken costs one 
 instead of one per turn. Nothing is polled: a probe is considered only at pi's own moments (turn end,
 session start, model select), and `ttlMs: 0` — the one setting that means "ask every time" — is what
 turns a failing endpoint back into a request at each of those moments. The moments are turn end,
-session start, a provider switch, pinning an entry with `/keyrouter account`, and a strategy promotion
+session start, a provider switch, pinning an entry with `/keygate account`, and a strategy promotion
 (`quota-first` moving to another entry refreshes the entry it just promoted) — each one a point where
 you have either just chosen the pool or just finished using it, and never a timer. Note also which
 reading counts as "already
@@ -245,7 +246,7 @@ billing fact, about spending an allowance).
 - **Balances** never refill, so "soonest reset" says nothing about them: they rank by `remaining`
   descending, and behind every window that still has room, since a window's remainder expires and a
   balance's does not.
-- **`/keyrouter quota` uses this order, whatever the strategy.** Whenever at least two rows carry a
+- **`/keygate quota` uses this order, whatever the strategy.** Whenever at least two rows carry a
   reading the comparison can rank, the table is sorted best-first — soonest-resetting window first,
   then windows by fullness, then balances by `remaining` descending, then anything spent or
   unrankable, then entries with no reading. It uses the same comparison the picker selects with, so
@@ -258,7 +259,7 @@ billing fact, about spending an allowance).
   advances past the current entry — so the first row can still be an entry the next turn would skip or
   leave. Read it as "these are the entries, best-first on what the provider reported". And because a
   row's place is a preference order rather than a position, it no longer lines up with the numbered
-  `/keyrouter account <index>` operands, which still count entries in config order; the `▶` marks the
+  `/keygate account <index>` operands, which still count entries in config order; the `▶` marks the
   entry in effect.
 - **Requirements.** A `quota` block. The strategy reads each entry once while it has no reading, so the
   first pass gives it something to compare; after that an entry still without a reading sorts last, and
@@ -267,12 +268,12 @@ billing fact, about spending an allowance).
   later, it never excludes one. An entry with no reading is picked as `round-robin` would pick it — and
   an *aged* reading is still a reading, so it still orders until that entry is read again.
 
-## `/keyrouter quota`, and the footer
+## `/keygate quota`, and the footer
 
 ```
-/keyrouter quota                one line per entry, for every pool that declares quota
-/keyrouter quota anthropic      just that pool
-/keyrouter quota --all          probe every entry now instead of using the cached reading
+/keygate quota                one line per entry, for every pool that declares quota
+/keygate quota anthropic      just that pool
+/keygate quota --all          probe every entry now instead of using the cached reading
 ```
 
 Plain `quota` is read-only: it rotates nothing, installs nothing and probes nothing. `--all` awaits a
@@ -280,7 +281,7 @@ fresh sweep — one request per entry — for when you want to trust an ordering
 cached number. An entry with no reading yet is reported, with that hint:
 
 ```
-  cached readings only — /keyrouter quota --all fetches fresh ones.
+  cached readings only — /keygate quota --all fetches fresh ones.
 ```
 
 ```
@@ -290,7 +291,7 @@ cached number. An entry with no reading yet is reported, with that hint:
   spare    ERR: HTTP 401
 ```
 
-`▶` marks the active entry, as in `/keyrouter status`. Rows are listed best-first by reset time
+`▶` marks the active entry, as in `/keygate status`. Rows are listed best-first by reset time
 whenever at least two of them carry a reading that can be ranked, and in the pool's own order below
 that — the rules and what the order does and does not mean are under
 [`quota-first`](#the-quota-first-strategy) above. Other buckets follow the primary reading, and
@@ -398,14 +399,14 @@ folder (`*.quota-cache.json`, one per entry, named like the leases), together wi
 attempt and any stated delay. A session that starts while another has just read the pool adopts those
 readings and asks nobody; the entry is skipped when the shared reading — or the last attempt, even a
 failed one — is still inside `ttlMs`. A forced session-start pass skips an entry read in the last 15
-seconds, so sessions opened together do not stampede one bucket; `/keyrouter quota --all` bypasses that.
+seconds, so sessions opened together do not stampede one bucket; `/keygate quota --all` bypasses that.
 While one session is probing an entry it holds a claim file, and the others read its result instead of
 asking too. The record holds the endpoint's origin (scheme, host, port) and the numbers — never the
 resolved URL, a key, or a credential — and a record written for a different endpoint is ignored. A pool
 with `leases: false` still uses the cache — entry leases and quota readings are independent settings —
 and a folder that cannot be written costs the cache only, never a probe. Cached readings are also adopted
-without probing on a provider switch and before the turn-boundary strategy pick, and `/keyrouter quota`
-shows them for a pool that is not in effect; `/keyrouter quota --all` remains the form that contacts
+without probing on a provider switch and before the turn-boundary strategy pick, and `/keygate quota`
+shows them for a pool that is not in effect; `/keygate quota --all` remains the form that contacts
 providers. A config reload keeps it.
 
 ## Known limitations
@@ -425,7 +426,7 @@ they are is how you avoid a config that silently reads nothing.
   `pick: { currency: "USD" }` against an account holding only CNY yields no reading rather than falling
   back to the currency that exists. Leave `pick` out when the array holds a single element.
 - **`{{key}}` inside `endpoint.url` is accepted with no warning.** It is the author's choice, and
-  keyrouter itself never logs the URL — the trace and the notifications carry status codes and
+  keygate itself never logs the URL — the trace and the notifications carry status codes and
   provider ids, and a probe failure reports its status or the transport's own wording — but it places a
   credential where the headers are, and a URL is far likelier than a header value to end up in a log or
   on a screen.

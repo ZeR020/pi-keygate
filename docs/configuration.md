@@ -1,80 +1,166 @@
 # Configuration
 
-_See the [README](../README.md) for what pi-keyrouter is and how to install it._
+_See the [README](../README.md) for what pi-keygate is and how to install it._
 
-Every provider field, the rotation rules they feed, and the per-provider options. A minimal config
-is in the [README](../README.md#configuration).
+Every provider field, the trigger and rotation rules they feed, separate runtime state, provider
+adapters, and per-provider options. A minimal config is in the
+[README](../README.md#configuration).
+
+## Config and state files
+
+| File | Env override | Purpose |
+|---|---|---|
+| `~/.pi/agent/pi-keygate.json` | `PI_KEYGATE_CONFIG` | User config and credential pools. Atomic writes use a temp file + rename with mode `0600`; a corrupt file is never overwritten. |
+| `~/.pi/agent/pi-keygate-state.json` | `PI_KEYGATE_STATE` (defaults next to config) | Runtime state: per-provider `active` entry name and persistent `exhausted` records for API keys. Atomic `0600`; corrupt state warns once and is never overwritten. |
+
+`PI_KEYGATE_TRACE=<file>` logs decisions to a file using credential **names** only — never key
+values, tokens, or secrets. Both config and state are user-level only; they are never project-scoped.
+Leases and the shared quota cache live in `~/.pi/agent/extensions/.pi-keygate-leases/`.
+
+`$NAME` / `${NAME}` expand from the environment at load time; an unresolved reference drops that
+entry (and an empty pool is reported). `$schema` is optional, ignored at runtime, and preserved on
+write-back.
 
 ## Provider fields
 
-A pool is **one kind or the other**, and `keys` versus `accounts` is what decides it — the schema marks
-every field accordingly. `keys` and `takeoverOAuth` mean something only on an API-key pool; `accounts`,
-`rotateOnQuota`, `identityPath` and `sweepRefresh` only on an OAuth pool (`identityPath` and
-`sweepRefresh` say so with a warning when they land on a `keys` pool, and are ignored); `name`, `match`,
-`strategy`, `rotationTriggers`, `leases`, `active` and `quota` apply to both. Two *values* are kind-bound
-too: `strategy: "stalest-first"` orders accounts by OAuth token expiry, so a `keys` pool warns and behaves
-as `"round-robin"`; and `quota.endpoint.authFrom` defaults to `"key"` on a `keys` pool and `"oauth"` on
-an `accounts` pool, because `"oauth"` cannot resolve on a pool of API keys and `"key"` cannot resolve on
-a pool of logins — the wrong one refuses the probe rather than sending it with no credential.
+A provider declares **one** pool kind: `keys` or `accounts`. The schema rejects the other kind's
+fields. `identityPath` applies only to `accounts` pools; `takeoverOAuth` only to `keys` pools.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `name` | — | Provider id as pi knows it: a built-in (`google`), a `models.json` id, or another extension's id. Matched case-insensitively. |
-| `keys` | `[]` | API keys for this pool. Mutually exclusive with `accounts`; an empty list is allowed so `/keyrouter add` can fill it later. |
-| `accounts` | `[]` | OAuth logins for this pool. Mutually exclusive with `keys`. |
-| `match` | — | Deprecated and ignored: rotation is keyed by provider id, not by URL. |
-| `strategy` | `"failover"` | Which healthy entry serves each turn — see [Strategies](#strategies). |
-| `takeoverOAuth` | `false` | `keys` pool only: inject pooled keys even when pi already holds a stored OAuth login, which a runtime key would otherwise shadow. |
-| `rotateOnQuota` | `true` | `accounts` pool only: rotate on account-level quota or billing errors. Ignored for `keys` pools. |
-| `rotationTriggers` | — | Extra error patterns that make this pool rotate — see [Provider-specific triggers](#provider-specific-triggers). |
-| `identityPath` | — | Where an account's identity lives inside a credential — see [oauth.md](oauth.md#attributing-a-refreshed-credential). |
-| `sweepRefresh` | `false` | `accounts` pool only: refresh idle accounts at session start — see [oauth.md](oauth.md#2-rotating-between-several-oauth-logins-accounts-pools). |
-| `leases` | `true` | Coordinate with other pi processes by claiming one entry per process — entry leases only; the shared quota cache stays active. See [Leases](#leases--one-credential-per-concurrent-worker). |
-| `active` | — | Written by keyrouter: the entry the last session ended on. Leave it out. |
-| `quota` | — | Where this provider's usage numbers live — see [quota.md](quota.md). |
+| `name` | — | Provider id as pi knows it: a built-in (`fireworks`, `openai`, `openai-codex`, `anthropic`, `google`), a `models.json` id, or another extension's id (e.g. `river`, `neuralwatt`). Matched case-insensitively. **Required.** |
+| `keys` | `[]` | API keys `{ name, value }`. Mutually exclusive with `accounts`; an empty list is allowed so the TUI or `/keygate add` can fill it. |
+| `accounts` | `[]` | OAuth logins `{ name, credential }`. Mutually exclusive with `keys`. |
+| `triggers` | inherit global | Per-provider trigger overrides: `quota`, `rateLimit`, `authError`, `refreshFailed` (booleans). Merged over top-level `triggers`; omit a key to inherit. |
+| `takeoverOAuth` | `false` | `keys` pool only: inject pooled keys even when pi holds a stored OAuth login for that provider. |
+| `rotateOnQuota` | — | Legacy alias for `triggers.quota` (boolean). Prefer `triggers`. |
+| `rotationTriggers` | — | Extra error regex patterns per reason — see [Custom triggers](#custom-triggers). |
+| `strategy` | `"failover"` | Turn-boundary selection strategy — see [Strategies](#strategies). |
+| `identityPath` | — | Where an OAuth account's identity lives inside a credential — see [oauth.md](oauth.md#attributing-a-refreshed-credential). |
+| `leases` | top-level `leases` (`true`) | Cross-process entry leases for this provider. |
+| `quota` | — | Optional quota sources and display rules — see [quota.md](quota.md). Zero cost when absent. |
 
-Top level: `providers` (required), plus `maxRetries` (`3`), `cooldownMs` (`60000`),
-`overloadedCooldownMs` (`30000`), `notifications` (`"all"`) and the optional `$schema`.
+Top-level fields:
 
-## The config file
+| Field | Default | Meaning |
+|---|---|---|
+| `providers` | required | Array of provider pools. |
+| `triggers` | `{ quota: true, rateLimit: false, authError: true, refreshFailed: true }` | Global trigger defaults. |
+| `maxRetries` | `3` | Maximum continuations keygate may request per provider during one turn. |
+| `cooldownMs` | `60000` | Cooldown for temporary rate-limit / auth / OAuth quota failures. |
+| `overloadedCooldownMs` | `30000` | Provider-wide pause on `529` / overloaded responses (no key change). |
+| `leases` | `true` | Global default for cross-process entry leases. |
+| `notifications` | `"all"` | `"all"`, `"quiet"`, or `"silent"` — see [commands.md](commands.md#notifications). |
 
-An annotated config with every provider option is in the [README](../README.md#configuration).
+## Runtime state (`pi-keygate-state.json`)
 
-## Rotation rules
+```json
+{
+  "version": 1,
+  "providers": {
+    "fireworks": {
+      "active": "key-2",
+      "exhausted": {
+        "key-1": { "at": 1766670000000, "reason": "402 credits depleted", "status": 402 }
+      }
+    }
+  }
+}
+```
 
-The classification is deliberate, because pi only *retries* some failures.
+- Keyed by canonical provider id and entry **name** (not array position), so reordering/removing keys
+  never misaligns state.
+- `active` records the last active entry name so the next session resumes there (falling forward to
+  the next available entry if it is unavailable).
+- `exhausted` is used for **API-key pools** on credit/quota failure. Depleted keys stay skipped
+  across restarts until `/keygate enable <provider> [name|--all]` or the TUI's
+  `[r] Re-enable exhausted`.
+- Replacing a key's value under the same name clears its `exhausted` record automatically.
+- **OAuth account pools** use temporary cooldowns for quota/window limits (subscription windows
+  reset) and do not use persistent exhaustion by default.
+- `/keygate reset` clears active pointers and pauses routing, but preserves `exhausted` records.
+- Missing state starts fresh; corrupt state warns once and operates in memory without overwriting.
+- Hot-path rotations/exhaustion write only this tiny state file — never `pi-keygate.json`.
 
-| Signal | Detected from | `keys` pool | `accounts` pool |
-|---|---|---|---|
-| `429` / "rate limit" / "too many requests" | assistant error message | cooldown, **rotate** | cooldown, **rotate** |
-| `401` / `403` / "unauthorized" / "forbidden" | assistant error message | cooldown, **rotate** | cooldown, **rotate** |
-| "quota exceeded" / "insufficient_quota" / billing | assistant error message | **ignored** | **rotate** (if `rotateOnQuota`) |
-| "OAuth refresh failed" / `invalid_grant` | assistant error message | n/a | cooldown, **rotate** |
-| `529` / "overloaded" | assistant error message | provider-wide cooldown, **no rotation** | same |
-| `500` / `502` / `503` | assistant error message | **ignored** — pi retries the same key | same |
-| any 2xx | `after_provider_response` | entry marked ok, its cooldown cleared |
-| provider-specific `rotationTriggers` | assistant error message | cooldown, **rotate** | cooldown, **rotate** |
+## Triggers and classification
 
-The differing quota row is the point: an API key for an account that has hit its limit cannot help,
-whereas a different OAuth account is a different subscription — so the same error wording
-**rotates** one pool kind and is **ignored** by the other.
+Every classification is gated by the effective trigger policy (`resolveTriggers(global, provider)`).
+If a trigger is off, the failure is treated as `ignore` (no rotation, no exhaustion, no cooldown):
 
-Two consequences of pi's retry policy worth knowing:
+| Trigger | Default | Failure classes |
+|---|---|---|
+| `quota` | **ON** | Credit/balance/subscription exhaustion (`402` billing, `insufficient_quota`, `credit_balance_exhausted`, ChatGPT usage-limit codes, etc.). On `keys` pools: mark persistently exhausted and rotate. On `accounts` pools: cooldown and rotate. |
+| `rateLimit` | **OFF** | HTTP `429` / rate-limit / too-many-requests errors. Never permanently exhausts an API key. |
+| `authError` | **ON** | `401`/`403` / invalid API key / forbidden. |
+| `refreshFailed` | **ON** | OAuth refresh failures (`OAuth refresh failed`, `invalid_grant`, token refresh errors), OAuth pools only. |
 
-- **401/403 and quota errors are not in pi's retryable set.** pi stops immediately. To keep
-  rotation useful for those, keyrouter uses `agent_before_settle` — pi's actionable boundary that
-  may add exactly one more request — and appends a hidden message so the continuation is valid.
-  The extra request then runs with the rotated key or account. Capped at `maxRetries` per provider
-  until that provider succeeds again, so an all-bad pool cannot loop. (429 *is* retryable, so that
-  leg needs no continuation.)
-- **Failed requests are not visible to `after_provider_response`.** The OpenAI SDK throws on non-2xx,
-  so pi's response hook never fires. That is why errors are read from `message_end`.
+Additional rules:
 
-## Provider-specific triggers
+| Signal | Behavior |
+|---|---|
+| `529` / overloaded | Provider-wide cooldown (`overloadedCooldownMs`), **no rotation** and no failure count. |
+| `500` / `502` / `503` generic server error | Ignored by keygate; pi retries the same credential. (Adapters classify `503` for `river`/`neuralwatt`/`fireworks` as rate-limited, gated by `rateLimit`.) |
+| Any 2xx | Active entry marked ok, cooldown cleared. |
+| Custom `rotationTriggers` | If matched, rotate with that reason even when the generic rules would ignore. |
 
-Use `rotationTriggers` on a provider to extend keyrouter's built-in failure rules. Each key is an
-existing rotation reason (`rate-limited`, `unauthorized`, or `quota`) mapped to an array of regular
-expressions. Patterns are matched case-insensitively against the full assistant error message.
+Because "credit exhaustion" is ON by default and "rate limits" are OFF by default, a funded API key
+hitting a routine 429 is never permanently killed by default. Enable `rateLimit: true` globally or
+per provider when you want 429 failover (common for OAuth subscription pools).
+
+### Built-in provider adapters
+
+`adapters.ts` consults five pure adapters before the generic fallback:
+
+1. **`river`** (`pi-river` v0.3.1): `allowKeysOverStoredOAuth: true` (a `/login river` stores an API
+   key in a pseudo-OAuth blob, which must not block key pooling). `402` → quota; `429`/`503` →
+   rate-limited; `401`/`403` → unauthorized.
+2. **`neuralwatt`** (`@aliou/pi-neuralwatt` v0.22.4): `402` + `economic_hold_exceeded`,
+   `X-Economic-Hold-Exceeded: true`, `reserved by in-flight requests`, or scoped session/request
+   allowance caps (`Session allowance exhausted`, `exceeds request allowance`) → **ignore** (temporary
+   hold, not key death). Other `402` balance depletion (`credit_balance_exhausted`, `Insufficient
+   budget`, `API key allowance reached`, `payment required`) → quota. `429` (even with
+   `concurrent_budget_exceeded` or `quota` text) / `503` → rate-limited; `401`/`403` → unauthorized.
+   `X-Allowance-Remaining-USD` works as a free header quota signal.
+3. **`fireworks`** (built-in): `402` → quota; `412` + `/Account (?:\S+ )?is suspended/i` → quota;
+   other `412` (e.g. LoRA load failure) → ignore; `429` (even with `quota_exceeded` / `insufficient
+   credits`) / `503` → rate-limited; `401`/`403` → unauthorized.
+4. **`openai-codex`** (built-in, OAuth-only): `429` matching `usage_limit_reached`,
+   `spend_limit_reached`, `usage_not_included`, `credit_balance_exhausted`,
+   `organization_usage_limit_exceeded`, or `"You have hit your ChatGPT usage limit"` → quota,
+   honoring `resets_at` / `"Try again in ~N min"` for cooldown. Generic `429` → rate-limited;
+   refresh errors → refresh-failed. `accountId` is preserved through credential store modify/write-back.
+5. **`openai`** (built-in, dual-auth): `429` with `subscription_sharing_usage_limit_exceeded` or
+   `subscription_sharing_workplace_individual_usage_limit_exceeded` → quota on accounts pools.
+   `429` with `insufficient_quota` / `"You exceeded your current quota"` → quota (persistent on keys
+   pools). Generic `429` (`rate_limit_exceeded`) → rate-limited. `401`/`403` → unauthorized;
+   `OpenAI OAuth token request failed` → refresh-failed. On an `accounts` pool keygate clears any
+   stale runtime API-key overlay and preserves `clientId` / `scopes` across install/capture/write-back.
+
+Generic fallback for all other providers: `OVERLOADED_RE` → overload; OAuth refresh failure →
+refresh-failed; strict billing depletion (`402`, `insufficient_quota`, `insufficient_credits`,
+`credit_balance_exhausted`, `available balance`, `out of budget`, `insufficient budget`,
+`payment required`, `billing`) → quota; broad `quota exceeded`/`usage limit` on OAuth pools → quota,
+but on API-key `429` → rate-limited; `429`/rate-limit/too-many-requests → rate-limited;
+`401`/`403`/unauthorized/forbidden/invalid_api_key → unauthorized.
+
+> **River cold-start catalog note:** a pool-only River setup with no seed key in `auth.json` or
+> `RIVER_API_KEY` may need one seed key for `pi-river`'s initial cold-start `/v1/models` catalog load.
+> Once the catalog is loaded, pooled keys serve requests normally.
+
+### Pi retry interaction
+
+- `429` and `5xx` are retryable by pi itself, so rate-limit rotation needs no settle continuation.
+- `401`/`403` and billing/quota errors are **not** retryable by pi. For those, keygate uses
+  `agent_before_settle` (`pi-keygate.retry` fallback if a valid context edit cannot be produced) to
+  ask for one more request with the rotated credential. Continuations are capped at `maxRetries`.
+- Failed requests never reach `after_provider_response` (the SDK throws), so errors are read from
+  `message_end`; successful 2xx responses are used for header quota + clearing cooldowns.
+
+## Custom triggers
+
+`rotationTriggers` extends the built-in rules. Keys are existing rotation reasons
+(`rate-limited`, `unauthorized`, `quota`) mapped to arrays of case-insensitive regex strings matched
+against the assistant error message.
 
 ```jsonc
 {
@@ -82,7 +168,7 @@ expressions. Patterns are matched case-insensitively against the full assistant 
     "name": "my-provider",
     "keys": [
       { "name": "primary", "value": "$MY_PROVIDER_KEY" },
-      { "name": "backup",  "value": "$MY_PROVIDER_KEY_BACKUP" }
+      { "name": "backup",  "value": "$MY_PROVIDER_KEY_2" }
     ],
     "rotationTriggers": {
       "quota": ["insufficient_credits", "Insufficient balance"]
@@ -91,117 +177,74 @@ expressions. Patterns are matched case-insensitively against the full assistant 
 }
 ```
 
-A custom trigger is explicit opt-in, so it rotates a `keys` pool even when the built-in quota
-rules would ignore the error. Use that only when another key in the pool can succeed after the
-first one fails. An invalid regular expression is ignored with a warning; the rest of the pool keeps
-working.
+Invalid regexes or unknown reasons are ignored with warnings, and the rest of the pool keeps
+working. A custom match overrides a generic `ignore`, so use it only when another entry can succeed.
 
 ## Strategies
 
-By default a pool is a **failover** pool: keyrouter stays on the current entry until it fails,
-and only an error moves the pool on. Set `strategy` per provider to change *which entry serves each
-turn* — rotation on failure is unaffected and still applies on top of every strategy. It can
-also be changed live with `/keyrouter strategy` (see [commands.md](commands.md)).
+Set `strategy` per provider; change it live with `/keygate strategy` or the TUI. Failure rotation is
+independent of strategy and still applies.
 
 | `strategy` | Behavior |
 |---|---|
-| `"failover"` (default) | Stay on the current entry until it fails. The original behavior. |
-| `"round-robin"` | Advance to the next entry at every turn boundary. Spreads load across the pool, and keeps every OAuth account exercised — and therefore refreshed through the normal capture machinery. |
-| `"stalest-first"` | Serve the turn with the available account whose token expires soonest: the account most in need of a refresh gets picked first. Under steady traffic it degenerates to round-robin. `accounts` pools only — on a `keys` pool it warns and behaves as `"round-robin"`. |
-| `"random"` | A uniformly random available entry other than the current one, for when a fixed rotation pattern is unwanted. |
-| `"quota-first"` | Serve the entry whose quota is most urgent to spend: the window that resets soonest, or the largest balance. Needs a `quota` block — without one it warns and behaves as `"round-robin"`, as it does while it has no reading to order by. It reads each entry once while it has no reading, so the ordering has numbers to compare, and only the entry in effect after that, so a non-active entry's number ages until something promotes it. See [quota.md](quota.md). |
+| `"failover"` (default) | Stay on current entry until it fails. |
+| `"round-robin"` | Advance to the next available entry at each turn boundary; keeps OAuth accounts exercised/refreshed. |
+| `"stalest-first"` | Serve the available account whose OAuth token expires soonest. `accounts` pools only; on `keys` warns and behaves as `round-robin`. |
+| `"random"` | Uniformly random available entry other than current. |
+| `"quota-first"` | Serve the entry whose primary quota is most urgent to spend: soonest-resetting window, then fuller window, then largest balance. Needs a `quota` block; initializes with one probe per entry, then refreshes only the active entry. |
 
-These rules hold for every strategy:
+Rules that hold for every strategy:
 
-- **Advancement happens only at turn boundaries, never mid-turn.** A turn is one logical unit of
-  work, so every request in it goes out on the entry that was installed when the turn started.
-- **Only the provider in effect advances.** At a turn boundary only the pool serving the current
-  model is considered; inactive pools stay put instead of rotating and rewriting `active` every
-  turn. When a virtual/router model is selected, the single physical provider observed serving
-  that model is treated as in effect once a response has named it. Its first turn runs unmanaged,
-  and a router seen serving more than one physical provider is ambiguous — no pool is treated as
-  in effect for it, so nothing is advanced, probed or attributed by guesswork. Per-response header
-  capture and success/busy bookkeeping stay with non-virtual selected providers only.
-- **A manual pin suspends the strategy.** `/keyrouter account <provider> [name|index]` pins the
-  chosen entry until a rotatable failure, reload, reset, another manual pick or a new session;
-  strategy picks leave a pinned pool alone.
-- **Cooldowns still bind.** A strategy spreads load; it never selects an entry that is known to be
-  bad. And failure rotation wins: while a rotated-in replacement is still waiting for its retry
-  turn, the strategy does not move away from it.
-
-Strategy advancement is silent by design — the pool is doing what you asked, not reporting an
-event. It is visible in the trace (`PI_KEYROUTER_TRACE`), e.g.
-`advance cline home -> work (round-robin)`.
+- **Turn boundaries only.** No mid-turn swaps; all requests in a turn use the entry installed at
+  turn start.
+- **Only the provider in effect advances.** Inactive pools stay put. For virtual/router models, the
+  single physical provider observed serving that model is resolved after a response names it; the
+  first turn is unmanaged and a router seen using multiple physical providers is ambiguous (no
+  attribution/probing/advancement). Per-response header capture and success/busy bookkeeping stay
+  with non-virtual selected providers only.
+- **Manual pins suspend the strategy.** `/keygate account <provider> [name|index]` pins the entry
+  until a rotatable failure, another manual pick, reload/add/remove, reset, or a new session.
+- **Benches still bind and wins:** a strategy never selects a cooled, overloaded, leased (unless all
+  are leased), quota-exhausted, or persistently exhausted entry; failure rotation wins over strategy
+  while a rotated-in replacement awaits its retry turn.
+- **Strategy advancement respects notifications:** swap notices appear at `notifications: "all"`
+  (routine), hidden in `quiet`/`silent`. Trace records `advance <provider> <from> -> <to> (<strategy>)`.
 
 ## Leases — one credential per concurrent worker
 
-A pool is shared by every pi process on the machine: a subagent, a second window, a `pi` running in
-another directory. Left alone they all install the same first entry and then hit the same 429 at
-the same time. A **lease** is the coordination: an exclusive claim on one entry of a pool.
+A pool can be shared by concurrent pi processes on the machine. A **lease** is an exclusive claim on
+one entry, stored as a file under `~/.pi/agent/extensions/.pi-keygate-leases/` created with
+exclusive create (`wx`). Claims are keyed by **entry name** (percent-encoded safely), not position,
+so reordering/removing entries never detaches a claim from its credential. A claim is released when
+the entry is replaced, pools are reset/reloaded, or at shutdown; a dead owner's claim is stale and
+taken over. In-process requests also hold the entry busy for the duration of the request.
 
-The claim is a file under `~/.pi/agent/extensions/.pi-keyrouter-leases/`, created with an exclusive create, so the
-filesystem — not a lock protocol — decides the winner. The claim is taken on the **entry**, not on
-its position in the pool, so removing or reordering entries cannot detach it from the credential it
-was taken for. The first process to install an entry holds the claim; another process sees it and
-picks a different entry. The claim is released when the entry is replaced, when the pools are handed
-back (`reset`, `reload`), and at shutdown. A claim whose owner process is gone is stale and is taken
-over.
+A lease is a **preference, never a lock**: if every entry is leased, an available one is reused
+rather than failing. `/keygate status` shows lease ownership. A manual `/keygate account` pin
+overrides leases.
 
-Within one process, a request holds its entry for the duration of that request, so a rotation never
-walks onto a credential that is already serving one. A lease is a **preference, never a lock**: when
-every entry is leased, the busy one is reused rather than leaving the request with no credential at
-all.
+**OAuth pools do not use entry leases**: pi's auth store has exactly one credential per provider id
+for all processes, so there is no per-account slot to lease. OAuth accounts coordinate across
+processes only through Pi's own credential store lock/refresh handling.
 
-`/keyrouter status` shows who holds each entry:
+**Disabling leases:** set `"leases": false` globally or per provider. That provider neither reads
+nor writes entry leases. The shared quota cache in the same directory is independent and still
+works when leases are off.
 
-```
-tokenharbor (keys, active: primary, installed: yes, source: runtime)
-  → primary  uses=4 fails=0 status=ok lease=this-session
-    backup   uses=2 fails=0 status=ok lease=pid 48213
-    spare    uses=0 fails=0 status=ok
-```
+## Compatibility and safety
 
-A manual `/keyrouter account` pin overrides the lease: you asked for that credential explicitly,
-so the pool installs it even when another process holds the claim.
-
-**OAuth pools do not use entry leases.** pi's credential store holds exactly one credential per provider
-id — `~/.pi/agent/auth.json` is `{ [providerId]: credential }` — and every process reads the same
-file, so two processes cannot hold two different accounts for one provider: there is no slot to
-lease. Spreading OAuth accounts across concurrent processes needs a distinct provider id per
-account, which is the architecture keyrouter deliberately does not use (it never registers
-providers). Run those processes against different provider ids, or give them separate agent homes,
-when they need different accounts.
-
-An OAuth pool does take the provider-wide **sweep claim** while it refreshes idle accounts, so two
-sessions never exchange the same rotating refresh token.
-
-**Disabling leases per provider.** Add `"leases": false` to a provider entry. That provider then
-neither reads nor writes lease files: it does not claim an entry, it does not skip an entry another
-process has claimed, and its OAuth sweep skips the sweep claim. Use it when several processes must
-deliberately share the same credential (the lease would otherwise spread them off it), or when the
-lease directory is not writable. The trade-off is exactly what the lease prevents: concurrent
-processes can pile onto one credential and hit the same rate limit together.
-
-The shared quota cache in the same folder is not a lease: `leases: false` still reads and writes
-`*.quota-cache.json` readings, so pools with entry leases off can still share quota numbers.
-
-## Compatibility
-
-Versions before 0.80.8 of pi exposed `ModelRegistry.authStorage`. pi 1.0.0 removed it: the
-`ModelRegistry` given to extensions is a read-oriented facade over the internal `ModelRuntime`, and
-its credential writers (`setRuntimeApiKey`, `login`, …) are not part of that facade.
-
-Two internals are reached through that facade, each behind its own capability check and each
-verified against pi 1.0.0's shipped bundle:
-
-1. **The runtime overlay** (`runtime`, for `keys` pools), once the facade's `runtime` field — a
-   plain property that survives bundling. It also awaits the now-async setters, where 0.78.x was
-   synchronous.
-2. **The credential store** (`runtime.credentials`, for `accounts` pools), whose `modify()` writes
-   through pi's own `AuthStorage` so the file lock, the shared `readState` cache and the revision
-   counter all stay coherent. Writing `auth.json` directly would risk clobbering a concurrent
-   `/login`.
-
-If a future pi hides either one, that pool kind reports once and stays inert — **`keys` pools and
-`accounts` pools degrade independently**, so neither can take the other down. `test/verify-runtime-credentials.mjs`
-is the executable record of the behaviour both depend on; run it first when bumping pi.
+- **Pi v1.11.0 compatibility:** capability-checks `ModelRegistry.runtime`,
+  `ModelRuntime.setRuntimeApiKey` / `removeRuntimeApiKey`, and `runtime.credentials.{read,modify}`.
+  If a future pi build hides these internals, the affected pool kind reports once and degrades inert
+  (keys and accounts degrade independently). Overlay detection uses
+  `getProviderAuthStatus().source === "runtime"` or `runtime.credentials.hasRuntimeApiKey()` — never
+  `getAuth().source === "runtime"`.
+- **Byte-for-byte native requests:** no `globalThis.fetch` wrapper, no duplicate provider
+  registration, no URL/header/body/prompt mutation.
+- **Secret safety:** logs/notifications/traces use entry names and masked keys (`••••last4`), never
+  raw secrets. Config/state writes are atomic (`<path>.<pid>.tmp` mode `0600` + rename) under a
+  cross-process lock; corrupt files are never overwritten.
+- **Removed upstream features:** legacy config migration, the deprecated `match` field, the
+  unfinished `sweepRefresh` / sweep-lease subsystem, and maintainer sync-watch tooling are gone.
+- `test/verify-runtime-credentials.mjs` is the executable probe for the pi runtime APIs both pool
+  kinds depend on; run it when bumping pi.

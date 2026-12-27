@@ -36,14 +36,12 @@ const check = (label, condition, detail) => {
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 const previousConfig = process.env.PI_KEYGATE_CONFIG;
-const previousLegacyConfig = process.env.PI_KEYROUTER_CONFIG;
 const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 const root = mkdtempSync(join(tmpdir(), "kg-unit-config-"));
 const agentDir = join(root, "agent");
 const lockAgentDir = join(root, "lock-agent");
 
 try {
-	delete process.env.PI_KEYROUTER_CONFIG;
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 
 	// -----------------------------------------------------------------------
@@ -556,8 +554,6 @@ try {
 } finally {
 	if (previousConfig === undefined) delete process.env.PI_KEYGATE_CONFIG;
 	else process.env.PI_KEYGATE_CONFIG = previousConfig;
-	if (previousLegacyConfig === undefined) delete process.env.PI_KEYROUTER_CONFIG;
-	else process.env.PI_KEYROUTER_CONFIG = previousLegacyConfig;
 	if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 	else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
 	rmSync(root, { recursive: true, force: true });

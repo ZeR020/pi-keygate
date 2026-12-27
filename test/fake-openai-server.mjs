@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 // =============================================================================
 // fake-openai-server.mjs — scriptable OpenAI-compatible endpoint for testing
-// pi-keyrouter / cx-providers behavior offline.
+// pi-keygate / cx-providers behavior offline.
 // =============================================================================
 //
 // Implements `POST /v1/chat/completions` (SSE streaming, like pi always uses)
 // and lets you *plan* exactly what each request should do: status code, error
 // body shape, latency, dropped stream, etc. Every request is logged together
 // with the `Authorization` header it arrived with, which is how you verify that
-// keyrouter actually swapped keys between retries.
+// keygate actually swapped keys between retries.
 //
 //   node fake-openai-server.mjs [--port 8787] [--host 127.0.0.1] [--quiet]
 //   node fake-openai-server.mjs --selftest        # exercise own plan engine
@@ -25,7 +25,7 @@
 //                  "cacheRead": 0, "cacheWrite": 0 },
 //                  "contextWindow": 128000, "maxTokens": 1024 }]
 //   }
-// and in ~/.pi/keyrouter.json:
+// and in ~/.pi/keygate.json:
 //   { "providers": [{ "name": "krtest",
 //       "keys": [{ "name": "A", "value": "sk-a" }, { "name": "B", "value": "sk-b" }] }] }
 //
@@ -37,7 +37,7 @@
 // POST   /__admin/reset       -> clears log + plan
 // POST   /__admin/plan        -> install a plan (see below)
 // GET    /__admin/log         -> request log only
-// GET    /__quota/usage       -> the keyrouter quota-probe target (see below)
+// GET    /__quota/usage       -> the keygate quota-probe target (see below)
 //
 // Plan shape (every field optional):
 // {
@@ -65,14 +65,14 @@
 //     "badJson": false, "text": "pong", "headers": { "x-test": "1" } }
 //
 // `headers` is merged into that step's response, SUCCESS included: that is how a
-// case feeds keyrouter's `from: ["headers"]` source the rate-limit headers a
+// case feeds keygate's `from: ["headers"]` source the rate-limit headers a
 // real provider returns on a 200. `usage` scripts the quota-probe target
 // `GET /__quota/usage`; it is logged (with its path) like every other request,
 // so a case can count probe hits without trusting the extension's own traces.
 // `usage.byKey` overrides it per ENTRY, which is the only way two entries of one
 // pool can report different READINGS (a provider answers one URL for every key).
 //
-// Presets cover what pi-keyrouter classifies differently:
+// Presets cover what pi-keygate classifies differently:
 //   429 rate_limit / 401 invalid_api_key / 403 bad auth / 402 insufficient_quota
 //   (NON-rotatable AND non-retryable in pi) / 529 overloaded_error / 500 / 503
 //   418 teapot (rotatable? no: unmatched -> ignored) / "hang" / "closeEarly"
@@ -81,10 +81,10 @@
 // WHAT pi DOES WITH EACH OF THESE (verified against pi 1.0.0 sources)
 // ---------------------------------------------------------------------------
 // * Non-2xx: the openai SDK throws, so pi's `onResponse` hook never runs and
-//   `after_provider_response` does NOT fire. keyrouter must therefore not rely
+//   `after_provider_response` does NOT fire. keygate must therefore not rely
 //   on it for failures — only for clearing cooldowns on success.
 // * errorMessage seen by `message_end` contains the status number and the JSON
-//   body, so keyrouter's regexes match on `"429"`, `rate.?limit`, `"40[13]"`.
+//   body, so keygate's regexes match on `"429"`, `rate.?limit`, `"40[13]"`.
 // * pi retries only when `isRetryableAssistantError()` matches AND the text is
 //   not quota/billing. "insufficient_quota"/"quota exceeded" => pi gives up.
 
@@ -151,12 +151,20 @@ function normalizeStep(step) {
 	if (typeof step === "number") return { ...(PRESETS[step] ?? { status: step, message: `status ${step}` }) };
 	if (typeof step === "string") {
 		// Exact case first (camelCase shorthands like `badJson`), then lowercased.
+		const alias = SHELL[step] ?? SHELL[step.toLowerCase()];
 		const preset =
-			SHELL[step] ??
-			SHELL[step.toLowerCase()] ??
+			alias ??
 			(/^\d{3}$/.test(step) ? PRESETS[step] ?? { status: Number(step) } : undefined);
 		if (!preset) throw new Error(`unknown step shorthand "${step}"`);
-		return { ...preset };
+		// Merge the canonical PRESETS metadata (type/code/message/retryAfter) so a
+		// shorthand like "error" behaves exactly like the numeric preset 429.
+		const base =
+			typeof preset.status === "number"
+				? { ...(PRESETS[preset.status] ?? {}), ...preset }
+				: { ...preset };
+		if (typeof base.status !== "number") base.status = 200;
+		if (base.attempts === undefined) base.attempts = 1;
+		return base;
 	}
 	if (typeof step !== "object") throw new Error(`step must be number, string, or object`);
 	const base = typeof step.status === "number" ? { ...(PRESETS[step.status] ?? {}), ...step } : { ...step };
@@ -227,9 +235,10 @@ const state = {
 	installedAt: Date.now(),
 };
 
-/** Steps come from sequence (with attempts expansion), else byKey, else default. */
+/** byKey wins outright; otherwise sequence (with attempts), else default. */
 function stepFor(bearer) {
 	const byKey = state.plan.byKey[bearer];
+	if (byKey) return byKey;
 	const seq = state.plan.sequence;
 	if (seq.length > 0) {
 		const expanded = [];
@@ -237,15 +246,13 @@ function stepFor(bearer) {
 		if (state.cursor < expanded.length) {
 			const step = expanded[state.cursor];
 			state.cursor += 1;
-			// byKey still wins on the status so you can pin a key's fate.
-			return byKey ? { ...step, ...byKey } : step;
+			return step;
 		}
 		if (state.plan.repeatLast) {
 			const last = expanded[expanded.length - 1];
-			if (last) return byKey ? { ...last, ...byKey } : last;
+			if (last) return last;
 		}
 	}
-	if (byKey) return byKey;
 	return state.plan.default;
 }
 
@@ -328,9 +335,10 @@ async function readBody(req) {
 
 function record(entry) {
 	state.requests += 1;
-	state.log.push({ n: state.requests, at: new Date().toISOString(), ...entry });
+	const n = state.requests;
+	state.log.push({ n, at: new Date().toISOString(), ...entry });
 	if (state.log.length > 500) state.log.shift();
-	return entry.n;
+	return n;
 }
 
 const HOST_DEFAULT = "127.0.0.1";
@@ -387,7 +395,7 @@ const server = createServer(async (req, res) => {
 	}
 
 	// ---------------- quota probe target ----------------
-	// A keyrouter `from: ["endpoint"]` block points its `endpoint.url` here. It is
+	// A keygate `from: ["endpoint"]` block points its `endpoint.url` here. It is
 	// logged with its path so a case can count hits independently of the traces the
 	// extension writes. `usage.body` is the whole response document; the default is
 	// a valid one so a case only has to script what it cares about, and
@@ -522,8 +530,51 @@ if (opt.selftest) {
 		console.log(`${pass ? "PASS" : "FAIL"}  plan=${JSON.stringify(t.plan)}  got=${got}  want=${t.want}`);
 	}
 	if (!failures) console.log("selftest: all plan cases pass");
+	// String shorthands must carry the full preset metadata, not just the status.
+	{
+		const errorStep = normalizePlan({ sequence: ["error"] }).sequence[0];
+		const quotaStep = normalizePlan({ sequence: ["quota"] }).sequence[0];
+		const pass =
+			errorStep?.code === "rate_limit_exceeded" &&
+			errorStep?.type === "rate_limit_error" &&
+			errorStep?.retryAfter === 1 &&
+			quotaStep?.code === "insufficient_quota" &&
+			quotaStep?.type === "insufficient_quota";
+		if (!pass) failures += 1;
+		console.log(
+			`${pass ? "PASS" : "FAIL"}  shorthand metadata  got=${JSON.stringify({ errorStep, quotaStep })}`,
+		);
+	}
+	// byKey overrides sequence without bleeding or consuming sequence steps.
+	{
+		state.plan = normalizePlan({
+			sequence: [{ status: 500, message: "from sequence" }],
+			byKey: { "sk-a": "ok" },
+			default: "error",
+		});
+		state.cursor = 0;
+		const pinned = stepFor("sk-a");
+		const sequenceStep = stepFor("sk-b");
+		const pass =
+			pinned.status === 200 &&
+			pinned.message === undefined &&
+			sequenceStep.status === 500 &&
+			sequenceStep.message === "from sequence" &&
+			state.cursor === 1;
+		if (!pass) failures += 1;
+		console.log(`${pass ? "PASS" : "FAIL"}  byKey overrides without merge bleed`);
+	}
+	// record() returns the request number it just assigned.
+	{
+		state.requests = 0;
+		state.log = [];
+		const n = record({ path: "/selftest" });
+		const pass = n === 1 && state.log.length === 1 && state.log[0].n === 1;
+		if (!pass) failures += 1;
+		console.log(`${pass ? "PASS" : "FAIL"}  record() returns state.requests (got ${n})`);
+	}
 	// `usage.byKey`: the quota probe is per entry, so a case can give two pool entries
-	// two different READINGS — what `/keyrouter quota` has to sort by.
+	// two different READINGS — what `/keygate quota` has to sort by.
 	{
 		const plan = normalizePlan({ usage: { body: { used_pct: 10 }, byKey: { "sk-b": { body: { used_pct: 90 } } } } });
 		const got = ["sk-a", "sk-b"].map((key) => usageFor(plan, key).body?.used_pct);

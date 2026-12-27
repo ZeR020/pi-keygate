@@ -1,9 +1,45 @@
 # Quota provider recipes
 
-_See the [README](../README.md) for what pi-keyrouter is and how to install it._
+_See the [README](../README.md) for what pi-keygate is and how to install it._
 
 Worked `quota` configurations, one per provider, with the trap each one hides. The field reference
 and the cost model are in [quota.md](quota.md).
+
+## Built-in provider adapters
+
+`pi-keygate` ships five source-verified error adapters before the generic classifier (details in
+[configuration.md](configuration.md#built-in-provider-adapters)):
+
+| Provider | Notable behavior |
+|---|---|
+| `river` | Allows keys over stored pseudo-OAuth; `402` quota; `429`/`503` rate-limited; `401`/`403` unauthorized. |
+| `neuralwatt` | Distinguishes `402` `economic_hold_exceeded`/scoped allowance (ignore) from real balance depletion (quota); `429` even with `concurrent_budget_exceeded` is rate-limited; free `X-Allowance-Remaining-USD` header. |
+| `fireworks` | `402` and `412` `Account … is suspended` → quota; other `412` ignored; `429`/`503` rate-limited (never permanent credit death). |
+| `openai-codex` | ChatGPT usage-limit `429` codes → quota with reset cooldown; generic `429` → rate-limited; preserves `accountId`. |
+| `openai` | ChatGPT subscription `429` limits → quota; `insufficient_quota` → quota; generic `429` → rate-limited; preserves `clientId`/`scopes` and clears stale API-key overlays on accounts pools. |
+
+> **River cold-start catalog note:** if you configure only a pooled `river` key with no key in
+> `auth.json` or `RIVER_API_KEY`, `pi-river`'s initial cold-start `/v1/models` catalog load may need
+> one seed key before pooled keys can serve requests.
+
+Neuralwatt also exposes a free balance header usable with a `from: ["headers"]` quota block:
+
+```jsonc
+{
+  "providers": [{
+    "name": "neuralwatt",
+    "keys": [{ "name": "main", "value": "$NEURALWATT_API_KEY" }],
+    "quota": {
+      "from": "headers",
+      "headers": { "allowanceUsd": "x-allowance-remaining-usd" },
+      "quotas": [
+        { "id": "allowance", "primary": true, "kind": "balance", "unit": "usd",
+          "remaining": "allowanceUsd" }
+      ]
+    }
+  }]
+}
+```
 
 ## tokenharbor — one request, two buckets
 
@@ -82,7 +118,7 @@ The subscription usage endpoint reports the same 5-hour and weekly windows the p
 ```
 
 `utilization` is a 0-100 percentage (`8.0` means 8% used), so `unit` is `percent` and there is no
-`scale`. Only OAuth logins can call this: a workspace API key gets 401 here, and the token keyrouter
+`scale`. Only OAuth logins can call this: a workspace API key gets 401 here, and the token keygate
 sends is the pool entry's own access token — for an account captured from Claude Code's login, the
 same token Claude Code keeps in `~/.claude/.credentials.json` under `claudeAiOauth.accessToken`. The
 `anthropic-beta` header above is required, not decoration: without it the endpoint answers 401
@@ -190,8 +226,8 @@ one and every reset countdown in the footer would be wrong.
 }
 ```
 
-DeepSeek sends its amounts as strings (`"110.00"`); keyrouter coerces numeric strings, so no
-transformation is needed. `kind: "balance"` tells keyrouter not to look for a reset at all: money
+DeepSeek sends its amounts as strings (`"110.00"`); keygate coerces numeric strings, so no
+transformation is needed. `kind: "balance"` tells keygate not to look for a reset at all: money
 that is spent is spent, and a countdown on it would be fiction.
 
 ## GitHub Copilot — an undocumented endpoint with required editor headers
@@ -265,4 +301,4 @@ release.
 `resetFormat: "duration"` says to add it to now; `auto` would work it out too, and the explicit form
 is there to make the intent readable. The token headers (`x-ratelimit-limit-tokens` and friends)
 read the same way, as a second bucket. This is the free source: the numbers arrive on responses
-keyrouter is already watching, so the pool gains a live quota bar without a single extra request.
+keygate is already watching, so the pool gains a live quota bar without a single extra request.

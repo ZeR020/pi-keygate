@@ -84,8 +84,8 @@ test/fixture/agent/auth.json
 test/fixture/agent/models.json
 test/fixture/agent/models-store.json
 test/fixture/agent/settings.json
-test/fixture/pi-home/keygate.json
-test/fixture/pi-home/keygate-state.json
+test/fixture/pi-home/pi-keygate.json
+test/fixture/pi-home/pi-keygate-state.json
 test/fixture/agent/extensions/.pi-keygate-leases/
 
 # ---------------------------------------------------------------------------

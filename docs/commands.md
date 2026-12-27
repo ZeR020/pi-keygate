@@ -1,134 +1,150 @@
 # Commands
 
-_See the [README](../README.md) for what pi-keyrouter is and how to install it._
+_See the [README](../README.md) for what pi-keygate is and how to install it._
 
 ```
-/keyrouter status [provider]    live pool state per provider (kind, active entry, install state, expiry)
-/keyrouter reload     re-read ~/.pi/agent/pi-keyrouter.json
-/keyrouter reset      hand providers back to pi's own credentials immediately
-/keyrouter account <provider> [name|index]    pin a specific key or account
-/keyrouter strategy <provider> [strategy]    show or set a pool's rotation strategy
-/keyrouter quota [provider] [--all]    each entry's quota reading; --all probes every entry now
-/keyrouter add <provider> [name]    add a key or an account to a pool, or update the named entry
-/keyrouter remove <provider> <name|index>    remove a key or an account from a pool
-/keyrouter notifications [all|quiet|silent]    show or set how much keyrouter notifies you
+/keygate                        open the interactive 3-tab TUI (or print help when headless)
+/keygate status [provider]      live pool state per provider (kind, active, install, usage, triggers)
+/keygate account <provider> [name|index]    pin/switch a specific key or account
+/keygate add <provider> [name]  add or update a key, or capture the current OAuth login
+/keygate import <provider> <filePath>   bulk-import API keys from a .txt file
+/keygate enable <provider> [name|--all] re-enable persistently exhausted keys
+/keygate remove <provider> <name|index> remove a key or account from a pool
+/keygate strategy <provider> [strategy] show or set a pool's rotation strategy
+/keygate triggers [provider] [key] [on|off|inherit] show or set triggers
+/keygate quota [provider] [--all]       quota readings; --all probes every entry now
+/keygate notifications [all|quiet|silent] show or set notification volume
+/keygate reset                  hand providers back to pi and pause routing
+/keygate reload                 re-read ~/.pi/agent/pi-keygate.json and resume routing
+/keygate help                   print this list
 ```
 
-`/keyrouter` on its own — or `/keyrouter --help` — prints this list with every command's syntax, so
-nothing has to be memorized or looked up.
+`/keygate --help` / `/keygate help` always print command syntax. `/keygate` alone opens the TUI
+when interactive (`ctx.mode === "tui"` and UI available) and falls back to help in headless runs.
 
-`reset` also clears each pool's saved `active` position, so the next session starts at the first
-entry rather than resuming onto the credential you just handed back.
+## Interactive TUI
 
-The completion menu fills the rest in: the subcommands first, then the configured pools after
-`status`, `quota`, `account`, `strategy`, `add` or `remove`, then that pool's entries for `account`,
-`remove` and `add` — an existing name is an update target — or the strategy values valid for that
-pool for `strategy`. After `notifications` it offers `all`, `quiet` and `silent`. Entry names
-are matched case-insensitively, and the pool's current `active` entry is labelled as such.
-Suggestions stop as soon as the command is complete, so `reload` never offers operands and `quota`
-offers a pool name only — `--all` is typed by hand.
+Bare `/keygate` opens the polished 3-tab TUI with `Tab` / `Shift+Tab` switching:
 
-`account` switches a pool to a specific credential, and works for either pool kind. It accepts an
-exact name, a case-insensitive name, or a 1-based index. With no name it reports the pool and the
-available choices:
+- **Pools** — list only existing pools plus providers logged in via `/login`; `[a] Add provider`
+  opens a searchable picker (or custom id). Selecting a pool shows masked entries with badges
+  (`active`, `pinned`, `live`, `cooldown`, `exhausted (reason)`), and supports switch/pin, add single
+  key / capture OAuth login, **bulk add keys** (multi-line paste box or `.txt` file import), re-enable
+  exhausted keys, and remove with confirmation.
+- **Triggers** — edit global defaults and per-provider `Inherit global` / `ON` / `OFF` overrides.
+- **Settings** — edit `maxRetries`, `cooldownMs`, `overloadedCooldownMs`, `notifications`, `leases`,
+  per-provider `strategy`, `takeoverOAuth`, and quota footer toggle.
 
-```
-/keyrouter account cline         → cline (oauth) — active: work
-                                   Choose one: /keyrouter account cline <work|home>
-/keyrouter account cline home    → cline now using account home. Pinned until a failure, reload, reset, another manual pick or a new session.
-/keyrouter account cline 1       → cline now using account work (pool default). Pinned until a failure, reload, reset, another manual pick or a new session.
-```
+Every action persists atomically to `~/.pi/agent/pi-keygate.json` (creating it with mode `0600` if
+missing) and applies live without `/reload`. Raw keys never leak in the rendered frame or notices.
 
-A pinned credential has its **cooldown cleared** — a manual pick is deliberate, so it must not be
-one the automatic picker would immediately skip — and any pending retry is dropped, and the entry's
-lease is taken even when the pinned entry is the one already in effect. The pin is **sticky**:
-strategy picks leave that pool alone, turn boundary or otherwise. A **rotatable failure** releases
-it — any 401/403/429, quota/billing, refresh failure, or custom trigger, even if the pool had no
-alternative entry to rotate to. It is also cleared by another manual pick, `/keyrouter reload`
-(including `/keyrouter add` and `/keyrouter remove`, which reload the pool), `/keyrouter reset`, or
-a new session. Installs go through exactly the same path as automatic rotation, including capturing
-pi's rotated blob before leaving the previous credential. The pin is also saved as the pool's
-`active`, so it survives a restart even though the sticky state itself does not.
+**Bulk key input** accepts `key` or `label=key` per line, trims blank lines and `#` comments, rejects
+keys shorter than 8 characters, deduplicates existing pool keys and duplicate input keys, and reports
+counts for added/duplicate/invalid rows. `.txt` file import uses the same parser.
 
-`strategy` shows or changes how a pool picks its next entry at a turn boundary. With no arguments
-it lists every pool; naming only the pool reports it; naming a pool and a value sets it:
+## Commands reference
+
+The completion menu fills subcommands, configured pool names, entry names (for `account`, `add`,
+`remove`, `enable`), trigger names/values, notification levels, strategies valid for the pool, and
+`--all` for `quota`/`enable`. Suggestions stop once the command is complete.
+
+### `account`
+
+Switches a pool to a specific credential for either pool kind. Accepts exact name, unique
+case-insensitive name, or 1-based index; an ambiguous case-insensitive match is refused with the
+candidate names. With no operand, lists choices:
 
 ```
-/keyrouter strategy                  → strategies
-                                         cline (oauth): stalest-first
-                                         tokenharbor (keys): round-robin
-                                       Set one: /keyrouter strategy <provider> <failover|round-robin|stalest-first|random|quota-first>
-/keyrouter strategy cline             → cline (oauth) — strategy: stalest-first
-                                       Choose one: /keyrouter strategy cline <failover|round-robin|stalest-first|random|quota-first>
-/keyrouter strategy cline random     → cline strategy: stalest-first -> random (applies from the next turn boundary).
+/keygate account cline         → cline (oauth) — active: work
+                                 Choose one: /keygate account cline <work|home>
+/keygate account cline home    → cline now using account home. Pinned until a failure, reload, reset, another manual pick or a new session.
+/keygate account cline 1       → cline now using account work (pool default). Pinned until a failure, reload, reset, another manual pick or a new session.
 ```
 
-The change never rotates immediately — strategies act only at turn boundaries — and it is saved to
-`~/.pi/agent/pi-keyrouter.json`, so it survives a reload and a restart. Setting `failover` removes the field
-from the file (absent already means failover). On a `keys` pool, `stalest-first` is not even
-offered: it orders by token expiry, which keys do not have, so it degrades to `round-robin` with a
-warning — the command stores the effective value so a later reload does not warn again. `quota-first`
-is likewise not offered for a pool whose config declares no `quota` block, since it would degrade to
-`round-robin` for want of a reading. A strategy other than `failover` also shows up in
-`/keyrouter status` next to the pool's `source`.
+A pin clears the chosen entry's cooldown, drops any pending retry, takes the entry lease (keys
+pools), and uses the same install/capture path as automatic rotation. The pin is sticky across
+strategies and is released by a rotatable failure, another manual pick, `/keygate reload` (including
+add/remove), `/keygate reset`, or a new session. The pin also updates the saved `active` entry in
+`pi-keygate-state.json`.
 
-`add` and `remove` manage a pool's entries without hand-editing the file:
+For keys pools, lease takeover happens before installing the key; if install fails the previous lease
+is restored. For OAuth pools, any stale runtime API-key overlay is cleared before installing.
+
+### `add` and `import`
+
+`add` adds or updates one entry without editing JSON:
 
 ```
-/keyrouter add tokenharbor backup      → prompts for the key, then:
-                                         added backup to tokenharbor. It joins the pool on the next turn.
-/keyrouter add tokenharbor              → the name defaults to key-3
-/keyrouter add tokenharbor old         → "old" is already in the pool: prompts for the key, then:
-                                         updated old in tokenharbor.
-/keyrouter add cline                   → captures the account pi is holding (run /login first)
-                                         added home to cline. It is now the active account.
-/keyrouter remove tokenharbor backup    → confirms, then:
-                                         removed backup from tokenharbor.
+/keygate add tokenharbor backup    → prompts for the key, then:
+                                     added backup to tokenharbor. It joins the pool on the next turn.
+/keygate add tokenharbor           → generated name key-3
+/keygate add tokenharbor old       → updates "old" in place
+/keygate add cline                 → captures the account pi is holding (run /login first)
 ```
 
-`add` asks for an API key in a prompt and writes it to `~/.pi/agent/pi-keyrouter.json` — keyrouter never
-runs a login of its own. (pi's prompt is a plain text field, not a masked one, so the key is
-visible while you type it.) For an `accounts` pool it captures the credential **pi** is holding right
-now, so the flow stays pi's own: `/login` first, then `/keyrouter add <provider>`. If pi is already
-holding one of the pool's accounts, the command says so — and tells you to `/login` another account
-first — rather than adding the same credential twice. On an `accounts` pool the account that was just
-captured becomes the pool's **active** account: you signed into it on purpose, so the reload that
-follows leaves pi on that account instead of switching back to the previous one.
+For a `keys` pool `add` asks for the API key and writes it atomically. `import <provider> <filePath>`
+reads a `.txt` file with one `key` or `label=key` per line using the same bulk parser as the TUI.
+For an `accounts` pool, `add` captures the credential pi currently holds via its credential store;
+`/login <provider>` remains pi's flow. If pi is already holding one of the pool's accounts, keygate
+matches by identity (`identityPath` or token/credential claims), not raw credential bytes, and
+refuses to add a duplicate; an ambiguous identity match is refused. An entry backed by `$ENV` /
+`@file` cannot be edited in place — the command points at its external source. Generated names get a
+case-insensitively unique numeric suffix; names you type are kept as typed. Updating an OAuth entry
+with a different account identity asks for confirmation.
 
-**Adding knows who you are.** For an `accounts` pool the match is made on the account's *identity*
-— the provider's `identityPath`, or the identity claims a token carries (see
-[Attributing a refreshed credential](oauth.md#attributing-a-refreshed-credential)) — not on the bytes of
-the credential: a token that was refreshed since the pool entry was written is still the same
-account. When pi's current login matches an entry, `/keyrouter add` asks what to do: update that
-entry, add the login as a new account, or cancel. If the match is ambiguous (two entries claim the
-same identity), the command refuses and asks you to name the account or to set `identityPath` for
-that provider.
+### `enable`
 
-**A name that already exists is an update.** `/keyrouter add <provider> <name>` where `<name>` is
-already in the pool updates that entry **in place**, for both pool kinds. On a `keys` pool it
-replaces the key value; on an `accounts` pool it replaces the stored credential with the one pi
-holds right now. If the named entry holds a *different* account identity, keyrouter asks for
-confirmation before replacing it. An entry whose value comes from an external source (`$ENV`,
-`${ENV}` or `@file`) is **not** edited in place — the command points you at the environment variable
-or the file instead, because that value is yours to maintain. A generated name that is already taken
-gets a numbered suffix (`key-2`, `key-3`, …) and a note; a name you typed yourself is kept as typed.
+Re-enables persistently exhausted API-key entries:
 
-**Names are matched case-insensitively**, because `Backup` and `backup` are the same name to you:
-an update or a removal that names one of them finds the other too. If two entries in the pool
-differ only in case, the command **refuses** instead of guessing which one you meant. On a `keys`
-pool, a key the pool already holds is refused as well — adding it under a second name would make
-the pool rotate onto one credential twice.
+```
+/keygate enable fireworks --all
+/keygate enable fireworks key-1
+```
 
-`remove` deletes the entry from the file after a confirmation, and forgets the pool's `active`
-position when that was the entry removed. The pool itself keeps managing the provider, so pi keeps
-using the pool's credential for it — only the removed entry is gone.
+Clears `exhausted` in `pi-keygate-state.json`, resets cooldown/status/failures, and reinstalls a
+usable key immediately unless routing is paused. Replacing a key's secret also clears exhaustion.
 
-`status` prints, per provider: the pool kind, the active entry, whether keyrouter has installed
-anything, pi's own `source` for the provider, and each entry's `uses`, `fails`, last status and
-cooldown. Naming a provider — `/keyrouter status cline` — shows just that pool, in the same format.
-Counters and cooldowns are per-session; only the active position carries over, via the
-`active` field. For `accounts` pools it also shows how long the credential has left — never the
-token:
+### `remove`
+
+Removes an entry after confirmation; if it was the active entry, the active pointer is cleared. The
+pool continues managing the provider with remaining entries, and reload clears any manual pin.
+
+### `strategy`
+
+Shows or changes a pool's turn-boundary strategy:
+
+```
+/keygate strategy                  → strategies for every pool
+/keygate strategy cline            → cline (oauth) — strategy: stalest-first
+/keygate strategy cline random     → cline strategy: stalest-first -> random (applies from the next turn boundary).
+```
+
+Changes persist to `pi-keygate.json` and apply from the next turn boundary. Setting `failover`
+removes the field. `stalest-first` is rejected/degraded on keys pools (warns and uses round-robin);
+`quota-first` requires a `quota` block and otherwise warns/degrade to round-robin. The effective value
+is stored.
+
+### `triggers`
+
+Shows or changes global/provider trigger policy:
+
+```
+/keygate triggers                              → show global + per-provider effective triggers
+/keygate triggers fireworks                    → show one pool's triggers
+/keygate triggers global rateLimit on          → enable 429 rotation globally
+/keygate triggers fireworks rateLimit off      → disable for one pool
+/keygate triggers fireworks rateLimit inherit  → remove provider override
+```
+
+Keys: `quota`, `rateLimit`, `authError`, `refreshFailed`. Values: `on`, `off`, `inherit`.
+Defaults are `quota: true`, `rateLimit: false`, `authError: true`, `refreshFailed: true`. Changes are
+persisted immediately and applied to existing runtimes.
+
+### `status`
+
+Prints per provider: pool kind, active entry, installed/source state, effective triggers,
+notification level when non-default, paused state, and each entry's `uses`, `fails`, status,
+cooldown, exhaustion, expiry, and lease owner. Naming a provider filters to that pool:
 
 ```
 cline (oauth, active: home, installed: yes, source: stored)
@@ -136,66 +152,72 @@ cline (oauth, active: home, installed: yes, source: stored)
     home  uses=2 fails=0 status=ok expires=in 12m
 ```
 
-`quota` prints what each entry of every pool that declares a `quota` block currently reads — one row
-per entry, in the shape `status` uses, with the active entry marked `▶`:
+Counters and cooldowns are per-session; `active` and `exhausted` carry over via
+`pi-keygate-state.json`. For `accounts` pools, expiry is shown but secrets/tokens never are.
+
+### `quota`
+
+Prints what each entry of every pool with a `quota` block reads, one row per entry, active marked `▶`:
 
 ```
-/keyrouter quota                  → 🔑 keyrouter: quota
-                                    anthropic (oauth)
-                                    ▶ personal █████████░░░░░  62%  seven_day 41%  resets in 3h12m  [headers]
-                                      work     ██░░░░░░░░░░░░  14%  seven_day 9%  resets in 6d4h  [endpoint]
-                                      spare    ERR: HTTP 401
-                                    cached readings only — /keyrouter quota --all fetches fresh ones.
+/keygate quota        → 🔑 keygate: quota
+                        anthropic (oauth)
+                        ▶ personal █████████░░░░░  62%  seven_day 41%  resets in 3h12m  [headers]
+                          work     ██░░░░░░░░░░░░  14%  seven_day 9%  resets in 6d4h  [endpoint]
+                          spare    ERR: HTTP 401
+                        cached readings only — /keygate quota --all fetches fresh ones.
 ```
 
-It is read-only: nothing is rotated, installed or probed, and a pool with a failed probe names the
-reason on its own line. A cached row is shown exactly as the provider last reported it, with no age
-marker — but only the entry in effect is kept fresh, so a non-active row can be hours old. That is the
-number the ordering ranks on: a promoted entry can turn out emptier than its row said, which surfaces
-as a 429 and rotates the pool, like any other limit. `[headers]` or `[endpoint]` says which source
-produced the row's headline reading, which for a pool
-reading both sources is the most recent one. Rows are listed best-first by reset time whenever at
-least two of them carry a reading that can be ranked — soonest-resetting entry first, then by
-fullness, then balances by size — and below that the table keeps the pool's own order, the one
-`failover` rotates in. It is a ranking and not a prediction: the table cannot see cooldowns, overloads
-or leases, and a tie keeps pool order. Because a row's place is a preference order and no longer a
-position, it does not line up with the numbered `/keyrouter account <index>` operands, which still
-count entries in config order; `▶` marks the entry in effect.
-`--all` is the one form that spends requests: it probes
-every entry of every pool that has an `endpoint` source — not only the pool you named, since the name
-filters the output — and **waits** for the result, which is what to do before trusting an ordering
-decision rather than a cached number. Naming a pool filters the output; a pool without a `quota` block,
-or a name that matches none, is reported instead of
-shown empty.
+Plain `quota` is read-only: it never rotates/installs/probes; it seeds from the shared quota cache
+(even for an inactive pool) and shows what is already known. `--all` is the form that spends requests:
+it probes every entry of every pool with an `endpoint` source and waits. Naming a provider filters the
+output. A pool with a failed probe names the reason on its pool line; per-entry failures show `ERR: …`.
 
-Rotations, overloads, exhaustion and strategy swaps each notify one themeable line. **`notifications`** sets how much of
-that reaches you — `"all"` (default), `"quiet"`, or `"silent"`:
+Rows rank best-first whenever at least two rows carry a rankable reading (unspent, with a remaining
+balance or a future reset) — soonest reset first, then fuller window, then largest balance; below that
+the pool's config order stands. The order is a ranking, not a prediction (it cannot see cooldowns,
+leases, or quota benches), and ranked rows no longer match 1-based `account` ordinals (which use
+config order). `[headers]` / `[endpoint]` shows the most recent source for the headline reading.
+
+### `notifications`
+
+```
+/keygate notifications                → show current level
+/keygate notifications quiet          → set to all | quiet | silent
+```
+
+Writes the level to `pi-keygate.json` and applies live. Gating:
 
 | Event | `all` | `quiet` | `silent` |
 |---|---|---|---|
-| rotation for `rate-limited` — the entry cools down and rejoins on its own | shown | silent | silent |
-| provider `overloaded` — no key change, pi retries on its own | shown | silent | silent |
-| rotation for `unauthorized` / `quota` / `refresh-failed` — the credential needs you (replace the key, top up the account, re-login) | shown | shown | silent |
-| strategy swap — a `quota-first` / `round-robin` / other strategy moved the pool to a different entry at a turn boundary; nothing failed (a `round-robin` pool swaps every turn) | shown | silent | silent |
-| pool exhausted — the request you are waiting on actually fails | shown | shown | shown |
+| rate-limit rotation (entry cools and rejoins) | shown | silent | silent |
+| provider overload (no key change) | shown | silent | silent |
+| unauthorized / quota / refresh-failed rotation | shown | shown | silent |
+| strategy swap (no failure) | shown | silent | silent |
+| pool exhaustion (request fails) | shown | shown | shown |
 
-Pool exhaustion is never silenced: hiding the one event where the request dies would only make the
-provider's own error look unexplained. `/keyrouter status` names the active level whenever it is not
-the default, and `/keyrouter notifications` shows it on its own: `/keyrouter notifications quiet`
-sets the level, writes it to `~/.pi/agent/pi-keyrouter.json` and applies it to the running session right
-away — no hand-editing of the file, and no `/reload` needed. In headless/print mode there is
-no UI, so set `PI_KEYROUTER_TRACE=<file>` to log decisions (credential **names** only, never values) —
-the trace records every decision regardless of the level:
+Pool exhaustion is never silenced. All notifications use the `🔑 keygate:` prefix.
+
+### `reset` and `reload`
+
+`/keygate reset` hands providers back to pi's own credentials immediately: clears runtime API-key
+overlays, restores session-start OAuth credentials where viable, releases leases, clears `active`
+pointers in state, and sets a **paused** flag. While paused, `message_end` / `before_agent_start`
+errors or turns do not reinstall overlays or rotate. Persistent `exhausted` records are preserved.
+Routing stays paused on errors until `/keygate reload` (or a new session), which re-reads config,
+clears the pause, re-applies pools while still skipping exhausted keys.
+
+### Headless tracing
+
+There is no UI in print/RPC mode. Set `PI_KEYGATE_TRACE=<file>` to log decisions (credential names
+only, never values):
 
 ```
+2026-... persist active tokenharbor -> primary
 2026-... bootstrap tokenharbor -> primary
 2026-... rotate tokenharbor primary -> backup (429 rate-limited)
 2026-... continue tokenharbor (retry with the rotated key, 1/3)
 2026-... success tokenharbor key=backup (cooldown cleared)
+2026-... persist active tokenharbor -> backup
 2026-... clear tokenharbor (override removed)
-
-2026-... oauth install cline -> work (2 account(s))
-2026-... rotate cline work -> home (401 unauthorized)
-2026-... continue cline (retry with the rotated key, 1/2)
-2026-... oauth restore cline -> session-start credential
 ```

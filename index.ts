@@ -108,6 +108,8 @@ import type {
 	RotationTriggerReason,
 	TriggerPolicy,
 } from "./types.ts";
+import { COMMAND_DESCRIPTION, commandCompletions, handleKeyGateCommand } from "./commands.ts";
+import { openKeyGateTui } from "./tui.ts";
 
 const TRACE_PATH = process.env["PI_KEYGATE_TRACE"] || undefined;
 const CONTINUATION_CUSTOM_TYPE = "pi-keygate.retry";
@@ -287,6 +289,8 @@ export interface KeyGateController {
 	): Promise<CaptureOAuthResult>;
 	removeEntry(ctx: ExtensionContext, provider: string, name: string): Promise<RemoveEntryResult>;
 	refreshQuota(ctx: ExtensionContext, opts?: { force?: boolean; all?: boolean }): Promise<void>;
+	seedQuotaFromCache(): Promise<boolean>;
+	quotaErrorFor(providerId: string, entryName: string): string | undefined;
 	discoverProviders(ctx: ExtensionContext): DiscoveredProviderInfo[];
 	listAllRegisteredProviders(ctx: ExtensionContext): string[];
 }
@@ -2610,6 +2614,10 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		captureOAuthAccount,
 		removeEntry,
 		refreshQuota,
+		seedQuotaFromCache: () => seedQuotaFromCache(),
+		quotaErrorFor(providerId, entryName) {
+			return probes?.lastResult(providerId, entryName)?.error;
+		},
 		discoverProviders,
 		listAllRegisteredProviders,
 	};
@@ -2619,6 +2627,12 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 
 export default function keyGateExtension(pi: ExtensionAPI): void {
 	const controller = createKeyGateController(pi);
-	// Wave 4 wires /keygate commands.ts and tui.ts against this controller.
-	void controller;
+	pi.registerCommand("keygate", {
+		description: COMMAND_DESCRIPTION,
+		getArgumentCompletions: (prefix) =>
+			commandCompletions(prefix, controller.getConfig()?.providers ?? loadConfig().providers),
+		handler: async (args, ctx) => {
+			await handleKeyGateCommand(args, ctx, controller, openKeyGateTui);
+		},
+	});
 }

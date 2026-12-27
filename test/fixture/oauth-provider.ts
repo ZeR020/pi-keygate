@@ -1,5 +1,5 @@
 // =============================================================================
-// oauth-provider.ts — fixture provider for pi-keyrouter's OAuth-pool tests
+// oauth-provider.ts — fixture provider for pi-keygate's OAuth-pool tests
 // =============================================================================
 //
 // Registered with `-e` alongside the extension under test. It deliberately has
@@ -7,7 +7,7 @@
 // pools hard: pi's resolver stores exactly one credential per provider id, and
 // an `api_key` credential or runtime overlay on an OAuth-only provider resolves
 // to NO auth at all (verified in test/verify-runtime-credentials.mjs against
-// openai-codex). If keyrouter's OAuth path ever regressed to using
+// openai-codex). If keygate's OAuth path ever regressed to using
 // `setRuntimeApiKey`, every request here would fail auth.
 //
 // The fake server sees whatever `getApiKey` returns, so requests prove which
@@ -17,7 +17,7 @@
 //   - pi calls it only when a credential is within ~5 minutes of expiry.
 //   - `access: "access-dead"` makes it throw, simulating a revoked refresh token.
 //   - otherwise it rotates both `access` and `refresh` and pushes `expires` out,
-//     exactly like a real provider. keyrouter must copy the ROTATED blob back
+//     exactly like a real provider. keygate must copy the ROTATED blob back
 //     into the pool, or a later return to this account would install a consumed
 //     refresh token.
 
@@ -46,7 +46,7 @@ const FAKE_BASE = process.env["KR_FAKE_BASE"] ?? "http://127.0.0.1:8787";
  *
  * Real providers ROTATE refresh tokens: redeeming one invalidates it. Modelling
  * that is what makes a lost rotation FATAL rather than merely wasteful. If
- * keyrouter fails to copy pi's rotated blob back into the pool, the next install
+ * keygate fails to copy pi's rotated blob back into the pool, the next install
  * of that account presents a consumed refresh token and the request fails with
  * invalid_grant. A fixture that accepted a reused token could not tell those two
  * situations apart, so the test would pass either way.
@@ -72,7 +72,7 @@ export default function oauthFixtureProvider(pi: ExtensionAPI): void {
 		oauth: {
 			name: "KR OAuth",
 			async login() {
-				// Never exercised: keyrouter installs credentials directly, and the
+				// Never exercised: keygate installs credentials directly, and the
 				// tests must not run an interactive flow.
 				throw new Error("kroauth login is not exercised by tests");
 			},
@@ -82,7 +82,7 @@ export default function oauthFixtureProvider(pi: ExtensionAPI): void {
 				if (credential.access === "access-dead" || refresh.includes("dead")) {
 					// Mirrors a revoked refresh token. pi wraps this in a
 					// ModelsError("oauth", `OAuth refresh failed for <id>`), which is
-					// the message keyrouter classifies as a dead account.
+					// the message keygate classifies as a dead account.
 					throw new Error("OAuth refresh failed: invalid_grant (the refresh token was revoked)");
 				}
 				// Refresh-token rotation: redeeming a token consumes it, as real
@@ -97,8 +97,8 @@ export default function oauthFixtureProvider(pi: ExtensionAPI): void {
 				const now = Date.now();
 				log(`refresh-rotated from=${String(credential.access)} to=refreshed-${now}`);
 				// `KR_OAUTH_DRIFT_ACCOUNT` models what a `/login` looks like from
-				// keyrouter's side: pi's store ends up holding a credential whose identity
-				// is NOT the account keyrouter installed. pi exposes no login event, so
+				// keygate's side: pi's store ends up holding a credential whose identity
+				// is NOT the account keygate installed. pi exposes no login event, so
 				// this is the only way to reach that state in a test — and reaching it is
 				// the whole point of the drift check.
 				const driftTo = process.env["KR_OAUTH_DRIFT_ACCOUNT"];

@@ -17,8 +17,15 @@ import type { KeyGateController } from "./index.ts";
 import { leaseOwner } from "./lease.ts";
 import { maskKey } from "./notification.ts";
 import { captureCredential, credentialStore } from "./oauth.ts";
-import { formatAmount, formatQuotaTable, formatRemaining, primaryBucket } from "./quota.ts";
-import { initAccountStates, isAvailable } from "./rotation.ts";
+import {
+	formatAmount,
+	formatQuotaTable,
+	formatRemaining,
+	isRankableBucket,
+	primaryBucket,
+	type QuotaRow,
+} from "./quota.ts";
+import { compareQuotaUrgency, initAccountStates, isAvailable } from "./rotation.ts";
 import type {
 	AccountEntry,
 	NotificationLevel,
@@ -1412,7 +1419,10 @@ async function handleQuota(
 		wantedId = found.providerId;
 	}
 	const forceAll = flags.includes("--all");
-	await controller.refreshQuota(ctx, { force: forceAll, all: forceAll });
+	// Always adopt the latest shared readings first (even for an inactive pool);
+	// only `--all` talks to providers.
+	await controller.seedQuotaFromCache?.();
+	if (forceAll) await controller.refreshQuota(ctx, { force: true, all: true });
 	const quotaPools = [...controller.getRuntimes().values()].filter((rt) => rt.quota !== undefined);
 	const pools = quotaPools.filter(
 		(rt) =>
@@ -1433,17 +1443,37 @@ async function handleQuota(
 	}
 	const now = Date.now();
 	const lines: string[] = [];
+	let missing = false;
 	for (const rt of pools) {
 		lines.push(
 			`  ${rt.providerId} (${rt.kind})` +
 				(rt.quotaError ? ` — last probe failed: ${rt.quotaError}` : ""),
 		);
-		const rows = rt.keys.map((key, index) => ({
+		const rows: QuotaRow[] = rt.keys.map((key, index) => ({
 			name: key.name,
 			active: index === rt.currentIndex,
 			snapshot: key.quota,
+			error:
+				controller.quotaErrorFor?.(rt.providerId, key.name) ??
+				(key.quota === undefined ? rt.quotaError : undefined),
 		}));
+		if (rows.some((row) => row.snapshot === undefined)) missing = true;
+		// Rank only when at least two rows carry a rankable reading; otherwise keep
+		// the pool's config order (see compareQuotaUrgency/isRankableBucket).
+		const rankable = rows.filter((row) => isRankableBucket(primaryBucket(row.snapshot), now)).length;
+		if (rankable >= 2) {
+			rows.sort((left, right) =>
+				compareQuotaUrgency(primaryBucket(left.snapshot), primaryBucket(right.snapshot), now),
+			);
+		}
 		lines.push(...formatQuotaTable(rows, now));
+	}
+	if (missing) {
+		lines.push(
+			"  cached readings only — /keygate quota" +
+				(wanted ? ` ${wanted}` : "") +
+				" --all fetches fresh ones.",
+		);
 	}
 	notify(ctx, `quota\n${lines.join("\n")}`, "info");
 }

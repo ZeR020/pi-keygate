@@ -76,7 +76,7 @@
     "tui.ts"
   ],
   "scripts": {
-    "test": "node test/fake-openai-server.mjs --selftest && node test/unit-oauth.mjs && node test/unit-identity.mjs && node test/unit-quota.mjs && node test/run.mjs",
+    "test": "node test/unit-state.mjs && node test/unit-config.mjs && node test/unit-adapters.mjs && node test/unit-rotation-lease.mjs && node test/unit-runtime.mjs && node test/unit-commands.mjs && node test/unit-tui.mjs && node test/unit-oauth.mjs && node test/unit-identity.mjs && node test/unit-quota.mjs && node test/fake-openai-server.mjs --selftest && node test/run.mjs",
     "test:e2e": "node test/run.mjs",
     "test:unit": "node test/unit-oauth.mjs",
     "test:identity": "node test/unit-identity.mjs",
