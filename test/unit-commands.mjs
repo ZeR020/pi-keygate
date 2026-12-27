@@ -308,8 +308,18 @@ const makeCtx = (opts = {}) => {
 	const notifications = [];
 	const stored = new Map(Object.entries(opts.stored ?? {}));
 	const providers = opts.providers ?? {};
+	const setCalls = [];
+	const removeCalls = [];
 	const registry = {
 		runtime: {
+			async setRuntimeApiKey(providerId, apiKey) {
+				setCalls.push({ providerId, apiKey });
+				if (opts.setRuntimeApiKey) await opts.setRuntimeApiKey(providerId, apiKey);
+			},
+			async removeRuntimeApiKey(providerId) {
+				removeCalls.push(providerId);
+				if (opts.removeRuntimeApiKey) await opts.removeRuntimeApiKey(providerId);
+			},
 			credentials: {
 				async read(id) {
 					return stored.get(id);
@@ -363,7 +373,7 @@ const makeCtx = (opts = {}) => {
 		modelRegistry: registry,
 		model: { provider: opts.activeProvider ?? "fireworks", id: "m1" },
 	};
-	return { ctx, notifications, stored, registry };
+	return { ctx, notifications, stored, registry, setCalls, removeCalls };
 };
 const makeController = (opts = {}) => {
 	let config = opts.config ? structuredClone(opts.config) : undefined;
@@ -604,6 +614,109 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 	check(
 		"account reports the switched key",
 		notifications.some((entry) => /now using key alpha/.test(entry.message)),
+	);
+}
+
+// ---------------------------------------------------------------------------
+// 8b. #16 real controller-level manual pin: lease-before-install and rollback
+// ---------------------------------------------------------------------------
+
+{
+	const { createKeyGateController } = await import("../index.ts");
+	const { leaseOwner } = await import("../lease.ts");
+	const config = makeConfig([
+		{
+			name: "fireworks",
+			kind: "keys",
+			keys: [
+				{ name: "A", value: "sk-aaaaaaaa" },
+				{ name: "B", value: "sk-bbbbbbbb" },
+				{ name: "C", value: "sk-cccccccc" },
+			],
+		},
+	]);
+	const scenario = setupScenario(config);
+	const observations = [];
+	const env = makeCtx({
+		providers: { fireworks: { id: "fireworks", auth: { apiKey: {} } } },
+		activeProvider: "fireworks",
+		setRuntimeApiKey: async (_providerId, apiKey) => {
+			observations.push({
+				key: apiKey,
+				A: leaseOwner("fireworks", "A"),
+				B: leaseOwner("fireworks", "B"),
+				C: leaseOwner("fireworks", "C"),
+			});
+			if (apiKey === "sk-cccccccc") {
+				throw new Error(`install failed while writing ${apiKey}`);
+			}
+		},
+	});
+	const handlers = new Map();
+	const pi = {
+		on(event, handler) {
+			const list = handlers.get(event) ?? [];
+			list.push(handler);
+			handlers.set(event, list);
+			return () => {};
+		},
+		registerCommand() {},
+	};
+	const controller = createKeyGateController(pi);
+	const emit = async (event, payload) => {
+		for (const handler of handlers.get(event) ?? []) await handler(payload, env.ctx);
+	};
+	await emit("session_start", { type: "session_start", reason: "start" });
+	check(
+		"#16 real controller: session_start claims lease A and installs A",
+		leaseOwner("fireworks", "A") === process.pid &&
+			leaseOwner("fireworks", "B") === undefined &&
+			controller.getRuntimes().get("fireworks")?.currentIndex === 0,
+		JSON.stringify({ A: leaseOwner("fireworks", "A"), B: leaseOwner("fireworks", "B") }),
+	);
+
+	const pinnedB = await controller.pinEntry(env.ctx, "fireworks", "B");
+	const bObservation = observations.find((entry) => entry.key === "sk-bbbbbbbb");
+	check(
+		"#16 manual pin claims the target lease before installing the new key",
+		pinnedB.ok === true &&
+			bObservation !== undefined &&
+			bObservation.A === undefined &&
+			bObservation.B === process.pid &&
+			bObservation.C === undefined,
+		JSON.stringify({ pinnedB, bObservation }),
+	);
+	check(
+		"#16 manual pin persists active B only after install",
+		JSON.parse(readFileSync(scenario.state, "utf8")).providers.fireworks.active === "B" &&
+			controller.getRuntimes().get("fireworks")?.currentIndex === 1,
+		readFileSync(scenario.state, "utf8"),
+	);
+
+	const pinnedC = await controller.pinEntry(env.ctx, "fireworks", "C");
+	const stateAfterFail = JSON.parse(readFileSync(scenario.state, "utf8"));
+	check(
+		"#16 failed manual pin leaves active state and index on B and restores the lease",
+		pinnedC.ok === false &&
+			stateAfterFail.providers.fireworks.active === "B" &&
+			controller.getRuntimes().get("fireworks")?.currentIndex === 1 &&
+			leaseOwner("fireworks", "A") === undefined &&
+			leaseOwner("fireworks", "B") === process.pid &&
+			leaseOwner("fireworks", "C") === undefined,
+		JSON.stringify({
+			pinnedC,
+			state: stateAfterFail,
+			owners: {
+				A: leaseOwner("fireworks", "A"),
+				B: leaseOwner("fireworks", "B"),
+				C: leaseOwner("fireworks", "C"),
+			},
+		}),
+	);
+	check(
+		"#3/#16 failed key install notification never echoes the raw key",
+		!JSON.stringify(env.notifications).includes("sk-cccccccc"),
+		JSON.stringify(env.notifications),
 	);
 }
 
@@ -864,6 +977,59 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 			quotaCalls.refreshQuota[0]?.all === true &&
 			quotaEnv.notifications.some((entry) => /quota/.test(entry.message) && /12\.50/.test(entry.message)),
 		JSON.stringify(quotaCalls.refreshQuota),
+	);
+}
+
+// ---------------------------------------------------------------------------
+// 12. #11 authoritative import collisions and #3 sanitized quota errors
+// ---------------------------------------------------------------------------
+
+{
+	const config = makeConfig([{ name: "fireworks", kind: "keys", keys: [] }]);
+	const scenario = setupScenario(config);
+	const keysFile = join(scenario.dir, "collide.txt");
+	writeFileSync(keysFile, "key-1=sk-imported-1111\n");
+	const env = makeCtx();
+	const { controller } = makeController({
+		config,
+		addKeysBulk: async (_ctx, _provider, keys) => ({
+			ok: true,
+			added: 0,
+			skipped: [{ name: keys[0]?.name ?? "key-1", reason: "name" }],
+		}),
+	});
+	await handleKeyGateCommand(`import fireworks ${keysFile}`, env.ctx, controller);
+	check(
+		"#11 import reports authoritative persisted count and skipped collision",
+		env.notifications.some((entry) => /no keys added to fireworks/.test(entry.message) && /1 collision/.test(entry.message)) &&
+			!env.notifications.some((entry) => /imported 1/.test(entry.message)),
+		JSON.stringify(env.notifications),
+	);
+}
+
+{
+	const config = makeConfig([{ name: "fireworks", kind: "keys", keys: [{ name: "key-1", value: "sk-1111" }] }]);
+	const rawError = "GET https://api.example/usage?key=sk-secret-1234 failed";
+	const quotaRuntime = runtimeState(
+		"fireworks",
+		"keys",
+		[keyState("key-1", "sk-1111")],
+		{
+			quota: { from: "headers", quotas: [{ id: "credits", kind: "balance", unit: "usd", remaining: "x" }] },
+			quotaError: rawError,
+		},
+	);
+	const env = makeCtx();
+	const { controller } = makeController({
+		config,
+		runtimes: new Map([["fireworks", quotaRuntime]]),
+	});
+	await handleKeyGateCommand("quota fireworks", env.ctx, controller);
+	const rendered = JSON.stringify(env.notifications);
+	check(
+		"#3 quota CLI output sanitizes credential-bearing probe errors",
+		!rendered.includes("sk-secret-1234") && !rendered.includes("?key=") && rendered.includes("api.example"),
+		rendered,
 	);
 }
 

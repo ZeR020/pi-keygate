@@ -3135,6 +3135,40 @@ if (configImportError === undefined) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// #3 credential-bearing quota transport/URL errors are sanitized before caching/display
+// ---------------------------------------------------------------------------
+{
+	const secretKey = "sk-super-secret-live";
+	const cfg = {
+		...tokenharborCfg,
+		endpoint: { ...tokenharborCfg.endpoint, url: "https://api.example/usage?key={{key}}" },
+	};
+	const transport = fakeFetch(() => {
+		throw new Error(`GET https://api.example/usage?key=${secretKey} failed for Bearer ${secretKey}`);
+	});
+	const probes = new QuotaProbes({ fetchImpl: transport.impl, env: {} });
+	const result = await probes.probe(
+		keyCtx(cfg, { name: "primary", value: secretKey }),
+		Date.now(),
+	);
+	check(
+		"#3 quota transport error strips interpolated secret and URL path/query",
+		result.snapshot === undefined &&
+			result.error !== undefined &&
+			!result.error.includes(secretKey) &&
+			!result.error.includes("?key=") &&
+			result.error.includes("https://api.example"),
+		String(result.error),
+	);
+	const { cleanError } = await import("../quota-cache.ts");
+	check(
+		"#3 quota cache cleanError redacts secret-bearing error text",
+		cleanError("auth failed for sk-secret-123456")?.includes("sk-secret") === false,
+		String(cleanError("auth failed for sk-secret-123456")),
+	);
+}
+
 console.log(
 	`\n${checks - failures}/${checks} quota checks pass` +
 		(configImportError === undefined ? "" : " (sections 9 and 10, config.ts, were SKIPPED — see above)"),

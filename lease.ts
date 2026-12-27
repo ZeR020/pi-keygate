@@ -13,6 +13,7 @@ import { leaseDir } from "./config.ts";
 const LEASE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 /** A fresh empty file may still be mid-creation; don't mistake it for stale. */
 const EMPTY_CLAIM_GRACE_MS = 500;
+const RECLAIM_GUARD_TTL_MS = 5_000;
 
 export type ClaimResult = "acquired" | "held" | "unavailable";
 
@@ -68,6 +69,64 @@ export function isStale(file: string, owner: number | undefined, ttlMs = LEASE_T
 	}
 }
 
+function reclaimGuard(file: string): string {
+	return `${file}.reclaim`;
+}
+
+/** Atomic per-claim takeover guard so only one claimant can clean up a stale file. */
+function acquireReclaimGuard(file: string, pid: number): boolean {
+	const guard = reclaimGuard(file);
+	const payload = `${pid}\n`;
+	try {
+		fs.writeFileSync(guard, payload, { encoding: "utf-8", flag: "wx", mode: 0o600 });
+		return true;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
+	}
+	const owner = readOwner(guard);
+	if (!isStale(guard, owner, RECLAIM_GUARD_TTL_MS)) return false;
+	const tomb = `${guard}.${pid}.${Math.random().toString(36).slice(2, 8)}.stale`;
+	try {
+		fs.renameSync(guard, tomb);
+	} catch {
+		return false;
+	}
+	try {
+		fs.rmSync(tomb, { force: true });
+	} catch {
+		// Best effort cleanup.
+	}
+	try {
+		fs.writeFileSync(guard, payload, { encoding: "utf-8", flag: "wx", mode: 0o600 });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function releaseReclaimGuard(file: string, pid: number): void {
+	const guard = reclaimGuard(file);
+	try {
+		if (readOwner(guard) === pid) fs.rmSync(guard, { force: true });
+	} catch {
+		// Best effort: a stale guard expires after RECLAIM_GUARD_TTL_MS.
+	}
+}
+
+function removeStaleFile(file: string, pid: number): boolean {
+	if (!acquireReclaimGuard(file, pid)) return false;
+	try {
+		const owner = readOwner(file);
+		if (!isStale(file, owner)) return false;
+		fs.rmSync(file, { force: true });
+		return true;
+	} catch {
+		return false;
+	} finally {
+		releaseReclaimGuard(file, pid);
+	}
+}
+
 /**
  * Shared atomic claim primitive (also used by quota-cache.ts).
  * Creates the claim with wx; refreshes our own claim and re-verifies ownership;
@@ -102,17 +161,29 @@ export function claimFile(
 		return readOwner(file) === pid ? "acquired" : "held";
 	}
 	if (!isStale(file, owner, ttlMs)) return "held";
+	if (!acquireReclaimGuard(file, pid)) return "held";
+	try {
+		const ownerNow = readOwner(file);
+		if (ownerNow === pid) {
+			try {
+				const now = new Date();
+				fs.utimesSync(file, now, now);
+			} catch {
+				// Best effort; the owner re-check below is the verdict.
+			}
+			return readOwner(file) === pid ? "acquired" : "held";
+		}
+		if (!isStale(file, ownerNow, ttlMs)) return "held";
 
-	let before: fs.Stats | undefined;
-	let ownerBefore: number | undefined;
-	try {
-		before = fs.statSync(file);
-		ownerBefore = readOwner(file);
-	} catch {
-		before = undefined;
-	}
-	if (before && !isStale(file, ownerBefore, ttlMs)) return "held";
-	try {
+		let before: fs.Stats | undefined;
+		let ownerBefore: number | undefined;
+		try {
+			before = fs.statSync(file);
+			ownerBefore = readOwner(file);
+		} catch {
+			before = undefined;
+		}
+		if (before && !isStale(file, ownerBefore, ttlMs)) return "held";
 		if (before) {
 			const now = fs.statSync(file);
 			if (
@@ -129,6 +200,8 @@ export function claimFile(
 		return "acquired";
 	} catch {
 		return "held";
+	} finally {
+		releaseReclaimGuard(file, pid);
 	}
 }
 
@@ -208,21 +281,13 @@ export function leasedByOthers(
 		const index = wanted.get(name);
 		if (index === undefined) {
 			if (owner !== undefined && owner !== process.pid && isStale(file, owner)) {
-				try {
-					fs.rmSync(file, { force: true });
-				} catch {
-					// Best effort.
-				}
+				removeStaleFile(file, process.pid);
 			}
 			continue;
 		}
 		if (owner === process.pid) continue;
 		if (isStale(file, owner)) {
-			try {
-				fs.rmSync(file, { force: true });
-			} catch {
-				// Best effort.
-			}
+			removeStaleFile(file, process.pid);
 			continue;
 		}
 		leased.add(index);

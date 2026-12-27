@@ -4,6 +4,7 @@ import { MAX_ONERROR_RETRIES, MAX_ONERROR_WAIT_MS, parseRetryStep } from "./quot
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { randomBytes } from "node:crypto";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type {
 	AccountEntry,
@@ -191,10 +192,10 @@ function releaseWriteLock(lock: string): void {
 	}
 }
 
-function withConfigWriteLock<T>(fn: () => T): T {
+function withConfigWriteLock<T>(fn: () => T, onLockFailure: () => T): T {
 	const lock = writeLockFile();
 	const depth = writeLockDepth.get(lock) ?? 0;
-	if (depth === 0 && !acquireWriteLock(lock)) return fn();
+	if (depth === 0 && !acquireWriteLock(lock)) return onLockFailure();
 	writeLockDepth.set(lock, depth + 1);
 	try {
 		return fn();
@@ -210,19 +211,35 @@ function withConfigWriteLock<T>(fn: () => T): T {
 }
 
 function writeConfigAtomic(file: string, parsed: Record<string, unknown>): string | undefined {
-	const temp = `${file}.${process.pid}.keygate.tmp`;
+	let temp: string | undefined;
 	try {
 		fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-		fs.writeFileSync(temp, `${JSON.stringify(parsed, null, 2)}\n`, { encoding: "utf-8", mode: 0o600 });
+		const data = `${JSON.stringify(parsed, null, 2)}\n`;
+		for (let attempt = 0; attempt < 5; attempt += 1) {
+			const candidate = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.keygate.tmp`;
+			try {
+				fs.writeFileSync(candidate, data, { encoding: "utf-8", flag: "wx", mode: 0o600 });
+				temp = candidate;
+				break;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			}
+		}
+		if (!temp) throw new Error("could not create a unique temp file");
+		fs.chmodSync(temp, 0o600);
 		fs.renameSync(temp, file);
+		temp = undefined;
 		return undefined;
 	} catch (error) {
-		try {
-			fs.rmSync(temp, { force: true });
-		} catch {
-			// best effort cleanup
+		if (temp) {
+			try {
+				fs.rmSync(temp, { force: true });
+			} catch {
+				// best effort cleanup
+			}
 		}
-		return `cannot write ${file}: ${(error as Error).message}`;
+		const code = (error as NodeJS.ErrnoException)?.code ?? "write error";
+		return `cannot write ${file}: ${code}`;
 	}
 }
 
@@ -279,7 +296,7 @@ export function updateConfigFile(
 		const writeError = writeConfigAtomic(file, parsed);
 		if (writeError) return { error: writeError };
 		return { updated: 1 };
-	});
+	}, () => ({ error: `config file ${file} is locked by another writer; try again` }));
 }
 
 function providersOf(parsed: Record<string, unknown>): Array<Record<string, unknown>> {
@@ -607,14 +624,17 @@ export function writeBackPoolEntry(
 	return { updated };
 }
 
+export type BulkKeyCollision = { name: string; reason: "name" | "value" };
+
 /** Append bulk keys to a provider's keys pool, creating the pool/config on demand. */
 export function writeBackBulkKeys(
 	providerName: string,
 	keys: ReadonlyArray<ApiKey>,
 	opts?: { createIfMissing?: boolean },
-): { updated: number } | { error: string } {
-	if (keys.length === 0) return { updated: 0 };
+): { updated: number; skipped: BulkKeyCollision[] } | { error: string } {
+	if (keys.length === 0) return { updated: 0, skipped: [] };
 	let added = 0;
+	const skipped: BulkKeyCollision[] = [];
 	let failure: string | undefined;
 	const result = updateConfigFile(
 		(parsed) => {
@@ -643,7 +663,14 @@ export function writeBackBulkKeys(
 			);
 			for (const key of keys) {
 				if (typeof key?.name !== "string" || typeof key?.value !== "string") continue;
-				if (names.has(key.name.toLowerCase()) || values.has(key.value)) continue;
+				if (names.has(key.name.toLowerCase())) {
+					skipped.push({ name: key.name, reason: "name" });
+					continue;
+				}
+				if (values.has(key.value)) {
+					skipped.push({ name: key.name, reason: "value" });
+					continue;
+				}
 				list.push({ name: key.name, value: key.value });
 				names.add(key.name.toLowerCase());
 				values.add(key.value);
@@ -655,7 +682,7 @@ export function writeBackBulkKeys(
 	);
 	if (failure) return { error: failure };
 	if ("error" in result) return result;
-	return { updated: added };
+	return { updated: added, skipped };
 }
 
 export function defaultConfig(): KeyGateConfig {
@@ -1478,6 +1505,18 @@ function resolveLeasesDefault(raw: unknown, fallback: boolean, poolName: string 
 	return fallback;
 }
 
+function resolveLeaseOverride(
+	raw: unknown,
+	poolName: string | undefined,
+	warnings: string[],
+): boolean | undefined {
+	if (raw === undefined) return undefined;
+	if (typeof raw === "boolean") return raw;
+	const where = poolName ? `"${poolName}": "leases"` : `"leases"`;
+	warnings.push(`${where} must be true or false — using the global default.`);
+	return undefined;
+}
+
 // ---------------------------------------------------------------------------
 // Normalization
 // ---------------------------------------------------------------------------
@@ -1514,7 +1553,7 @@ function normalize(input: unknown): KeyGateConfig {
 		const hasAccounts = Array.isArray(raw.accounts);
 		const rotationTriggers = normalizeRotationTriggers(raw.rotationTriggers, raw.name, warnings);
 		const quota = normalizeQuota(raw.quota, raw.name, warnings);
-		const leases = resolveLeasesDefault(raw.leases, topLeases, raw.name, warnings);
+		const leases = resolveLeaseOverride(raw.leases, raw.name, warnings);
 
 		let providerTriggers = normalizeTriggerOverrides(raw.triggers, raw.name, warnings);
 		if (raw.rotateOnQuota !== undefined) {
@@ -1559,7 +1598,7 @@ function normalize(input: unknown): KeyGateConfig {
 					hasQuota: quota !== undefined,
 					quota,
 				}),
-				leases,
+				...(leases !== undefined ? { leases } : {}),
 			};
 			if (providerTriggers) pool.triggers = providerTriggers;
 			if (rotationTriggers) pool.rotationTriggers = rotationTriggers;
@@ -1599,7 +1638,7 @@ function normalize(input: unknown): KeyGateConfig {
 					hasQuota: quota !== undefined,
 					quota,
 				}),
-				leases,
+				...(leases !== undefined ? { leases } : {}),
 			};
 			if (providerTriggers) pool.triggers = providerTriggers;
 			if (rotationTriggers) pool.rotationTriggers = rotationTriggers;
@@ -1680,10 +1719,14 @@ export function parseBulkKeys(
 		if (eq >= 0) {
 			const labelPart = line.slice(0, eq).trim();
 			const keyPart = line.slice(eq + 1).trim();
-			if (labelPart && keyPart) {
+			if (keyPart.length === 0) {
+				invalid += 1;
+				continue;
+			}
+			if (labelPart) {
 				label = labelPart;
 				keyText = keyPart;
-			} else if (!labelPart && keyPart) {
+			} else {
 				keyText = keyPart;
 			}
 		}

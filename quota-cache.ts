@@ -7,7 +7,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { claimFile, releaseFile, pidAlive, readOwner, safeName, type ClaimResult } from "./lease.ts";
-import { CLOCK_SKEW_MS, endpointTimeout, retryPolicy } from "./quota.ts";
+import { CLOCK_SKEW_MS, endpointTimeout, retryPolicy, sanitizeErrorText } from "./quota.ts";
 import type { QuotaConfig, QuotaSnapshot } from "./types.ts";
 
 /** One entry's shared state. */
@@ -71,8 +71,10 @@ export function claimTtlMs(cfg: QuotaConfig): number {
 
 /** An error text fit for a file: dropped if it looks like it carries a URL, and capped. */
 export function cleanError(text: string | undefined): string | undefined {
-	if (!text || text.includes("://")) return undefined;
-	return text.length > ERROR_MAX_CHARS ? text.slice(0, ERROR_MAX_CHARS) : text;
+	if (!text) return undefined;
+	const sanitized = sanitizeErrorText(text);
+	if (!sanitized || sanitized.includes("://")) return undefined;
+	return sanitized.length > ERROR_MAX_CHARS ? sanitized.slice(0, ERROR_MAX_CHARS) : sanitized;
 }
 
 /** A snapshot read back from disk, or undefined when it is not one this reader can use. */

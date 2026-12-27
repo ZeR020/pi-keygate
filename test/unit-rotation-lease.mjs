@@ -51,6 +51,11 @@ try {
 		rotation.pickNextKey(states, 4, NOW) === 1,
 		String(rotation.pickNextKey(states, 4, NOW)),
 	);
+	check(
+		"pickNextKey: a negative preferredIndex clamps to the start entry (0)",
+		rotation.pickNextKey(states, -1, NOW) === 0 && rotation.pickNextKey(states, -3, NOW) === 0,
+		`${rotation.pickNextKey(states, -1, NOW)}/${rotation.pickNextKey(states, -3, NOW)}`,
+	);
 
 	const exhausted = rotation.initKeyStates([
 		{ name: "A", value: "sk-a" },
@@ -119,11 +124,29 @@ try {
 		String(rotation.pickStrategyNext(quotaStates, 0, "quota-first", NOW)),
 	);
 	quotaStates[0].quota = balanceSnap({ remaining: 0 });
-	quotaStates[1].quota = { buckets: [{ id: "bal", kind: "balance", unit: "usd" }], primary: "bal", source: "endpoint", fetchedAt: NOW };
+	const fallbackStates = rotation.initKeyStates([
+		{ name: "current", value: "sk-current" },
+		{ name: "spent", value: "sk-spent" },
+		{ name: "next", value: "sk-next" },
+	]);
+	fallbackStates[1].quota = balanceSnap({ remaining: 0 });
 	check(
-		"quota-first: a $0 remaining balance is skipped and falls back to round-robin",
-		rotation.pickStrategyNext(quotaStates, 0, "quota-first", NOW) === 1,
-		String(rotation.pickStrategyNext(quotaStates, 0, "quota-first", NOW)),
+		"quota-first: zero-balance fallback skips the spent entry and picks the next non-spent key",
+		rotation.pickStrategyNext(fallbackStates, 0, "quota-first", NOW) === 2,
+		String(rotation.pickStrategyNext(fallbackStates, 0, "quota-first", NOW)),
+	);
+	fallbackStates[1].quota = balanceSnap({ remaining: 25, exhausted: true });
+	check(
+		"quota-first: exhausted:true balance fallback is also skipped without a reset time",
+		rotation.pickStrategyNext(fallbackStates, 0, "quota-first", NOW) === 2,
+		String(rotation.pickStrategyNext(fallbackStates, 0, "quota-first", NOW)),
+	);
+	fallbackStates[1].quota = balanceSnap({ remaining: 2 });
+	fallbackStates[2].quota = balanceSnap({ remaining: 0 });
+	check(
+		"quota-first: a healthy balance still wins ranking over a spent one",
+		rotation.pickStrategyNext(fallbackStates, 0, "quota-first", NOW) === 1,
+		String(rotation.pickStrategyNext(fallbackStates, 0, "quota-first", NOW)),
 	);
 
 	const noExpiry = rotation.initAccountStates([{ name: "A" }, { name: "B" }, { name: "C" }]);
@@ -317,7 +340,12 @@ try {
 	fs.utimesSync(youngFile, youngNow, youngNow);
 	check("isStale: a fresh 0-byte file is in-progress, not stale", lease.isStale(youngFile, undefined) === false);
 	check("claimLease: does not take over a fresh 0-byte in-progress claim", lease.claimLease("p", "young") === false);
-	check("leasedByOthers: does not delete a fresh 0-byte in-progress claim", fs.existsSync(youngFile));
+	const youngLeased = lease.leasedByOthers("p", ["young"]);
+	check(
+		"leasedByOthers: reports a fresh 0-byte in-progress claim as leased without deleting it",
+		youngLeased.size === 1 && youngLeased.has(0) && fs.existsSync(youngFile),
+		JSON.stringify([...youngLeased]),
+	);
 	lease.releaseLease("p", "young");
 	check("releaseLease: does not delete a fresh 0-byte in-progress claim", fs.existsSync(youngFile));
 	fs.rmSync(youngFile, { force: true });
@@ -336,6 +364,43 @@ try {
 		fs.utimesSync = origUtimes;
 		syncBuiltinESMExports();
 	}
+	// #8 synchronized stale-takeover contention: both claimants interleave around rm.
+	{
+		const staleFile = join(sharedDir, "stale-contention.claim");
+		const deadPid = 99_999_999;
+		fs.writeFileSync(staleFile, `${deadPid}\n`);
+		const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+		fs.utimesSync(staleFile, old, old);
+		let nestedResult;
+		let hookCalls = 0;
+		const originalRm = fs.rmSync;
+		fs.rmSync = (target, options) => {
+			if (target === staleFile && hookCalls === 0) {
+				hookCalls += 1;
+				nestedResult = lease.claimFile(staleFile, 5000, { pid: otherPid });
+			}
+			return originalRm(target, options);
+		};
+		syncBuiltinESMExports();
+		try {
+			const winner = lease.claimFile(staleFile, 5000);
+			check(
+				"#8 stale takeover contention: exactly one claimant wins (acquired + held)",
+				winner === "acquired" && nestedResult === "held",
+				JSON.stringify({ winner, nestedResult }),
+			);
+			check(
+				"#8 stale takeover contention: winner owns the lease and no guard remains",
+				lease.readOwner(staleFile) === process.pid && !fs.existsSync(`${staleFile}.reclaim`),
+				JSON.stringify({ owner: lease.readOwner(staleFile) }),
+			);
+		} finally {
+			fs.rmSync = originalRm;
+			syncBuiltinESMExports();
+		}
+		lease.releaseFile(staleFile);
+	}
+
 	fs.rmSync(join(dir, `${lease.safeName("p")}.${lease.safeName("race")}.lease`), { force: true });
 } finally {
 	if (process.env.PI_CODING_AGENT_DIR === leaseHome) delete process.env.PI_CODING_AGENT_DIR;

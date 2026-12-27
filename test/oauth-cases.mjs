@@ -532,7 +532,10 @@ export const oauthCases = [
 			return [
 				["shutdown recorded what it handed over", /oauth keep kroauth/.test(trace.join("\n"))],
 				["the handover names which credential was kept", /oauth keep kroauth \(.+expires in \d+m\)/.test(trace.join("\n"))],
-				["and it reports pi's credential, not an old snapshot", traceHas(trace, "pi's credential for a1")],
+				[
+					"and it reports pi's credential without an identity value, not an old snapshot",
+					traceHas(trace, "oauth keep kroauth (pi's credential, expires in"),
+				],
 				["pi's store still holds an OAuth credential", authAfter?.kroauth?.type === "oauth"],
 				["the handed-over credential is the one pi held", authAfter?.kroauth?.accountId === "a1"],
 				["and it is not expired", typeof authAfter?.kroauth?.expires === "number" && Number.isFinite(authAfter.kroauth.expires) && authAfter.kroauth.expires > Date.now()],

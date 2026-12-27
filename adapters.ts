@@ -18,7 +18,8 @@ interface ClassifiedError {
 
 const OVERLOADED_RE = /\boverloaded\b|\b529\b/i;
 const REFRESH_FAILED_RE = /OAuth refresh failed|token refresh failed|OAuth token request failed|re-?authenticate|invalid_grant|token has been revoked|refresh token/i;
-const BILLING_DEPLETED_RE = /insufficient_quota|insufficient_credits|credit_balance_exhausted|available balance|out of budget|insufficient budget|payment required|billing/i;
+const BILLING_DEPLETED_RE = /insufficient_quota|insufficient_credits|credit_balance_exhausted|available balance|out of budget|insufficient budget|payment required|billing\s+(?:account\s+)?(?:depleted|exhausted|disabled|hard limit)|billing hard limit|account\s+(?:is\s+)?(?:depleted|in arrears)|credit balance|no credits/i;
+const TRANSIENT_LIMIT_RE = /(?:requests?|tokens?|queries|calls?)\s*(?:\/|per\s+)(?:min|minute|sec|second|hour|day)|\b(?:rpm|tpm|rpd|tpd)\b|too many requests|rate.?limit/i;
 const OAUTH_USAGE_LIMIT_RE = /quota exceeded|usage limit/i;
 const RATE_LIMITED_RE = /\b429\b|rate.?limit|too many requests/i;
 const UNAUTHORIZED_RE = /\b40[13]\b|unauthorized|forbidden|invalid_api_key/i;
@@ -260,7 +261,11 @@ export function classifyProviderError(args: {
 	if (custom) return customResult(custom.reason, msg, poolKind);
 	if (ignoredProvider) return ignoredProvider;
 
-	// Generic split: billing depletion is persistent; broad quota/usage wording is not on 429 keys.
+	// Generic split: explicit billing depletion is persistent; transient RPM/TPM
+	// and rate-limit wording wins over generic "plan and billing details" advice.
+	if (status === 429 && TRANSIENT_LIMIT_RE.test(msg) && !BILLING_DEPLETED_RE.test(msg)) {
+		return gate(makeResult("rate-limited", 429, "rate limited", poolKind), triggers);
+	}
 	if (BILLING_DEPLETED_RE.test(msg) || status === 402) {
 		return gate(makeResult("quota", status || 402, "billing depleted", poolKind), triggers);
 	}

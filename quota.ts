@@ -37,6 +37,47 @@ export const CLOCK_SKEW_MS = 60_000;
 /** Between two forced session-start passes, a reading younger than this is not re-read. */
 export const FORCED_PASS_FLOOR_MS = 15_000;
 
+const UNSAFE_TOKEN_PATTERNS: ReadonlyArray<{ pattern: RegExp; replace: (match: string, ...groups: string[]) => string }> = [
+	{
+		pattern: /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g,
+		replace: () => "[redacted]",
+	},
+	{
+		pattern: /\b(?:sk|pk|rk|ak)-[A-Za-z0-9_-]{4,}/gi,
+		replace: () => "[redacted]",
+	},
+	{
+		pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi,
+		replace: () => "Bearer [redacted]",
+	},
+	{
+		pattern: /([?&](?:key|api_key|apikey|token|access_token|refresh_token|secret|password|code)=)[^&#\s"'<>]+/gi,
+		replace: (_match, prefix = "") => `${prefix}[redacted]`,
+	},
+];
+
+/** Redact credentials and URL paths/queries from an error string before display, trace or caching. */
+export function sanitizeErrorText(raw: unknown, secrets: readonly string[] = []): string {
+	let text = raw instanceof Error ? raw.message : String(raw ?? "");
+	if (!text) return "";
+	const values = secrets
+		.filter((value): value is string => typeof value === "string" && value.length >= 4)
+		.sort((left, right) => right.length - left.length);
+	for (const value of values) text = text.split(value).join("[redacted]");
+	text = text.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>]+/gi, (match) => {
+		try {
+			const parsed = new URL(match);
+			return `${parsed.protocol}//${parsed.host}`;
+		} catch {
+			return "[redacted-url]";
+		}
+	});
+	for (const rule of UNSAFE_TOKEN_PATTERNS) {
+		text = text.replace(rule.pattern, rule.replace as never);
+	}
+	return text.trim();
+}
+
 /** Replace `{{key}}`, `{{credential.<path>}}`, `{{env.NAME}}`; unresolved tokens become "". */
 export function interpolate(template: string, ctx: QuotaInterpolation): string {
 	return template.replace(/\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g, (_match, token: string) => {

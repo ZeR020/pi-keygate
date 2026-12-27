@@ -79,6 +79,11 @@ try {
 		"the catalog exposes dual-auth providers (the case that freezes if overlaid)",
 		dualAuth.length > 0,
 	);
+	check(
+		"the catalog explicitly includes dual-auth openai (ChatGPT subscription + API key)",
+		dualAuth.includes("openai"),
+		dualAuth.join(", "),
+	);
 
 	// -----------------------------------------------------------------------
 	// 1. Seed auth.json, create a runtime over it, find the store via the facade.
@@ -241,22 +246,33 @@ try {
 	log(`  source vocabularies: status=${statusWithOverlay}|${statusWithout}  auth=${authWithOverlay}|${authWithout}`);
 
 	// -----------------------------------------------------------------------
-	// 8. Dual-auth provider: the overlay DOES win there, which is exactly why an
-	//    OAuth pool must clear it — otherwise the OAuth credential is frozen out
-	//    and pi never refreshes it.
+	// 8. Dual-auth providers (explicitly including openai): the overlay DOES win
+	//    there, which is exactly why an OAuth pool must clear it — otherwise the
+	//    OAuth credential is frozen out and pi never refreshes it.
 	// -----------------------------------------------------------------------
-	if (dualAuth.length > 0) {
-		const dual = dualAuth[0];
-		const rt3 = await ModelRuntime.create({ authPath, allowModelNetwork: false, refreshOnCreate: false });
+	const dualTargets = ["openai", ...dualAuth.filter((id) => id !== "openai")];
+	for (const dual of dualTargets) {
+		if (!dualAuth.includes(dual)) continue;
 		write({ [dual]: oauthBlob });
-		await rt3.setRuntimeApiKey(dual, "sk-probe-overlay");
-		const dualOverlaid = await rt3.getAuth(dual);
+		const rtDual = await ModelRuntime.create({
+			authPath,
+			allowModelNetwork: false,
+			refreshOnCreate: false,
+		});
+		await rtDual.setRuntimeApiKey(dual, "sk-probe-overlay");
+		const dualOverlaid = await rtDual.getAuth(dual);
 		check(
 			`on dual-auth provider "${dual}" the overlay DOES win (so it must be cleared for OAuth pools)`,
 			dualOverlaid?.auth?.apiKey === "sk-probe-overlay",
 			`source=${dualOverlaid?.source}`,
 		);
-		await rt3.removeRuntimeApiKey(dual);
+		await rtDual.removeRuntimeApiKey(dual);
+		const restoredDual = await rtDual.getAuth(dual);
+		check(
+			`on dual-auth provider "${dual}" removing the overlay restores the stored OAuth credential`,
+			restoredDual?.source === "OAuth",
+			`source=${restoredDual?.source}`,
+		);
 	}
 
 	// -----------------------------------------------------------------------

@@ -185,7 +185,22 @@ table("isOAuthCredential", [
 	check(
 		"installCredential surfaces pi's actionable message",
 		installed.ok === false && /read-only/i.test(installed.error),
-		installed.ok === false ? installed.error : "",
+	);
+	const leakingStore = {
+		read: async () => undefined,
+		modify: async () => {
+			throw new Error(
+				"failed writing https://auth.example/callback?code=LEAK_CODE with access-x refresh-x",
+			);
+		},
+	};
+	const leakedInstall = await installCredential(leakingStore, "openai", VALID);
+	check(
+		"#3 installCredential sanitizes credential-bearing exceptions",
+		leakedInstall.ok === false &&
+			!/access-x|refresh-x|LEAK_CODE|callback/.test(leakedInstall.error) &&
+			!/access-x|refresh-x|LEAK_CODE|callback|\?/.test(leakedInstall.error),
+		leakedInstall.ok ? "ok" : leakedInstall.error,
 	);
 	check("captureCredential returns undefined instead of throwing", (await captureCredential(throwing, "openai")) === undefined);
 }
@@ -197,14 +212,26 @@ table("isOAuthCredential", [
 			removed.push(id);
 		},
 	};
-	await clearOverlay(overlayStore.removeRuntimeApiKey.bind(overlayStore), "openai");
-	check("clearOverlay removes a stale api_key overlay on dual-auth openai", deepEqual(removed, ["openai"]), JSON.stringify(removed));
-	await clearOverlay(async () => {
-		throw new Error("nope");
+	const cleared = await clearOverlay(overlayStore.removeRuntimeApiKey.bind(overlayStore), "openai");
+	check(
+		"clearOverlay removes a stale api_key overlay on dual-auth openai",
+		cleared.ok === true && deepEqual(removed, ["openai"]),
+		JSON.stringify(cleared),
+	);
+	const failedClear = await clearOverlay(async () => {
+		throw new Error("remove http://x.example/?token=SECRET_TOKEN nope");
 	}, "openai");
-	check("clearOverlay is best effort (swallows a throwing runtime)", true);
-	await clearOverlay(undefined, "openai");
-	check("clearOverlay tolerates a missing runtime", true);
+	check(
+		"#6 clearOverlay returns a sanitized failure instead of swallowing it",
+		failedClear.ok === false && /could not clear/i.test(failedClear.error) && !/SECRET_TOKEN|x\.example/.test(failedClear.error),
+		JSON.stringify(failedClear),
+	);
+	const missingClear = await clearOverlay(undefined, "openai");
+	check(
+		"#6 clearOverlay reports unavailable overlay removal",
+		missingClear.ok === false && /unavailable/i.test(missingClear.error),
+		JSON.stringify(missingClear),
+	);
 }
 
 check("hasStoredOAuthLogin on an unknown provider is false", hasStoredOAuthLogin("kr-nonexistent") === false);
@@ -430,7 +457,10 @@ try {
 		"utf8",
 	);
 	const leasesCfg = loadConfig();
-	check("leases are on by default", leasesCfg.providers[0]?.leases === true);
+	check(
+		"leases are on by default via the global default, not an explicit pool override",
+		leasesCfg.providers[0]?.leases === undefined && leasesCfg.leases === true,
+	);
 	check("leases: false turns them off for one provider", leasesCfg.providers[1]?.leases === false);
 
 	// Empty pools stay so `/keygate add` can populate them.

@@ -23,6 +23,7 @@ const {
 	markExhausted,
 	clearExhausted,
 	clearAllActive,
+	keyFingerprint,
 } = await import("../state.ts");
 
 let checks = 0;
@@ -294,6 +295,88 @@ try {
 		check(
 			`corrupt case ${index}: no temp files left behind`,
 			readdirSync(baseDir).filter((name) => name.startsWith(`corrupt-${index}.json.`)).length === 0,
+		);
+	}
+
+	// -----------------------------------------------------------------------
+	// 7. #5 lock contention refuses unlocked writes; #7 fingerprint; #14 temp hardening
+	// -----------------------------------------------------------------------
+	{
+		const lockStateFile = join(baseDir, "locked-state.json");
+		const lockFile = `${lockStateFile}.lock`;
+		writeFileSync(lockStateFile, JSON.stringify(emptyState(), null, 2) + "\n", { mode: 0o600 });
+		writeFileSync(lockFile, `${process.pid}\n`, "utf8");
+		const locked = markExhausted("fireworks", "A", record, lockStateFile);
+		check(
+			"state write under a held lock returns a sanitized contention error",
+			locked.ok === false && /locked/i.test(locked.error),
+			JSON.stringify(locked),
+		);
+		check(
+			"state write under a held lock performs no unlocked update",
+			loadState(lockStateFile).state.providers.fireworks === undefined,
+		);
+		rmSync(lockFile, { force: true });
+		check(
+			"state write succeeds after the lock is released",
+			markExhausted("fireworks", "A", record, lockStateFile).ok === true,
+		);
+	}
+
+	{
+		const fingerprint = keyFingerprint("sk-secret-value-1234");
+		check(
+			"keyFingerprint is a deterministic non-secret SHA-256 hex prefix",
+			/^[0-9a-f]{32}$/.test(fingerprint) &&
+				!fingerprint.includes("sk-secret") &&
+				keyFingerprint("sk-secret-value-1234") === fingerprint &&
+				keyFingerprint("sk-other-value-5678") !== fingerprint,
+			fingerprint,
+		);
+		const fpFile = join(baseDir, "fingerprint-state.json");
+		const fpRecord = { at: 5, reason: "402 credits depleted", status: 402, fingerprint };
+		check("markExhausted persists a fingerprint", markExhausted("p", "A", fpRecord, fpFile).ok === true);
+		loaded = loadState(fpFile);
+		check(
+			"loadState round-trips the exhaustion fingerprint",
+			loaded.state.providers.p?.exhausted?.A?.fingerprint === fingerprint,
+			JSON.stringify(loaded.state),
+		);
+		writeFileSync(
+			fpFile,
+			JSON.stringify({
+				version: 1,
+				providers: { p: { exhausted: { A: { at: 1, reason: "r", fingerprint: "sk-secret-should-be-dropped" } } } },
+			}),
+			"utf8",
+		);
+		loaded = loadState(fpFile);
+		check(
+			"loadState drops a non-hex fingerprint and never leaks it",
+			loaded.state.providers.p?.exhausted?.A?.fingerprint === undefined &&
+				!JSON.stringify(loaded).includes("sk-secret"),
+			JSON.stringify(loaded),
+		);
+	}
+
+	{
+		const hardenDir = mkdtempSync(join(baseDir, "harden-"));
+		const hardenFile = join(hardenDir, "state.json");
+		const predictable = `${hardenFile}.${process.pid}.keygate.tmp`;
+		writeFileSync(predictable, "PREDICTABLE JUNK", { mode: 0o644 });
+		const saved = saveActive("fireworks", "A", hardenFile);
+		const mode = statSync(hardenFile).mode & 0o777;
+		check(
+			"state atomic writer creates a unique 0600 temp and does not reuse the predictable path",
+			saved.ok === true &&
+				(!isPosix || mode === 0o600) &&
+				readFileSync(predictable, "utf8") === "PREDICTABLE JUNK",
+			JSON.stringify({ saved, mode: mode.toString(8) }),
+		);
+		check(
+			"state atomic writer leaves only the pre-existing predictable temp file",
+			readdirSync(hardenDir).filter((name) => name.startsWith("state.json.") && name.endsWith(".keygate.tmp")).length === 1,
+			readdirSync(hardenDir).join(","),
 		);
 	}
 } finally {

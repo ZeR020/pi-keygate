@@ -28,10 +28,10 @@ import {
 	writeBackTriggers,
 } from "./config.ts";
 import {
+	accountNameLabel,
 	attributeCredential,
 	checkTripwire,
 	detectIdentity,
-	identityLabel,
 	resolveUserPath,
 	validateIdentityPath,
 	type Identity,
@@ -69,6 +69,7 @@ import {
 	mergeSnapshots,
 	quotaHasSource,
 	readSnapshotFromHeaders,
+	sanitizeErrorText,
 } from "./quota.ts";
 import {
 	initAccountStates,
@@ -87,6 +88,7 @@ import {
 	loadState,
 	markExhausted,
 	saveActive,
+	keyFingerprint,
 } from "./state.ts";
 import type { QuotaCacheRecord } from "./quota-cache.ts";
 import type { QuotaProbes } from "./quota-probe.ts";
@@ -121,7 +123,8 @@ type TriggerKey = (typeof TRIGGER_KEYS)[number];
 function trace(message: string): void {
 	if (!TRACE_PATH) return;
 	try {
-		appendFileSync(TRACE_PATH, `${new Date().toISOString()} ${message}\n`, "utf8");
+		const safe = sanitizeErrorText(message);
+		appendFileSync(TRACE_PATH, `${new Date().toISOString()} ${safe}\n`, "utf8");
 	} catch {
 		// tracing must never break a request
 	}
@@ -132,10 +135,11 @@ function notify(
 	message: string,
 	kind: "info" | "warning" | "error" = "warning",
 ): void {
-	trace(`notify ${kind} ${message.split("\n")[0] ?? message}`);
+	const safeMessage = sanitizeErrorText(message);
+	trace(`notify ${kind} ${safeMessage.split("\n")[0] ?? safeMessage}`);
 	if (!ui) return;
 	try {
-		ui.notify(message, kind);
+		ui.notify(safeMessage, kind);
 	} catch {
 		// No UI available (print mode, headless).
 	}
@@ -231,6 +235,7 @@ export interface SetGlobalSettingResult extends ActionResult {
 
 export interface AddEntriesResult extends ActionResult {
 	added: number;
+	skipped?: Array<{ name: string; reason: "name" | "value" }>;
 }
 
 export type CaptureOAuthResult =
@@ -636,7 +641,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			kind: providerCfg.kind,
 			triggers: resolveTriggers(config?.triggers ?? DEFAULT_TRIGGERS, providerCfg.triggers),
 			rotationTriggers: compiledTriggers,
-			leases: providerCfg.leases !== false,
+			leases: providerCfg.leases ?? config?.leases ?? true,
 			strategy: providerCfg.strategy ?? "failover",
 			quota: providerCfg.quota,
 			quotaFooter: providerCfg.quota?.footer === true,
@@ -655,10 +660,23 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			busy: [],
 		};
 		const providerState = state.providers[providerId];
-		if (providerState?.exhausted) {
+		const exhaustedRecords = providerState?.exhausted;
+		if (exhaustedRecords) {
 			for (const key of rt.keys) {
-				const record = providerState.exhausted[key.name];
-				if (record) key.exhausted = { ...record };
+				const record = exhaustedRecords[key.name];
+				if (!record) continue;
+				if (
+					rt.kind === "keys" &&
+					record.fingerprint !== undefined &&
+					record.fingerprint !== keyFingerprint(key.value)
+				) {
+					const result = clearExhausted(providerId, key.name);
+					if (!result.ok) notifyStateError(result.error);
+					rememberClearedExhausted(providerId, key.name);
+					trace(`cleared exhausted ${providerId} ${key.name} (key replaced; fingerprint mismatch)`);
+					continue;
+				}
+				key.exhausted = { ...record };
 			}
 		}
 		if (typeof providerState?.active === "string") {
@@ -758,7 +776,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			if (rt) rt.injecting = true;
 			return true;
 		} catch (error) {
-			const detail = error instanceof Error ? error.message : String(error);
+			const detail = sanitizeErrorText(error, [key]);
 			if (!lastErrorNotified) {
 				lastErrorNotified = true;
 				notify(ctx.ui, `🔑 keygate: setRuntimeApiKey(${providerId}) failed — ${detail}`, "error");
@@ -854,6 +872,30 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		return true;
 	}
 
+	async function ensureOverlayCleared(
+		providerId: string,
+		ctx: ExtensionContext,
+	): Promise<boolean> {
+		const result = await clearOverlay(
+			credentialApi?.removeRuntimeApiKey.bind(credentialApi),
+			providerId,
+		);
+		if (!result.ok) {
+			trace(`oauth overlay clear failed ${providerId} (${result.error})`);
+			if (!lastErrorNotified) {
+				lastErrorNotified = true;
+				notify(
+					ctx.ui,
+					`🔑 keygate: cannot install OAuth credentials for ${providerId} — ${result.error}. OAuth pools are inert for this provider.`,
+					"error",
+				);
+			}
+			return false;
+		}
+		injected.delete(providerId);
+		return true;
+	}
+
 	/** Capture pi's live credential back into the slot it actually belongs to. */
 	async function captureAccount(
 		rt: ProviderRuntime,
@@ -913,7 +955,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			if (!picked) {
 				const where =
 					attribution.kind === "ambiguous"
-						? `ambiguous: ${attribution.names.join(", ")} share ${attribution.via}=${attribution.value}`
+						? `ambiguous: ${attribution.names.join(", ")} share ${attribution.via}`
 						: attribution.kind === "none"
 							? attribution.reason
 							: "no attributable slot";
@@ -921,7 +963,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				if (attribution.kind === "ambiguous") {
 					notify(
 						uiCtx,
-						`🔑 keygate: not saving a refreshed ${rt.providerId} credential — ${where}. Two pool accounts share that identity, so writing could overwrite the wrong one. Nothing was written; set "identityPath" for this provider to tell them apart.`,
+						`🔑 keygate: not saving a refreshed ${rt.providerId} credential — ${where}. Writing could overwrite the wrong account. Nothing was written; set "identityPath" for this provider to tell them apart.`,
 						"warning",
 					);
 				}
@@ -995,7 +1037,13 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		status: number,
 		now: number,
 	): void {
-		const record: ExhaustedRecord = { at: now, reason, status };
+		const fingerprint = rt.kind === "keys" ? keyFingerprint(key.value) : undefined;
+		const record: ExhaustedRecord = {
+			at: now,
+			reason,
+			status,
+			...(fingerprint !== undefined ? { fingerprint } : {}),
+		};
 		key.exhausted = record;
 		key.lastStatus = "exhausted";
 		const result = markExhausted(rt.providerId, key.name, record);
@@ -1015,7 +1063,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		const viable = (credential: KeyState["credential"]): credential is NonNullable<KeyState["credential"]> =>
 			credential !== undefined && credential.expires > Date.now();
 		let chosen = live;
-		let choice = live ? `pi's credential${identityLabel(live) ? ` for ${identityLabel(live)}` : ""}` : "";
+		let choice = live ? "pi's credential" : "";
 		if (!viable(chosen) && viable(active?.credential)) {
 			chosen = active.credential;
 			choice = `active pool account ${active.name}`;
@@ -1056,29 +1104,44 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		if (!storeApi || rt.kind !== "oauth") return;
 		const live = await captureCredential(storeApi, rt.providerId);
 		if (!live) return;
-		const identity = resolveIdentity(live, rt.identityPath);
-		if (!identity) {
-			trace(`drift skip ${rt.providerId} (credential carries no readable identity)`);
-			return;
-		}
-		const slot = rt.keys.find((key) => {
-			if (!key.credential) return false;
-			const other = resolveIdentity(key.credential, rt.identityPath);
-			return other?.value === identity.value;
+		const detected = resolveIdentity(live, rt.identityPath);
+		const via = detected?.via ?? "no readable identity";
+		const attribution = attributeCredential({
+			credential: live,
+			states: rt.keys,
+			activeName: rt.keys[rt.currentIndex]?.name,
+			expectedName: undefined,
+			installedByUs: false,
+			identityPath: rt.identityPath,
 		});
-		if (!slot) {
-			trace(`drift unknown ${rt.providerId} (pi holds ${identity.value}, no pool slot has it)`);
-			const warnKey = `${rt.providerId}:${identity.value}`;
+		if (attribution.kind === "ambiguous") {
+			trace(`drift ambiguous ${rt.providerId} (${attribution.names.join(", ")} share ${attribution.via})`);
+			const warnKey = `${rt.providerId}:ambiguous:${attribution.via}`;
 			if (!driftUnknownReported.has(warnKey)) {
 				driftUnknownReported.add(warnKey);
 				notify(
 					uiCtx,
-					`🔑 keygate: pi is signed in as ${identity.value} for ${rt.providerId}, but no pool account has that identity. The pool will overwrite it on the next rotation. Add it as an account, or /login as a pooled one.`,
+					`🔑 keygate: not saving pi's current ${rt.providerId} login — it matches more than one pool account (${attribution.names.join(", ")}) via ${attribution.via}. Nothing was written; set "identityPath" to disambiguate.`,
 					"warning",
 				);
 			}
 			return;
 		}
+		if (attribution.kind !== "match") {
+			trace(`drift unknown ${rt.providerId} (no pool slot matches login via ${via})`);
+			const warnKey = `${rt.providerId}:unknown:${via}`;
+			if (!driftUnknownReported.has(warnKey)) {
+				driftUnknownReported.add(warnKey);
+				notify(
+					uiCtx,
+					`🔑 keygate: pi is signed in for ${rt.providerId} with an identity (${via}) that no pool account matches. The pool will overwrite it on the next rotation. Add it as an account, or /login as a pooled one.`,
+					"warning",
+				);
+			}
+			return;
+		}
+		const slot = rt.keys[attribution.index];
+		if (!slot) return;
 		if (!isNewer(live, slot.credential)) return;
 		const tripwire = checkTripwire({
 			target: slot,
@@ -1089,7 +1152,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			trace(`drift refused ${rt.providerId} (${tripwire.reason})`);
 			return;
 		}
-		trace(`drift ${rt.providerId}: pi holds a newer credential for ${slot.name} (via ${identity.via})`);
+		trace(`drift ${rt.providerId}: pi holds a newer credential for ${slot.name} (via ${attribution.via})`);
 		slot.credential = live;
 		persistCredential(rt, slot.name, live);
 	}
@@ -1102,7 +1165,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				await captureDrift(rt);
 			} catch (error) {
 				trace(
-					`drift error ${rt.providerId} (${error instanceof Error ? error.message : String(error)})`,
+					`drift error ${rt.providerId} (${sanitizeErrorText(error)})`,
 				);
 			}
 		}
@@ -1117,11 +1180,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		if (!entry) return undefined;
 		if (rt.kind === "oauth") {
 			await captureAccount(rt, rt.keys[rt.currentIndex]);
-			await clearOverlay(
-				credentialApi?.removeRuntimeApiKey.bind(credentialApi),
-				rt.providerId,
-			);
-			injected.delete(rt.providerId);
+			if (!(await ensureOverlayCleared(rt.providerId, ctx))) return undefined;
 			if (!(await applyAccount(rt.providerId, entry, ctx))) return undefined;
 			setActive(rt, idx);
 			recordUse(entry);
@@ -1230,30 +1289,25 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			const rt = runtimes.get(providerId);
 			if (!rt || rt.currentIndex >= 0 || rt.keys.length === 0) continue;
 			if (providerCfg.kind === "oauth") {
-				await clearOverlay(
-					credentialApi?.removeRuntimeApiKey.bind(credentialApi),
-					providerId,
-				);
-				injected.delete(providerId);
+				if (!(await ensureOverlayCleared(providerId, ctx))) continue;
 			}
 			const idx = pickNextKey(rt.keys, rt.resumeIndex, Date.now(), leasedIndices(rt));
 			if (idx < 0) continue;
 			const key = rt.keys[idx];
 			if (!key) continue;
 			if (providerCfg.kind === "oauth") {
+				if (!(await applyAccount(providerId, key, ctx))) continue;
 				setActive(rt, idx);
 				recordUse(key);
-				if (await applyAccount(providerId, key, ctx)) {
-					await captureAccount(rt, key);
-					accounted += 1;
-					trace(`oauth install ${providerId} -> ${key.name} (${rt.keys.length} account(s))`);
-				}
+				await captureAccount(rt, key);
+				accounted += 1;
+				trace(`oauth install ${providerId} -> ${key.name} (${rt.keys.length} account(s))`);
 				continue;
 			}
-			setActive(rt, idx);
-			recordUse(key);
 			takeLease(rt, idx);
 			if (await applyKey(providerId, key.value, ctx)) {
+				setActive(rt, idx);
+				recordUse(key);
 				newlyBootstrapped += 1;
 				trace(`bootstrap ${providerId} -> ${key.name}`);
 			} else {
@@ -1398,7 +1452,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			const mod = await import("./quota-cache.ts");
 			return { mod, store: new mod.QuotaCacheStore(leaseDir()) };
 		} catch (error) {
-			trace(`quota cache unavailable ${error instanceof Error ? error.message : String(error)}`);
+			trace(`quota cache unavailable ${sanitizeErrorText(error)}`);
 			return undefined;
 		}
 	}
@@ -1496,7 +1550,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			}
 			ctx.ui.setStatus(QUOTA_STATUS_KEY, styled);
 		} catch (error) {
-			trace(`quota footer unavailable ${error instanceof Error ? error.message : String(error)}`);
+			trace(`quota footer unavailable ${sanitizeErrorText(error)}`);
 		}
 	}
 
@@ -1676,7 +1730,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	): void {
 		if (paused || !hasEndpointQuota()) return;
 		void refreshQuota(ctx, opts).catch((error) => {
-			trace(`quota refresh error ${error instanceof Error ? error.message : String(error)}`);
+			trace(`quota refresh error ${sanitizeErrorText(error)}`);
 		});
 	}
 
@@ -1698,6 +1752,10 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		ensurePrepared(ctx);
 		if (!config) return;
 		uiCtx = ctx.ui;
+		for (const rt of runtimes.values()) {
+			rt.continuations = 0;
+			rt.pendingContinue = false;
+		}
 		if (hasOAuthRuntimes()) await reconcileCredentials();
 		await activate(ctx);
 		if (hasEndpointQuota()) {
@@ -1960,6 +2018,12 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			};
 		}
 		const entry = matched.entry;
+		if (entry.exhausted !== undefined) {
+			return {
+				ok: false,
+				error: `"${entry.name}" in ${found.pool.name} is persistently exhausted. Re-enable it first with /keygate enable ${found.pool.name} ${entry.name}.`,
+			};
+		}
 		const idx = rt.keys.indexOf(entry);
 		const previous = rt.currentIndex >= 0 ? rt.keys[rt.currentIndex]?.name : undefined;
 		const installed = rt.kind === "keys" ? injected.has(found.providerId) : rt.injecting;
@@ -1981,11 +2045,12 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		}
 		if (rt.kind === "oauth") {
 			await captureAccount(rt, rt.currentIndex >= 0 ? rt.keys[rt.currentIndex] : undefined);
-			await clearOverlay(
-				credentialApi?.removeRuntimeApiKey.bind(credentialApi),
-				rt.providerId,
-			);
-			injected.delete(rt.providerId);
+			if (!(await ensureOverlayCleared(rt.providerId, ctx))) {
+				return {
+					ok: false,
+					error: `could not clear the API-key overlay before installing ${entry.name} for ${rt.providerId}.`,
+				};
+			}
 			if (!(await applyAccount(rt.providerId, entry, ctx))) {
 				return {
 					ok: false,
@@ -2214,7 +2279,10 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			}
 			if (typeof patch.leases === "boolean") {
 				config.leases = patch.leases;
-				for (const rt of runtimes.values()) rt.leases = patch.leases;
+				for (const rt of runtimes.values()) {
+					const poolCfg = config.providers.find((candidate) => candidate.name === rt.configName);
+					rt.leases = poolCfg?.leases ?? config.leases;
+				}
 			}
 		}
 		return { ok: true, updated: result.updated };
@@ -2333,7 +2401,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		const result = writeBackBulkKeys(name, keys);
 		if ("error" in result) return { ok: false, error: result.error, added: 0 };
 		if (result.updated > 0) await reloadAll(ctx);
-		return { ok: true, added: result.updated };
+		return { ok: true, added: result.updated, skipped: result.skipped };
 	}
 
 	async function captureOAuthAccount(
@@ -2445,8 +2513,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				return { ok: true, action: "updated", name: existing.name, updated: updated.updated };
 			}
 		}
-		const pathLabel = identityPath ? resolveUserPath(credential, identityPath)?.value : undefined;
-		const autoLabel = pathLabel ?? identityLabel(credential);
+		const autoLabel = accountNameLabel(credential, identityPath);
 		const base =
 			explicit ??
 			(autoLabel && /^[A-Za-z0-9._@+-]{1,40}$/.test(autoLabel)

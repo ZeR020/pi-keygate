@@ -19,8 +19,8 @@ const {
 	formatTriggerOverride,
 	openKeyGateTui,
 	renderTui,
+	settingsRows,
 } = await import("../tui.ts");
-
 let checks = 0;
 let failures = 0;
 const check = (label, ok, detail) => {
@@ -591,11 +591,12 @@ try {
 	// 5. Bulk import summary with zero secret leakage
 	// ------------------------------------------------------------------------
 	check(
-		"bulk summary reports added, duplicate and invalid counts",
+		"bulk summary reports added, duplicate, collision and invalid counts",
 		formatBulkSummary({ added: 2, duplicates: 1, invalid: 1 }) === "Added 2 keys · 1 duplicate skipped · 1 invalid" &&
 			formatBulkSummary({ added: 1, duplicates: 0, invalid: 0 }) === "Added 1 key" &&
-			formatBulkSummary({ added: 0, duplicates: 0, invalid: 0 }) === "No keys found",
-		`${formatBulkSummary({ added: 2, duplicates: 1, invalid: 1 })} | ${formatBulkSummary({ added: 1, duplicates: 0, invalid: 0 })} | ${formatBulkSummary({ added: 0, duplicates: 0, invalid: 0 })}`,
+			formatBulkSummary({ added: 0, duplicates: 0, invalid: 0 }) === "No keys found" &&
+			formatBulkSummary({ added: 1, duplicates: 0, invalid: 0, skipped: 1 }) === "Added 1 key · 1 collision skipped",
+		`${formatBulkSummary({ added: 2, duplicates: 1, invalid: 1 })} | ${formatBulkSummary({ added: 1, duplicates: 0, invalid: 0 })} | ${formatBulkSummary({ added: 0, duplicates: 0, invalid: 0 })} | ${formatBulkSummary({ added: 1, duplicates: 0, invalid: 0, skipped: 1 })}`,
 	);
 
 	{
@@ -645,6 +646,57 @@ try {
 				/cannot read/.test(session.view.status.text) &&
 				controller.calls.addKeysBulk.length === before,
 			session.view.status?.text,
+		);
+	}
+
+	// #11 authoritative persisted counts: a controller collision is reported, never "Added 1".
+	{
+		const local = createController();
+		local.addKeysBulk = async (_ctx, provider, keys) => {
+			local.calls.addKeysBulk.push([provider, keys.map((entry) => ({ ...entry }))]);
+			return {
+				ok: true,
+				added: 0,
+				skipped: [{ name: keys[0]?.name ?? "key", reason: "name" }],
+			};
+		};
+		const session = new KeyGateTuiSession(local);
+		const ctx = createCtx({ editor: () => "newlabel=sk-new-0001\n" });
+		session.refresh(ctx);
+		await session.handleIntent(ctx, { kind: "bulk-add", provider: "fireworks" });
+		check(
+			"#11 bulk import reports authoritative zero saved and skipped collisions instead of success",
+			local.calls.addKeysBulk.length === 1 &&
+				session.view.status?.tone === "warning" &&
+				session.view.status?.text === "No keys added · 1 collision skipped" &&
+				!leaked(session.view.status?.text ?? ""),
+			session.view.status?.text,
+		);
+	}
+
+	// #12 inherited provider leases display the live global default instead of losing inheritance.
+	{
+		const local = createController();
+		local.config.providers[0].leases = undefined;
+		const session = new KeyGateTuiSession(local);
+		const ctx = createCtx();
+		session.refresh(ctx);
+		const view = { ...session.view, settingsProvider: 0 };
+		const inheritRow = settingsRows(session.snapshot, view).find(
+			(row) => row.section === "provider" && row.id === "leases",
+		);
+		local.config.leases = false;
+		session.refresh(ctx);
+		const offRow = settingsRows(session.snapshot, { ...session.view, settingsProvider: 0 }).find(
+			(row) => row.section === "provider" && row.id === "leases",
+		);
+		check(
+			"#12 provider leases row shows inherited global value and updates when global changes",
+			inheritRow?.value === "Inherit (ON)" &&
+				inheritRow?.tone === "dim" &&
+				inheritRow?.hint === "Use global setting" &&
+				offRow?.value === "Inherit (OFF)",
+			JSON.stringify({ inheritRow, offRow }),
 		);
 	}
 

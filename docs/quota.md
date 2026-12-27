@@ -263,10 +263,13 @@ billing fact, about spending an allowance).
   entry in effect.
 - **Requirements.** A `quota` block. The strategy reads each entry once while it has no reading, so the
   first pass gives it something to compare; after that an entry still without a reading sorts last, and
-  a pool with nothing rankable at all behaves as `round-robin`.
+  a pool with nothing rankable at all falls back to `round-robin` over non-spent entries.
 - **Degradation.** No reading, or a failed probe, changes nothing: ordering only ever sorts an entry
-  later, it never excludes one. An entry with no reading is picked as `round-robin` would pick it — and
-  an *aged* reading is still a reading, so it still orders until that entry is read again.
+  later, it never excludes one. An entry with no reading is picked as `round-robin` would pick it —
+  except that an entry whose primary bucket is known spent (`exhausted: true`, `usedPct >= 100`, or
+  `remaining <= 0`, even a balance with no reset time) is excluded from the fallback too, so the
+  picker never selects a zero-balance key when nothing ranks. An *aged* reading is still a reading,
+  so it still orders until that entry is read again.
 
 ## `/keygate quota`, and the footer
 

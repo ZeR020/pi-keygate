@@ -90,20 +90,25 @@ export function recordUse(state: KeyState): void {
 /**
  * Pick the next key to try.
  *
- * Priority: preferred entry (normalized modulo pool length), next available in
- * cycle order, then the non-exhausted entry whose benches clear soonest.
+ * Priority: preferred entry (negative clamps to 0; otherwise normalized modulo
+ * pool length), next available in cycle order, then the non-exhausted entry
+ * whose benches clear soonest. An optional `exclude` predicate removes entries
+ * (for example known-spent quota balances) from every candidate set.
  * A lease is a preference, never a deadlock. Returns -1 for an empty pool or
- * when every entry is persistently exhausted.
+ * when every entry is persistently exhausted or excluded.
  */
 export function pickNextKey(
 	states: KeyState[],
 	preferredIndex: number,
 	now: number,
 	leased?: ReadonlySet<number>,
+	exclude?: (state: KeyState) => boolean,
 ): number {
 	const len = states.length;
 	if (len === 0) return -1;
-	if (states.every((s) => s?.exhausted !== undefined)) return -1;
+	const isExcluded = (state: KeyState | undefined): boolean =>
+		state === undefined || exclude?.(state) === true;
+	if (states.every((s) => s?.exhausted !== undefined || isExcluded(s))) return -1;
 
 	const start = preferredIndex < 0 ? 0 : preferredIndex % len;
 	const order: number[] = [];
@@ -113,12 +118,12 @@ export function pickNextKey(
 
 	for (const idx of order) {
 		const s = states[idx];
-		if (s && isAvailable(s, now) && !(leased?.has(idx) ?? false)) return idx;
+		if (s && !isExcluded(s) && isAvailable(s, now) && !(leased?.has(idx) ?? false)) return idx;
 	}
 	// Every available entry is leased: reuse one rather than refusing to rotate.
 	for (const idx of order) {
 		const s = states[idx];
-		if (s && isAvailable(s, now)) return idx;
+		if (s && !isExcluded(s) && isAvailable(s, now)) return idx;
 	}
 
 	// All non-exhausted entries are benched: pick the one clearing soonest.
@@ -126,7 +131,7 @@ export function pickNextKey(
 	let bestUntil = Number.POSITIVE_INFINITY;
 	for (let i = 0; i < len; i++) {
 		const s = states[i];
-		if (!s || s.exhausted !== undefined) continue;
+		if (!s || s.exhausted !== undefined || isExcluded(s)) continue;
 		const until = availableAt(s);
 		if (until < bestUntil) {
 			bestUntil = until;
@@ -339,7 +344,13 @@ function pickQuotaFirst(
 	if (free >= 0) return free;
 	const busy = pick(false);
 	if (busy >= 0) return busy;
-	return pickNextKey(states, (currentIndex + 1) % states.length, now, leased);
+	return pickNextKey(
+		states,
+		(currentIndex + 1) % states.length,
+		now,
+		leased,
+		(state) => isBucketSpent(primaryBucket(state.quota)),
+	);
 }
 
 function pickRandom(

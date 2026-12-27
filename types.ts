@@ -47,6 +47,8 @@ export interface ExhaustedRecord {
 	at: number;
 	reason: string;
 	status?: number;
+	/** Non-secret SHA-256 hex fingerprint of the exhausted API key (never the key itself). */
+	fingerprint?: string;
 }
 
 export interface ProviderState {
@@ -96,7 +98,7 @@ export interface ProviderConfig {
 	quota?: QuotaConfig;
 	/** Account identity path (`level1` or `level1:level2`) for OAuth refresh attribution. */
 	identityPath?: string;
-	/** Coordinate this pool across concurrent pi processes via entry leases. */
+	/** Explicit per-provider override; undefined inherits the top-level `leases` default. */
 	leases?: boolean;
 }
 

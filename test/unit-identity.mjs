@@ -18,11 +18,13 @@
 
 
 const {
+	accountNameLabel,
 	attributeCredential,
 	checkTripwire,
 	decodeValue,
 	detectIdentity,
 	identityLabel,
+	isSensitiveIdentityVia,
 	resolveUserPath,
 	validateIdentityPath,
 } = await import("../identity.ts");
@@ -205,7 +207,13 @@ console.log("\n--- regression: the tripwire refuses a cross-account write ---");
 // the live credential is A's, the target slot holds B's.
 const trip = checkTripwire({ target: slot("acct-student", credB()), credential: liveIsA });
 check("a cross-account write is refused", trip.ok === false, trip.ok ? "allowed" : "");
-check("the refusal names both accounts", /user@example\.com/.test(trip.reason ?? "") && /student@example\.edu/.test(trip.reason ?? ""), trip.reason);
+check(
+	"#1 the refusal names the target slot and field paths, not raw identity values",
+	/^slot "acct-student" /.test(trip.reason ?? "") &&
+		/via access:email/.test(trip.reason ?? "") &&
+		!/user@example\.com|student@example\.edu/.test(trip.reason ?? ""),
+	trip.reason,
+);
 check("the refusal explains the source of each value", /via/.test(trip.reason ?? ""));
 
 // Same account: the ordinary write-back must NOT be blocked.
@@ -394,6 +402,84 @@ const wouldHaveIdentity = detectIdentity(wouldHaveBeen.credential)?.value;
 check(
 	"replay: stamping it onto acct-student would have made the slot claim acct-user1's login",
 	wouldHaveIdentity === "user@example.com" && wouldHaveBeen.name === "acct-student",
+);
+
+// ---------------------------------------------------------------------------
+// 7. Wave 7 regressions: #1 sensitive identity values, #2 clientId-only identity
+// ---------------------------------------------------------------------------
+
+const secretTarget = slot(
+	"slot-refresh",
+	cred({ access: "opaque-target", refresh: "TARGET_SECRET_REFRESH_AAA", expires: 1 }),
+);
+const secretLive = cred({ access: "opaque-live", refresh: "LIVE_SECRET_REFRESH_BBB", expires: 2 });
+const secretTrip = checkTripwire({
+	target: secretTarget,
+	credential: secretLive,
+	identityPath: "refresh",
+});
+check(
+	"#1 tripwire with identityPath refresh refuses without exposing either token",
+	secretTrip.ok === false &&
+		!/SECRET_REFRESH/.test(JSON.stringify(secretTrip)) &&
+		/^slot "slot-refresh" /.test(secretTrip.reason) &&
+		/via refresh/.test(secretTrip.reason),
+	secretTrip.ok ? "allowed" : secretTrip.reason,
+);
+check(
+	"#1 sensitive identity paths are recognized by field name",
+	isSensitiveIdentityVia("refresh") &&
+		isSensitiveIdentityVia("access") &&
+		isSensitiveIdentityVia("access:token") &&
+		!isSensitiveIdentityVia("access:email"),
+);
+const opaqueWithRefresh = cred({ access: "opaque", refresh: "REFRESH_SECRET_NAME_XYZ" });
+check(
+	"#1 accountNameLabel refuses a sensitive identityPath value",
+	accountNameLabel(opaqueWithRefresh, "refresh") === undefined,
+	String(accountNameLabel(opaqueWithRefresh, "refresh")),
+);
+const claimWithRefresh = cred({
+	access: jwt({ email: "named@example.com" }),
+	refresh: "REFRESH_SECRET_NAME_XYZ",
+});
+check(
+	"#1 accountNameLabel still falls back to a safe claim",
+	accountNameLabel(claimWithRefresh, "refresh") === "named@example.com",
+	String(accountNameLabel(claimWithRefresh, "refresh")),
+);
+
+check(
+	"#2 detectIdentity ignores a lone clientId",
+	detectIdentity(cred({ access: "opaque", refresh: "R-C", clientId: "shared-client-id" })) === undefined,
+);
+const sharedClientSlots = [
+	slot("A", cred({ access: "opaque-a", refresh: "R-A", clientId: "shared-client-id" })),
+	slot("B", cred({ access: "opaque-b", refresh: "R-B", clientId: "shared-client-id" })),
+];
+const sharedClientOnly = attributeCredential({
+	credential: cred({ access: "opaque-x", refresh: "R-X", clientId: "shared-client-id" }),
+	states: sharedClientSlots,
+	activeName: "A",
+	expectedName: undefined,
+	installedByUs: false,
+});
+check(
+	"#2 attribution never treats a shared clientId alone as account identity",
+	sharedClientOnly.kind === "none",
+	`${sharedClientOnly.kind}`,
+);
+const exactRefreshWins = attributeCredential({
+	credential: cred({ access: "opaque-b2", refresh: "R-B", clientId: "shared-client-id" }),
+	states: sharedClientSlots,
+	activeName: "A",
+	expectedName: undefined,
+	installedByUs: false,
+});
+check(
+	"#2 exact refresh equality still selects the right shared-clientId account",
+	exactRefreshWins.kind === "match" && exactRefreshWins.name === "B",
+	JSON.stringify(exactRefreshWins),
 );
 console.log(`\n${checks - failures}/${checks} identity checks pass`);
 if (failures > 0) process.exit(1);

@@ -57,12 +57,11 @@ const CLAIM_KEYS = [
 	"accountId",
 	"userID",
 	"machineID",
-	"clientId",
 	"projectId",
 ];
 
 /** Credential fields that name an account directly, with no decoding. */
-const BLOB_PATHS = ["accountId", "projectId", "userID", "machineID", "clientId"];
+const BLOB_PATHS = ["accountId", "projectId", "userID", "machineID"];
 
 /** True when a decoded string is sane text rather than binary. */
 function isText(value: string): boolean {
@@ -213,6 +212,43 @@ export function identityLabel(credential: OAuthCredential | undefined): string |
 	return detectIdentity(credential)?.value;
 }
 
+const SENSITIVE_IDENTITY_FIELDS: ReadonlySet<string> = new Set([
+	"access",
+	"refresh",
+	"id_token",
+	"access_token",
+	"refresh_token",
+	"token",
+	"secret",
+	"client_secret",
+	"password",
+	"code",
+]);
+
+/** True when an identity path names a raw credential/token rather than an account field. */
+export function isSensitiveIdentityVia(via: string): boolean {
+	const lower = via.trim().toLowerCase();
+	if (!lower) return false;
+	const colon = lower.lastIndexOf(":");
+	const leaf = colon >= 0 ? lower.slice(colon + 1) : lower;
+	return SENSITIVE_IDENTITY_FIELDS.has(leaf);
+}
+
+/** A credential value safe to use as a generated account name, if any. */
+export function accountNameLabel(
+	credential: OAuthCredential | undefined,
+	identityPath?: string,
+): string | undefined {
+	if (!credential) return undefined;
+	if (identityPath) {
+		const configured = resolveUserPath(credential, identityPath);
+		if (configured && !isSensitiveIdentityVia(configured.via)) return configured.value;
+	}
+	const auto = detectIdentity(credential);
+	if (auto && !isSensitiveIdentityVia(auto.via)) return auto.value;
+	return undefined;
+}
+
 // -----------------------------------------------------------------------------
 // Attribution
 // -----------------------------------------------------------------------------
@@ -357,6 +393,6 @@ export function checkTripwire(args: {
 
 	return {
 		ok: false,
-		reason: `slot "${target.name}" holds ${existing.value} (via ${existing.via}), but the live credential is ${incoming.value} (via ${incoming.via})`,
+		reason: `slot "${target.name}" holds a different account identity (via ${existing.via}); the live credential identifies another account (via ${incoming.via})`,
 	};
 }

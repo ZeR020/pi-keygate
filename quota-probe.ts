@@ -13,6 +13,7 @@ import {
 	parseRetryAfterMs,
 	readSnapshotFromBody,
 	retryPolicy,
+	sanitizeErrorText,
 	type RetryStep,
 } from "./quota.ts";
 
@@ -255,7 +256,7 @@ export class QuotaProbes {
 		try {
 			request = buildRequest(ctx, this.#env);
 		} catch (error) {
-			return { error: errorText(error), at: now };
+			return { error: errorText(error, ctx), at: now };
 		}
 		if (!request) {
 			return { error: "quota endpoint is not usable (missing url or credential)", at: now };
@@ -335,7 +336,7 @@ export class QuotaProbes {
 		} catch (error) {
 			// An abort here is ours by construction (nothing else holds the controller),
 			// so a transport's own abort wording is normalized to the same phrase.
-			return { retry: true, error: controller.signal.aborted ? "timed out" : errorText(error) };
+			return { retry: true, error: controller.signal.aborted ? "timed out" : errorText(error, ctx) };
 		} finally {
 			clearTimeout(abortTimer);
 			clearTimeout(guardTimer);
@@ -355,7 +356,7 @@ export class QuotaProbes {
 			if (!snapshot) return { error: "endpoint returned no recognisable quota fields", at: now };
 			return { snapshot, at: now };
 		} catch (error) {
-			return { error: errorText(error), at: now };
+			return { error: errorText(error, ctx), at: now };
 		}
 	}
 
@@ -385,8 +386,16 @@ function isRetryable(outcome: QuotaProbeResult | Retryable): outcome is Retryabl
 	return "retry" in outcome;
 }
 
-function errorText(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
+function errorText(error: unknown, ctx?: ProbeContext): string {
+	const secrets: string[] = [];
+	if (ctx) {
+		if (ctx.entry.value) secrets.push(ctx.entry.value);
+		const access = ctx.entry.credential?.access;
+		if (typeof access === "string" && access) secrets.push(access);
+		const refresh = ctx.entry.credential?.refresh;
+		if (typeof refresh === "string" && refresh) secrets.push(refresh);
+	}
+	return sanitizeErrorText(error, secrets);
 }
 
 /**

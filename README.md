@@ -6,9 +6,13 @@ Multiple API keys **or multiple OAuth logins** per provider · configurable fail
 persistent credit-exhaustion tracking · 3-tab interactive TUI · bulk key import ·
 no custom providers, no `globalThis.fetch` wrappers.
 
-Built for **pi 1.11.0** (and compatible with the pi 1.0.0 credential APIs). Auth, retries, OAuth,
-refresh, storage, and headers stay entirely inside pi; `pi-keygate` only chooses which credential pi
-resolves. Requests are byte-for-byte native except for the credential.
+Built for **pi 1.11.0** (and compatible with the pi 1.0.0 credential APIs). The repository's locked
+devDependency is `@earendil-works/pi-coding-agent` **1.0.0** (offline-safe lockfile), while typecheck
+(`tsc --noEmit`) and the credential-store probe (`npm run test:probe`) were also run against **1.11.0**
+in an isolated install; both pass, and the probe explicitly covers dual-auth `openai` alongside the
+other dual-auth providers. Auth, retries, OAuth, refresh, storage, and headers stay entirely inside
+pi; `pi-keygate` only chooses which credential pi resolves. Requests are byte-for-byte native except
+for the credential.
 
 > `pi-keygate` is an independent MIT-licensed fork of `@jeryjs/pi-keyrouter` v1.13.4.
 > Original project by [prevmaintainer](https://github.com/prevmaintainer), maintained and improved by
@@ -69,8 +73,10 @@ work out of the box without surprising permanent exhaustion:
 | `refreshFailed` (OAuth refresh failure) | **ON** | OAuth accounts only: cooldown and rotate away from a dead login. |
 
 Exhausted API keys stay skipped across pi restarts until you re-enable them with
-`/keygate enable <provider> [name|--all]` or `[r] Re-enable exhausted` in the TUI. Replacing a
-key's secret under the same name clears its exhaustion record automatically. OAuth quota limits use
+`/keygate enable <provider> [name|--all]` or `[r] Re-enable exhausted` in the TUI. Manual pinning of an
+exhausted key is refused until it is re-enabled. Persistent records store a non-secret SHA-256 fingerprint
+of the key: replacing a key's secret under the same name (even while pi is stopped) clears its exhaustion
+record automatically on restart, while the exact same exhausted key stays skipped. OAuth quota limits use
 temporary cooldowns because subscription windows reset.
 
 `/keygate reset` hands providers back to pi's own credentials, clears active pointers/overlays,
@@ -93,9 +99,12 @@ can still add matches):
 | **`openai`** (built-in, dual-auth) | ChatGPT subscription `429` codes (`subscription_sharing_usage_limit_exceeded` and workspace variant) → quota on accounts pools. OpenAI billing `insufficient_quota` / `"exceeded your current quota"` → quota (persistent on keys pools). Generic `429` → rate-limited; `401`/`403` → unauthorized; token-request failures → refresh-failed. |
 
 The generic fallback preserves the same safe split: strict billing depletion (`402`, `insufficient_quota`,
-`insufficient_credits`, `credit_balance_exhausted`, `out of budget`, `payment required`, `billing`)
-is quota; broad `quota exceeded`/`usage limit` wording on an API-key `429` is **rate-limited** (never
-permanent key death); `429` / rate-limit wording is rate-limited; `401`/`403` is unauthorized.
+`insufficient_credits`, `credit_balance_exhausted`, `out of budget`, `payment required`, explicit
+`billing depleted/exhausted/disabled` or `billing hard limit`) is quota; recognizable RPM/TPM/rate-limit
+wording takes precedence over generic `"plan and billing details"` advice and is **rate-limited** (so a
+mixed Gemini-style RPM `429` never permanently exhausts a funded key); broad `quota exceeded`/`usage limit`
+wording on an API-key `429` is **rate-limited** (never permanent key death); `429` / rate-limit wording is
+rate-limited; `401`/`403` is unauthorized.
 
 > **River cold-start catalog note:** `pi-river` may fetch its model catalog at startup with only a
 > seed credential. If you use a `river` pool with no key in `auth.json` or `RIVER_API_KEY`, the initial

@@ -25,7 +25,7 @@ import {
 } from "./config.ts";
 import type { DiscoveredProviderInfo, KeyGateController, ProviderRuntime } from "./index.ts";
 import { maskKey } from "./notification.ts";
-import { formatRemaining } from "./quota.ts";
+import { formatRemaining, sanitizeErrorText } from "./quota.ts";
 import type {
 	ApiKey,
 	KeyGateConfig,
@@ -166,7 +166,7 @@ export interface EntryView {
 }
 
 function sanitizeReason(raw: unknown): string {
-	return String(raw ?? "")
+	return sanitizeErrorText(String(raw ?? ""))
 		.replace(/\s+/g, " ")
 		.trim()
 		.slice(0, 80);
@@ -567,7 +567,7 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 		section: "provider",
 		id: "leases",
 		label: "Leases",
-		hint: "Use global setting",
+		hint: leases === undefined ? "Use global setting" : "Provider override",
 		value: leases === undefined ? formatTriggerOverride(config.leases, undefined) : leases ? "ON" : "OFF",
 		tone: leases === undefined ? "dim" : leases ? "success" : "muted",
 		action: { type: "cycle-provider-leases" },
@@ -609,9 +609,18 @@ export function parseSettingNumber(raw: string, action: Extract<SettingsAction, 
 // ---------------------------------------------------------------------------
 
 /** Counts only — never echoes key material. */
-export function formatBulkSummary(counts: { added: number; duplicates: number; invalid: number }): string {
+export function formatBulkSummary(counts: {
+	added: number;
+	duplicates: number;
+	invalid: number;
+	skipped?: number;
+}): string {
 	const extra: string[] = [];
 	if (counts.duplicates > 0) extra.push(`${counts.duplicates} duplicate${counts.duplicates === 1 ? "" : "s"} skipped`);
+	if ((counts.skipped ?? 0) > 0) {
+		const skipped = counts.skipped ?? 0;
+		extra.push(`${skipped} collision${skipped === 1 ? "" : "s"} skipped`);
+	}
 	if (counts.invalid > 0) extra.push(`${counts.invalid} invalid`);
 	if (counts.added === 0) {
 		return extra.length === 0 ? "No keys found" : `No keys added · ${extra.join(" · ")}`;
@@ -2539,7 +2548,10 @@ export class KeyGateTuiSession {
 		}
 		const result = await this.controller.captureOAuthAccount(ctx, provider);
 		if (!result.ok) {
-			this.view.status = { tone: "error", text: result.error ?? "Could not capture the current login." };
+			this.view.status = {
+				tone: "error",
+				text: sanitizeErrorText(result.error ?? "Could not capture the current login."),
+			};
 			return;
 		}
 		const text =
@@ -2613,23 +2625,34 @@ export class KeyGateTuiSession {
 		}
 
 		if ("error" in parsed) {
-			this.view.status = { tone: "error", text: `Import failed: ${parsed.error}` };
+			this.view.status = { tone: "error", text: `Import failed: ${sanitizeErrorText(parsed.error)}` };
 			return false;
 		}
-		const counts = { added: parsed.added.length, duplicates: parsed.duplicates.length, invalid: parsed.invalid };
+		const parsedCounts = { added: parsed.added.length, duplicates: parsed.duplicates.length, invalid: parsed.invalid };
 		if (parsed.added.length === 0) {
 			const text =
 				mode === "single"
 					? parsed.invalid > 0
 						? "Key not added — it must be at least 8 characters."
 						: "Key not added — that key is already in this pool."
-					: formatBulkSummary(counts);
+					: formatBulkSummary(parsedCounts);
 			this.view.status = { tone: "warning", text };
 			return false;
 		}
 		const result = await this.controller.addKeysBulk(ctx, provider, parsed.added);
 		if (!result.ok) {
-			this.view.status = { tone: "error", text: result.error ?? "Could not save the keys." };
+			this.view.status = { tone: "error", text: sanitizeErrorText(result.error ?? "Could not save the keys.") };
+			return false;
+		}
+		const collisions = result.skipped?.length ?? Math.max(0, parsed.added.length - result.added);
+		const counts = {
+			added: result.added,
+			duplicates: parsed.duplicates.length,
+			invalid: parsed.invalid,
+			skipped: collisions,
+		};
+		if (result.added === 0) {
+			this.view.status = { tone: "warning", text: formatBulkSummary(counts) };
 			return false;
 		}
 		this.view.status = { tone: "success", text: formatBulkSummary(counts) };
@@ -2648,7 +2671,7 @@ export class KeyGateTuiSession {
 		const result = await this.controller.removeEntry(ctx, provider, entry);
 		this.view.status = result.ok
 			? { tone: "success", text: `Removed ${entry} from ${provider}.` }
-			: { tone: "error", text: result.error ?? "Could not remove the entry." };
+			: { tone: "error", text: sanitizeErrorText(result.error ?? "Could not remove the entry.") };
 	}
 }
 
@@ -2745,7 +2768,7 @@ export class KeyGateTuiComponent implements Component {
 	}
 
 	private setStatus(tone: StatusTone, text: string): void {
-		this.session.view.status = { tone, text };
+		this.session.view.status = { tone, text: sanitizeErrorText(text) };
 	}
 
 	private switchTab(direction: 1 | -1): void {

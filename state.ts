@@ -1,6 +1,7 @@
 // state.ts — separate atomic runtime state store for pi-keygate.
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { createHash, randomBytes } from "node:crypto";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExhaustedRecord, KeyGateState, ProviderState } from "./types.ts";
 
@@ -34,9 +35,16 @@ function sanitizeRecord(raw: unknown): ExhaustedRecord | undefined {
 	if (typeof raw.reason !== "string") return undefined;
 	const record: ExhaustedRecord = { at: raw.at, reason: raw.reason };
 	if (typeof raw.status === "number") record.status = raw.status;
+	if (typeof raw.fingerprint === "string" && /^[0-9a-f]{16,64}$/i.test(raw.fingerprint)) {
+		record.fingerprint = raw.fingerprint.toLowerCase();
+	}
 	return record;
 }
 
+/** Non-secret one-way fingerprint of an API key for detecting offline replacements. */
+export function keyFingerprint(value: string): string {
+	return createHash("sha256").update(value).digest("hex").slice(0, 32);
+}
 function sanitizeState(raw: unknown): KeyGateState | undefined {
 	if (!isRecord(raw)) return undefined;
 	if (raw.providers !== undefined && !isRecord(raw.providers)) return undefined;
@@ -142,10 +150,10 @@ function releaseLock(lock: string): void {
 	}
 }
 
-function withLock<T>(file: string, fn: () => T): T {
+function withLock<T>(file: string, fn: () => T, onLockFailure: () => T): T {
 	const lock = `${file}.lock`;
 	const depth = writeLockDepth.get(lock) ?? 0;
-	if (depth === 0 && !acquireLock(lock)) return fn();
+	if (depth === 0 && !acquireLock(lock)) return onLockFailure();
 	writeLockDepth.set(lock, depth + 1);
 	try {
 		return fn();
@@ -161,17 +169,31 @@ function withLock<T>(file: string, fn: () => T): T {
 }
 
 function writeState(file: string, state: KeyGateState): SaveResult {
-	const temp = `${file}.${process.pid}.keygate.tmp`;
+	let temp: string | undefined;
 	try {
-		fs.mkdirSync(path.dirname(file), { recursive: true });
-		fs.writeFileSync(temp, `${JSON.stringify(state, null, 2)}\n`, { encoding: "utf-8", mode: 0o600 });
+		fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+		const data = `${JSON.stringify(state, null, 2)}\n`;
+		for (let attempt = 0; attempt < 5; attempt += 1) {
+			const candidate = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.keygate.tmp`;
+			try {
+				fs.writeFileSync(candidate, data, { encoding: "utf-8", flag: "wx", mode: 0o600 });
+				temp = candidate;
+				break;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			}
+		}
+		if (!temp) throw new Error("could not create a unique temp file");
 		fs.chmodSync(temp, 0o600);
 		fs.renameSync(temp, file);
+		temp = undefined;
 	} catch (error) {
-		try {
-			fs.rmSync(temp, { force: true });
-		} catch {
-			// Best effort cleanup.
+		if (temp) {
+			try {
+				fs.rmSync(temp, { force: true });
+			} catch {
+				// Best effort cleanup.
+			}
 		}
 		const code = (error as NodeJS.ErrnoException).code ?? "write error";
 		return { ok: false, error: `cannot write ${file}: ${code}` };
@@ -186,14 +208,18 @@ function mutateState<T>(
 	fail: (error: string) => T,
 ): T {
 	const target = file ?? statePath();
-	return withLock(target, () => {
-		const read = readState(target);
-		if (!read.ok) return fail(read.error);
-		const { changed, result } = mutate(read.state);
-		if (!changed) return unchanged;
-		const written = writeState(target, read.state);
-		return written.ok ? result : fail(written.error);
-	});
+	return withLock(
+		target,
+		() => {
+			const read = readState(target);
+			if (!read.ok) return fail(read.error);
+			const { changed, result } = mutate(read.state);
+			if (!changed) return unchanged;
+			const written = writeState(target, read.state);
+			return written.ok ? result : fail(written.error);
+		},
+		() => fail(`state file ${target} is locked by another writer; try again`),
+	);
 }
 
 function storeProvider(state: KeyGateState, providerId: string, provider: ProviderState): void {
@@ -205,7 +231,11 @@ function storeProvider(state: KeyGateState, providerId: string, provider: Provid
 }
 
 const sameRecord = (a: ExhaustedRecord | undefined, b: ExhaustedRecord): boolean =>
-	a !== undefined && a.at === b.at && a.reason === b.reason && a.status === b.status;
+	a !== undefined &&
+	a.at === b.at &&
+	a.reason === b.reason &&
+	a.status === b.status &&
+	a.fingerprint === b.fingerprint;
 
 /** Persist the active entry pointer; undefined clears it. */
 export function saveActive(
@@ -241,6 +271,9 @@ export function markExhausted(
 ): SaveResult {
 	const stored: ExhaustedRecord = { at: record.at, reason: record.reason };
 	if (record.status !== undefined) stored.status = record.status;
+	if (typeof record.fingerprint === "string" && /^[0-9a-f]{16,64}$/i.test(record.fingerprint)) {
+		stored.fingerprint = record.fingerprint.toLowerCase();
+	}
 	return mutateState<SaveResult>(
 		file,
 		(state) => {

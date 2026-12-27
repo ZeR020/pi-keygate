@@ -10,6 +10,7 @@
 // it freezes Pi's OAuth refresh.
 
 import { readStoredCredential } from "@earendil-works/pi-coding-agent";
+import { sanitizeErrorText } from "./quota.ts";
 import type { OAuthCredential } from "./types.ts";
 
 export type { OAuthCredential };
@@ -58,7 +59,10 @@ export async function installCredential(
 		await store.modify(providerId, async () => credential);
 		return { ok: true };
 	} catch (error) {
-		return { ok: false, error: error instanceof Error ? error.message : String(error) };
+		return {
+			ok: false,
+			error: sanitizeErrorText(error, [credential.access, credential.refresh]),
+		};
 	}
 }
 
@@ -88,11 +92,14 @@ export function hasStoredOAuthLogin(providerId: string): boolean {
 export async function clearOverlay(
 	removeRuntimeApiKey: ((providerId: string) => Promise<void>) | undefined,
 	providerId: string,
-): Promise<void> {
-	if (!removeRuntimeApiKey) return;
+): Promise<{ ok: true } | { ok: false; error: string }> {
+	if (typeof removeRuntimeApiKey !== "function") {
+		return { ok: false, error: "runtime API-key overlay removal is unavailable in this pi build" };
+	}
 	try {
 		await removeRuntimeApiKey(providerId);
+		return { ok: true };
 	} catch {
-		// Best effort.
+		return { ok: false, error: "could not clear the runtime API-key overlay" };
 	}
 }

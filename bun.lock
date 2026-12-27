@@ -3,7 +3,7 @@
   "configVersion": 0,
   "workspaces": {
     "": {
-      "name": "pi-keyrouter",
+      "name": "pi-keygate",
       "devDependencies": {
         "@earendil-works/pi-coding-agent": "1.0.0",
         "@types/node": "^25.9.1",

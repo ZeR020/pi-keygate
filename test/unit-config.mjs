@@ -1,7 +1,16 @@
 #!/usr/bin/env node
 // unit-config.mjs — config defaults, atomic writer, triggers/leases, bulk key parser.
 
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	readdirSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -126,7 +135,11 @@ try {
 			}),
 		JSON.stringify(overrides?.triggers),
 	);
-	check("top-level leases: false applies as the default to pools", inherits?.leases === false && loaded.leases === false);
+	check(
+		"top-level leases: false is the resolved global default, while inheriting pools keep no explicit override",
+		inherits?.leases === undefined && loaded.leases === false && (inherits?.leases ?? loaded.leases) === false,
+		JSON.stringify({ inherits: inherits?.leases, global: loaded.leases }),
+	);
 	check("per-provider leases: true overrides the top-level default", overrides?.leases === true);
 
 	// Invalid trigger values are ignored with a warning, not fatal.
@@ -149,7 +162,10 @@ try {
 		JSON.stringify({ triggers: invalidTriggers.triggers, warnings: invalidTriggers.warnings }),
 	);
 	check("top-level leases defaults to true when absent", invalidTriggers.leases === true);
-	check("provider leases inherits top-level true when absent", invalidTriggers.providers[0]?.leases === true);
+	check(
+		"provider leases stays undefined when absent so it inherits the resolved top-level true",
+		invalidTriggers.providers[0]?.leases === undefined && invalidTriggers.leases === true,
+	);
 
 	// Legacy fields are ignored; corrupt/non-object JSON does not throw or leak.
 	const corruptFile = join(root, "corrupt.json");
@@ -551,6 +567,101 @@ try {
 		"error" in missingBulk && /cannot read/.test(missingBulk.error) && !missingBulk.error.includes("sk-"),
 		JSON.stringify(missingBulk),
 	);
+
+	// #11 malformed empty-value assignments are rejected (never treated as bare keys).
+	const malformed = parseBulkKeys("longlabel=\nlabel=   \n", []);
+	check(
+		"parseBulkKeys rejects empty-value label= assignments as invalid",
+		malformed.added.length === 0 && malformed.invalid === 2,
+		JSON.stringify(malformed),
+	);
+
+	// #11 writeBackBulkKeys reports skipped collisions authoritatively, including unresolved env entries.
+	const collisionFile = join(root, "bulk-collisions.json");
+	writeFileSync(
+		collisionFile,
+		JSON.stringify({
+			providers: [
+				{
+					name: "envpool",
+					keys: [
+						{ name: "key-1", value: "$MISSING_BULK_KEY" },
+						{ name: "taken", value: "sk-duplicate-1" },
+					],
+				},
+			],
+		}),
+		"utf8",
+	);
+	process.env.PI_KEYGATE_CONFIG = collisionFile;
+	const collisionWrite = writeBackBulkKeys("envpool", [
+		{ name: "key-1", value: "sk-brand-new-1" },
+		{ name: "fresh", value: "sk-duplicate-1" },
+	]);
+	check(
+		"writeBackBulkKeys reports name and value collisions without saving them",
+		"updated" in collisionWrite &&
+			collisionWrite.updated === 0 &&
+			same(collisionWrite.skipped, [
+				{ name: "key-1", reason: "name" },
+				{ name: "fresh", reason: "value" },
+			]),
+		JSON.stringify(collisionWrite),
+	);
+	const collisionAfter = JSON.parse(readFileSync(collisionFile, "utf8"));
+	check(
+		"writeBackBulkKeys leaves unresolved env-backed entries untouched",
+		collisionAfter.providers[0].keys[0].value === "$MISSING_BULK_KEY" &&
+			collisionAfter.providers[0].keys.length === 2,
+		JSON.stringify(collisionAfter.providers[0].keys),
+	);
+
+	// #5 lock acquisition failure never performs an unlocked config write.
+	const lockDir = join(lockAgentDir, "extensions", ".pi-keygate-leases");
+	mkdirSync(lockDir, { recursive: true });
+	const lockConfigFile = join(root, "locked-config.json");
+	const lockSeed = JSON.stringify({ providers: [], notifications: "all" }, null, 2) + "\n";
+	writeFileSync(lockConfigFile, lockSeed, "utf8");
+	process.env.PI_KEYGATE_CONFIG = lockConfigFile;
+	const heldLock = join(lockDir, "config.lock");
+	writeFileSync(heldLock, `${process.pid}\n`, "utf8");
+	const lockedResult = writeBackSettings({ notifications: "quiet" });
+	check(
+		"config write under a held lock returns a sanitized contention error",
+		"error" in lockedResult && /locked/i.test(lockedResult.error) && !lockedResult.error.includes("sk-"),
+		JSON.stringify(lockedResult),
+	);
+	check("config write under a held lock leaves the file byte-identical", readFileSync(lockConfigFile, "utf8") === lockSeed);
+	rmSync(heldLock, { force: true });
+	const afterUnlock = writeBackSettings({ notifications: "quiet" });
+	check(
+		"config write succeeds after the lock is released",
+		"updated" in afterUnlock && afterUnlock.updated === 1 && JSON.parse(readFileSync(lockConfigFile, "utf8")).notifications === "quiet",
+		JSON.stringify(afterUnlock),
+	);
+
+	// #14 atomic writer uses a unique exclusive 0600 temp file and never reuses predictable paths.
+	const tempConfig = join(root, "temp-hardening.json");
+	writeFileSync(tempConfig, JSON.stringify({ providers: [], notifications: "all" }, null, 2) + "\n", { mode: 0o600 });
+	process.env.PI_KEYGATE_CONFIG = tempConfig;
+	const predictable = `${tempConfig}.${process.pid}.keygate.tmp`;
+	writeFileSync(predictable, "PREDICTABLE JUNK", { mode: 0o644 });
+	const hardened = updateConfigFile((parsed) => {
+		parsed.notifications = "silent";
+		return true;
+	});
+	check(
+		"config atomic writer secures mode 0600 and does not reuse the predictable temp path",
+		"updated" in hardened &&
+			(statSync(tempConfig).mode & 0o777) === 0o600 &&
+			readFileSync(predictable, "utf8") === "PREDICTABLE JUNK",
+		JSON.stringify({ hardened, mode: (statSync(tempConfig).mode & 0o777).toString(8) }),
+	);
+	check(
+		"config atomic writer leaves no random temp files behind",
+		readdirSync(root).filter((name) => name.startsWith("temp-hardening.json.") && name.endsWith(".keygate.tmp")).length === 1,
+	);
+	rmSync(predictable, { force: true });
 } finally {
 	if (previousConfig === undefined) delete process.env.PI_KEYGATE_CONFIG;
 	else process.env.PI_KEYGATE_CONFIG = previousConfig;

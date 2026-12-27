@@ -12,7 +12,7 @@ import {
 	uniquePoolEntryName,
 	writeBackPoolEntry,
 } from "./config.ts";
-import { attributeCredential, checkTripwire, identityLabel } from "./identity.ts";
+import { accountNameLabel, attributeCredential, checkTripwire } from "./identity.ts";
 import type { KeyGateController } from "./index.ts";
 import { leaseOwner } from "./lease.ts";
 import { maskKey } from "./notification.ts";
@@ -23,6 +23,7 @@ import {
 	formatRemaining,
 	isRankableBucket,
 	primaryBucket,
+	sanitizeErrorText,
 	type QuotaRow,
 } from "./quota.ts";
 import { compareQuotaUrgency, initAccountStates, isAvailable } from "./rotation.ts";
@@ -499,7 +500,7 @@ function emit(
 	kind: "info" | "warning" | "error" = "info",
 ): void {
 	try {
-		ctx.ui.notify(message, kind);
+		ctx.ui.notify(sanitizeErrorText(message), kind);
 	} catch {
 		// No UI available (print mode, headless).
 	}
@@ -682,7 +683,7 @@ async function handleStatus(
 			}
 			const available = isAvailable(key, now) ? "" : " (cooldown)";
 			const status = key.exhausted
-				? `exhausted (${key.exhausted.reason})`
+				? `exhausted (${sanitizeErrorText(key.exhausted.reason)})`
 				: `status=${key.lastStatus}`;
 			const inFlight = rt.busy.filter((busyIndex) => busyIndex === index).length;
 			const owner =
@@ -941,7 +942,7 @@ async function handleOAuthAdd(
 	};
 
 	const addAccount = async (explicitName?: string): Promise<void> => {
-		const label = identityLabel(credential);
+		const label = accountNameLabel(credential, identityPath);
 		const base =
 			explicitName ??
 			(label && /^[A-Za-z0-9._@+-]{1,40}$/.test(label) ? label : `account-${accounts.length + 1}`);
@@ -1066,12 +1067,15 @@ async function handleImport(
 		notify(ctx, `could not import keys — ${loaded.error}.`, "warning");
 		return;
 	}
-	const skipped: string[] = [];
-	if (loaded.duplicates.length > 0) skipped.push(`${loaded.duplicates.length} duplicate(s)`);
-	if (loaded.invalid > 0) skipped.push(`${loaded.invalid} invalid line(s)`);
-	const suffix = skipped.length > 0 ? ` (${skipped.join(", ")} skipped)` : "";
+	const parseSkipped: string[] = [];
+	if (loaded.duplicates.length > 0) parseSkipped.push(`${loaded.duplicates.length} duplicate(s)`);
+	if (loaded.invalid > 0) parseSkipped.push(`${loaded.invalid} invalid line(s)`);
+	const suffixWith = (extra: string[]): string => {
+		const all = [...parseSkipped, ...extra];
+		return all.length > 0 ? ` (${all.join(", ")} skipped)` : "";
+	};
 	if (loaded.added.length === 0) {
-		notify(ctx, `no keys added to ${poolName}${suffix}.`, "info");
+		notify(ctx, `no keys added to ${poolName}${suffixWith([])}.`, "info");
 		return;
 	}
 	const result = await controller.addKeysBulk(ctx, poolName, loaded.added);
@@ -1079,6 +1083,8 @@ async function handleImport(
 		notify(ctx, `could not import keys — ${result.error ?? "unknown error"}.`, "warning");
 		return;
 	}
+	const collisions = result.skipped?.length ?? Math.max(0, loaded.added.length - result.added);
+	const suffix = suffixWith(collisions > 0 ? [`${collisions} collision(s)`] : []);
 	if (result.added === 0) {
 		notify(ctx, `no keys added to ${poolName}${suffix}.`, "info");
 		return;
@@ -1447,15 +1453,18 @@ async function handleQuota(
 	for (const rt of pools) {
 		lines.push(
 			`  ${rt.providerId} (${rt.kind})` +
-				(rt.quotaError ? ` — last probe failed: ${rt.quotaError}` : ""),
+				(rt.quotaError ? ` — last probe failed: ${sanitizeErrorText(rt.quotaError)}` : ""),
 		);
 		const rows: QuotaRow[] = rt.keys.map((key, index) => ({
 			name: key.name,
 			active: index === rt.currentIndex,
 			snapshot: key.quota,
-			error:
-				controller.quotaErrorFor?.(rt.providerId, key.name) ??
-				(key.quota === undefined ? rt.quotaError : undefined),
+			error: (() => {
+				const raw =
+					controller.quotaErrorFor?.(rt.providerId, key.name) ??
+					(key.quota === undefined ? rt.quotaError : undefined);
+				return raw === undefined ? undefined : sanitizeErrorText(raw);
+			})(),
 		}));
 		if (rows.some((row) => row.snapshot === undefined)) missing = true;
 		// Rank only when at least two rows carry a rankable reading; otherwise keep

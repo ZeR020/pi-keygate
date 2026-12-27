@@ -500,5 +500,31 @@ is(
 	);
 }
 
+// --- #4 mixed Gemini-style RPM quota with billing-details advice
+{
+	const mixed429 =
+		"429 Resource exhausted: Quota exceeded for quota metric 'Generate Content API requests per minute' and limit 'GenerateContentRequestsPerMinutePerProjectPerRegion' of service 'generativelanguage.googleapis.com'. Please check your plan and billing details.";
+	is("generic: Gemini RPM 429 with billing advice is rate-limited, not persistent quota", classify("gemini", "keys", mixed429), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+	});
+	is(
+		"generic: Gemini RPM 429 is ignored (never persistent quota) when rateLimit trigger is off",
+		classify("gemini", "keys", mixed429, { ...ALL_ON, rateLimit: false }),
+		{ action: "ignore", status: 429, persistentExhaust: false },
+	);
+	is(
+		"generic: Gemini RPM 429 on accounts is rate-limited when the message identifies RPM",
+		classify("gemini", "oauth", mixed429),
+		{ action: "rate-limited", status: 429, persistentExhaust: false },
+	);
+	is(
+		"generic: explicit TPM quota wording is rate-limited",
+		classify("gemini", "keys", "429 Quota exceeded for tokens per minute (TPM); see plan and billing details"),
+		{ action: "rate-limited", status: 429, persistentExhaust: false },
+	);
+}
+
 console.log(`\n${checks - failures}/${checks} adapter checks pass`);
 if (failures > 0) process.exit(1);
