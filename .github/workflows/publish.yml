@@ -46,10 +46,9 @@ jobs:
 
   publish:
     needs: verify
-    # A branch carries no version, and publishing from one would burn an
-    # immutable version number against whatever happens to be on main. Tags are
-    # the only release path; workflow_dispatch exists to exercise `verify`.
-    if: startsWith(github.ref, 'refs/tags/')
+    # Enable npm publishing by setting the repository variable ENABLE_NPM_PUBLISH=true
+    # after configuring Trusted Publishing on npmjs.com.
+    if: startsWith(github.ref, 'refs/tags/') && vars.ENABLE_NPM_PUBLISH == 'true'
     runs-on: ubuntu-latest
     permissions:
       # Required: this mints the OIDC token npm exchanges for publish rights.

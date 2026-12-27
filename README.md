@@ -1,5 +1,10 @@
 # 🔑 pi-keygate
 
+[![CI](https://github.com/ZeR020/pi-keygate/actions/workflows/ci.yml/badge.svg)](https://github.com/ZeR020/pi-keygate/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ZeR020/pi-keygate)](https://github.com/ZeR020/pi-keygate/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![TypeScript](https://img.shields.io/badge/TypeScript-6-3178c6.svg)](./tsconfig.json)
+
 **Unified credential pools for [pi](https://pi.dev) — native API-key and OAuth rotation without custom providers or fetch hacks.**
 
 Multiple API keys **or multiple OAuth logins** per provider · configurable failure triggers ·
@@ -21,9 +26,13 @@ for the credential.
 > [ZeR020](https://github.com/ZeR020). See [LICENSE](./LICENSE) and [CHANGELOG.md](./CHANGELOG.md).
 
 ```bash
-pi install npm:pi-keygate
-# or: pi install git:github.com/ZeR020/pi-keygate
-# create ~/.pi/agent/pi-keygate.json (or just run /keygate to create a pool in the TUI)
+# Install from GitHub
+pi install git:github.com/ZeR020/pi-keygate
+
+# Or install a local checkout
+pi install /path/to/pi-keygate
+
+# Then reload pi and open the 3-tab TUI (auto-creates ~/.pi/agent/pi-keygate.json)
 /reload
 /keygate
 ```
@@ -241,6 +250,11 @@ or disturb a manual pin.
 | [docs/commands.md](docs/commands.md) | Full command reference. |
 | [docs/development.md](docs/development.md) | Tests, architecture, and publishing. |
 | [CHANGELOG.md](./CHANGELOG.md) | Release notes. |
+
+## Contributing
+
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for development setup, hard invariants, adding provider
+adapters, and reporting provider error formats safely (always mask keys and tokens).
 
 ## License
 

@@ -70,6 +70,7 @@ rotation.ts       pure entry selection, strategy, quota urgency, availability
 oauth.ts          Pi credential-store install/capture/clearOverlay helpers
 identity.ts       JWT/JSON/base64 identity attribution & overwrite tripwire
 lease.ts          cross-process wx leases with pid/race checks
+guard.ts          ownership-safe unique reclaim guards and PID liveness helpers
 notification.ts   gated notifications (all/quiet/silent; exhaustion always shown)
 quota.ts          quota parsing/merge/formatting; quota-probe.ts HTTP prober; quota-cache.ts shared cache
 commands.ts       /keygate parsing, completions, planners, CLI handlers
@@ -91,14 +92,13 @@ test/
 - Never log/notify/trace raw keys, tokens, or JSON parser messages that may quote secrets. Use
   masked `••••last4` and entry names only.
 - Config/state/cache writes must remain atomic `0600` under a lock and never overwrite corrupt JSON.
-- `.dev-docs/` and `docs/superpowers/` are private, gitignored, and excluded from npm (`package.json`
-  `files` + `npm pack --dry-run --json` check).
+- Keep `package.json` `files` explicit so only public runtime files and docs are packed (`npm pack --dry-run --json`).
 - The runtime credential probe (`test/verify-runtime-credentials.mjs`) resolves pi's package install
   path (or `PI_PKG_ROOT` override) to reach the non-exported `ReadOnlyAuthStorage`; keep it green when
   bumping pi.
 
 ## Publishing
 
-Releases publish from `.github/workflows/publish.yml` on a `v*` tag after typechecking and verifying
-the tag matches `package.json`. The workflow uses npm Trusted Publishing / provenance; configure the
-trusted publisher for the package's repository and workflow before tagging.
+Releases verify on `.github/workflows/publish.yml` for every `v*` tag (typecheck and tag matches
+`package.json`). Actual npm publishing uses npm Trusted Publishing / provenance and stays gated
+behind the repository variable `ENABLE_NPM_PUBLISH=true` until configured on npmjs.com.

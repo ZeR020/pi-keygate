@@ -89,7 +89,8 @@ test/fixture/pi-home/pi-keygate-state.json
 test/fixture/agent/extensions/.pi-keygate-leases/
 
 # ---------------------------------------------------------------------------
-# Private internal agent docs & planning (NEVER publish to GitHub / npm)
+# Private internal docs & local tool state (NEVER publish to GitHub / npm)
 # ---------------------------------------------------------------------------
 .dev-docs/
+.superpowers/
 docs/superpowers/

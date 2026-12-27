@@ -12,7 +12,7 @@ upstream `pi-keyrouter` release history and are kept for provenance. Versions
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0] — 2026-12-26
+## [0.1.0] — 2026-12-27
 
 First standalone `pi-keygate` release. Full rename from `keyrouter` to `keygate`
 (`/keygate`, `~/.pi/agent/pi-keygate.json`, `~/.pi/agent/pi-keygate-state.json`,
