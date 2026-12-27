@@ -48,6 +48,9 @@ Exclusion is deliberately narrow. These are the rules the code implements, and n
   every bench expires on its own, so none ever has to be cleared by hand.
 - **A bench is a preference, not a lock.** It removes the entry from selection; when every entry is
   benched, rotation falls back to the one that becomes available soonest rather than refusing to pick.
+  A pool with nothing in effect (a fresh session, a reload, or one whose overlay was relinquished
+  after a failure) is put back to work only with an entry that can serve now; a benched entry
+  rejoins on the first turn after its bench clears.
 
 ## Where the numbers come from
 

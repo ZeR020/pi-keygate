@@ -166,6 +166,25 @@ export interface CompiledRotationTrigger {
 	pattern: RegExp;
 }
 
+/** The pooled credential pi is actually using for a provider, as last verified by keygate. */
+export interface InstalledCredential {
+	/** Entry name of the pooled credential in effect. */
+	name: string;
+	/** Non-secret fingerprint of that credential (API-key pools); a replaced key never matches it. */
+	fingerprint?: string;
+	/** True when keygate itself put it there and has seen no replacement since. */
+	owned: boolean;
+}
+
+/** Which credential one request went out with. */
+export interface RequestIdentity {
+	/** Entry name, or undefined when the request carried no pooled credential. */
+	name: string | undefined;
+	fingerprint: string | undefined;
+	/** The runtime generation the request started in; another one means a credential changed meanwhile. */
+	generation: number;
+}
+
 export interface ProviderRuntime {
 	providerId: string;
 	configName: string;
@@ -178,17 +197,23 @@ export interface ProviderRuntime {
 	quotaFooter: boolean;
 	quotaError?: string;
 	keys: KeyState[];
-	currentIndex: number;
+	/** The entry keygate last selected: rotation anchor and resume point. -1 when none was. */
+	selectedIndex: number;
+	/** The pooled credential in effect right now, or undefined when none is. */
+	installed: InstalledCredential | undefined;
 	resumeIndex: number;
-	injecting: boolean;
 	identityPath?: string | undefined;
 	pinned: boolean;
 	pendingContinue: boolean;
 	continuations: number;
 	claimedName: string | undefined;
-	busy: number[];
+	/** Read-only view of `selectedIndex`. */
+	readonly currentIndex: number;
+	/** Read-only view of "a credential keygate itself installed is in effect". */
+	readonly injecting: boolean;
+	/** Read-only view of the entries that have requests in flight. */
+	readonly busy: number[];
 }
-
 export interface DiscoveredProviderInfo {
 	providerId: string;
 	poolName?: string;
@@ -267,7 +292,7 @@ export interface KeyGateController {
 	getRuntimes(): ReadonlyMap<string, ProviderRuntime>;
 	isPaused(): boolean;
 	findPool(ctx: ExtensionContext, provider: string): { providerId: string; pool: ProviderConfig } | undefined;
-	reloadAll(ctx: ExtensionContext): Promise<void>;
+	reloadAll(ctx: ExtensionContext, opts?: { resume?: boolean }): Promise<void>;
 	resetAll(ctx: ExtensionContext): Promise<ResetResult>;
 	pinEntry(ctx: ExtensionContext, provider: string, label: string): Promise<PinEntryResult>;
 	enableExhausted(ctx: ExtensionContext, provider: string, name?: string): Promise<EnableExhaustedResult>;
@@ -524,7 +549,12 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	let config: KeyGateConfig | undefined;
 	const runtimes = new Map<string, ProviderRuntime>();
 	const injected = new Set<string>();
-	const installedAccounts = new Set<string>();
+	/** Per provider: bumped by every change to what is installed, so stale work can tell it is stale. */
+	const generations = new Map<string, number>();
+	/** Per provider: the credential each request still in flight went out with (FIFO). */
+	const inFlight = new Map<string, RequestIdentity[]>();
+	/** Per provider: the credential that served the latest answered request. */
+	const lastServed = new Map<string, RequestIdentity>();
 	let probes: QuotaProbes | undefined;
 	let probesLoading: Promise<QuotaProbes> | undefined;
 	let quotaCache: ReturnType<typeof loadQuotaCache> | undefined;
@@ -537,6 +567,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	const conflictReported = new Set<string>();
 	let activationNotified = false;
 	let credentialApi: RuntimeCredentialApi | undefined;
+	let credentialRegistry: ExtensionContext["modelRegistry"] | undefined;
 	let credentialApiChecked = false;
 	let storeApi: CredentialStoreApi | undefined;
 	let storeApiChecked = false;
@@ -639,7 +670,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				}
 			}
 		}
-		const rt: ProviderRuntime = {
+		const rt = {
 			providerId,
 			configName: providerCfg.name,
 			kind: providerCfg.kind,
@@ -653,22 +684,40 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				providerCfg.kind === "oauth"
 					? initAccountStates(providerCfg.accounts ?? [])
 					: initKeyStates(providerCfg.keys ?? []),
-			currentIndex: -1,
+			selectedIndex: -1,
+			installed: undefined,
 			resumeIndex: 0,
-			injecting: false,
 			identityPath: providerCfg.identityPath,
 			pinned: false,
 			pendingContinue: false,
 			continuations: 0,
 			claimedName: undefined,
-			busy: [],
-		};
+		} as ProviderRuntime;
+		// The three legacy views read live state; nothing may write through them.
+		Object.defineProperties(rt, {
+			currentIndex: { get: () => rt.selectedIndex, enumerable: true },
+			injecting: { get: () => rt.installed?.owned === true, enumerable: true },
+			busy: {
+				get: () =>
+					(inFlight.get(providerId) ?? [])
+						.map((served) => rt.keys.findIndex((key) => key.name === served.name))
+						.filter((index) => index >= 0),
+				enumerable: true,
+			},
+		});
 		const providerState = state.providers[providerId];
 		const exhaustedRecords = providerState?.exhausted;
 		if (exhaustedRecords) {
 			for (const key of rt.keys) {
 				const record = exhaustedRecords[key.name];
 				if (!record) continue;
+				// A record belongs to the pool KIND that wrote it: an API-key exhaustion never
+				// benches an OAuth account that happens to reuse the entry name.
+				const belongs = record.pool === undefined ? rt.kind === "keys" : record.pool === rt.kind;
+				if (!belongs) {
+					trace(`ignored exhausted ${providerId} ${key.name} (record belongs to a ${record.pool ?? "keys"} pool)`);
+					continue;
+				}
 				if (
 					rt.kind === "keys" &&
 					record.fingerprint !== undefined &&
@@ -691,12 +740,101 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		return rt;
 	}
 
+	function generationOf(providerId: string): number {
+		return generations.get(providerId) ?? 0;
+	}
+
+	function bumpGeneration(providerId: string): void {
+		generations.set(providerId, generationOf(providerId) + 1);
+	}
+
+	/** Non-secret fingerprint of an entry's credential; only API keys have a stable one (tokens rotate). */
+	function entryFingerprint(rt: ProviderRuntime, entry: KeyState): string | undefined {
+		return rt.kind === "keys" ? keyFingerprint(entry.value) : undefined;
+	}
+
+	/** Record `index` as the credential in effect. Selection and ownership are tracked apart. */
+	function markInstalled(rt: ProviderRuntime, index: number, owned: boolean): void {
+		const entry = rt.keys[index];
+		if (!entry) return;
+		rt.installed = { name: entry.name, fingerprint: entryFingerprint(rt, entry), owned };
+		bumpGeneration(rt.providerId);
+	}
+
+	/** Record that no pooled credential is in effect any more (the last selection is untouched). */
+	function markReleased(rt: ProviderRuntime): void {
+		if (rt.installed === undefined) return;
+		rt.installed = undefined;
+		bumpGeneration(rt.providerId);
+	}
+
+	/** The entry in effect, still carrying the credential that was installed. */
+	function installedEntry(rt: ProviderRuntime): KeyState | undefined {
+		const installed = rt.installed;
+		if (!installed) return undefined;
+		const entry = rt.keys.find((key) => key.name === installed.name);
+		if (!entry) return undefined;
+		const fingerprint = entryFingerprint(rt, entry);
+		if (installed.fingerprint !== undefined && fingerprint !== installed.fingerprint) return undefined;
+		return entry;
+	}
+
+	/** The entry a request identity names in the CURRENT runtime, or undefined when it no longer exists. */
+	function resolveServed(rt: ProviderRuntime, served: RequestIdentity): KeyState | undefined {
+		if (served.name === undefined) return undefined;
+		const entry = rt.keys.find((key) => key.name === served.name);
+		if (!entry) return undefined;
+		if (served.fingerprint !== undefined && entryFingerprint(rt, entry) !== served.fingerprint) {
+			return undefined;
+		}
+		return entry;
+	}
+
+	function recordRequest(providerId: string, served: RequestIdentity): void {
+		const pending = inFlight.get(providerId);
+		if (pending) pending.push(served);
+		else inFlight.set(providerId, [served]);
+	}
+
+	/** The oldest unanswered request for a provider, which then becomes the one that served the response. */
+	function answerRequest(providerId: string): RequestIdentity | undefined {
+		const pending = inFlight.get(providerId);
+		const served = pending?.shift();
+		if (served) lastServed.set(providerId, served);
+		return served;
+	}
+
+	/**
+	 * Which credential the request a `message_end` describes was sent with: the latest
+	 * unanswered one, else the one the last response came from. Undefined is "no request
+	 * was observed", not "no credential".
+	 */
+	function servedRequest(providerId: string): RequestIdentity | undefined {
+		const pending = inFlight.get(providerId);
+		const latest = pending?.[pending.length - 1];
+		if (latest) return latest;
+		return lastServed.get(providerId);
+	}
+
+	function forgetRequests(): void {
+		inFlight.clear();
+		lastServed.clear();
+	}
+
+	/** Release every accounts pool whose installed credential keygate itself put there. */
+	async function releaseOwnedAccounts(): Promise<void> {
+		for (const [providerId, rt] of [...runtimes]) {
+			if (rt.kind === "oauth" && rt.installed?.owned === true) await releaseAccount(providerId, rt);
+		}
+	}
+
 	function credentialsApi(
 		registry: ExtensionContext["modelRegistry"],
 		ui: ExtensionUIContext | undefined,
 	): RuntimeCredentialApi | undefined {
 		if (credentialApiChecked) return credentialApi;
 		credentialApiChecked = true;
+		credentialRegistry = registry;
 		credentialApi = runtimeCredentials(registry);
 		if (!credentialApi) {
 			notify(
@@ -767,39 +905,100 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		notify(uiCtx, text, reason === "missing" ? "warning" : "info");
 	}
 
-	async function applyKey(
+	/** Whether pi's runtime overlay holds a key for this provider, when the build can say. */
+	function overlayPresent(providerId: string): boolean | undefined {
+		const credentials = (
+			credentialRegistry as
+				| { runtime?: { credentials?: { hasRuntimeApiKey?: (id: string) => boolean } } }
+				| undefined
+		)?.runtime?.credentials;
+		return typeof credentials?.hasRuntimeApiKey === "function"
+			? credentials.hasRuntimeApiKey(providerId)
+			: undefined;
+	}
+
+	/**
+	 * Undo an install that rejected.
+	 *
+	 * Pi sets the overlay BEFORE it synchronizes, so a rejection can already have switched the
+	 * credential. What was in effect goes back (the previous key, or no overlay at all); when
+	 * that cannot be done, keygate remembers the overlay so reset and shutdown retry.
+	 */
+	async function recoverOverlay(
 		providerId: string,
-		key: string,
-		ctx: ExtensionContext,
-	): Promise<boolean> {
-		if (!credentialApi) return false;
-		try {
-			await credentialApi.setRuntimeApiKey(providerId, key);
-			injected.add(providerId);
-			const rt = runtimes.get(providerId);
-			if (rt) rt.injecting = true;
-			return true;
-		} catch (error) {
-			const detail = sanitizeErrorText(error, [key]);
-			if (!lastErrorNotified) {
-				lastErrorNotified = true;
-				notify(ctx.ui, `🔑 keygate: setRuntimeApiKey(${providerId}) failed — ${detail}`, "error");
+		rt: ProviderRuntime | undefined,
+	): Promise<{ restored: boolean; stuck: boolean }> {
+		if (!credentialApi) return { restored: true, stuck: false };
+		if (overlayPresent(providerId) === false) return { restored: true, stuck: false };
+		const previousName = rt?.installed?.name;
+		// Only the exact credential that was in effect goes back; a replaced value is not it.
+		const previous = rt ? installedEntry(rt) : undefined;
+		if (previous !== undefined && previous.value !== "") {
+			try {
+				await credentialApi.setRuntimeApiKey(providerId, previous.value);
+				return { restored: true, stuck: false };
+			} catch {
+				// The previous key did not go back in either; fall through and remove whatever is there.
 			}
-			return false;
+		}
+		try {
+			await credentialApi.removeRuntimeApiKey(providerId);
+			injected.delete(providerId);
+			if (rt) markReleased(rt);
+			return { restored: true, stuck: false };
+		} catch {
+			// pi may still hold a key keygate does not own: track it, and stop claiming anything.
+			injected.add(providerId);
+			if (rt) {
+				rt.installed = undefined;
+				bumpGeneration(providerId);
+			}
+			return { restored: false, stuck: true };
 		}
 	}
 
-	async function clearKey(providerId: string): Promise<void> {
-		if (!credentialApi) return;
+	/** Install one API key as the runtime overlay and record it as the credential in effect. */
+	async function applyKey(
+		providerId: string,
+		rt: ProviderRuntime,
+		entry: KeyState,
+		ctx: ExtensionContext,
+	): Promise<boolean> {
+		if (!credentialApi) return false;
+		const key = entry.value;
 		try {
-			await credentialApi.removeRuntimeApiKey(providerId);
-			trace(`clear ${providerId} (override removed)`);
-		} catch {
-			// Best effort: the overlay is not persisted.
+			await credentialApi.setRuntimeApiKey(providerId, key);
+		} catch (error) {
+			const detail = sanitizeErrorText(error, [key]);
+			const recovery = await recoverOverlay(providerId, rt);
+			const suffix = recovery.stuck
+				? "pi had already switched the overlay and it could not be removed; keygate will retry on reset and shutdown"
+				: "the credential in effect before the switch was put back";
+			trace(`setRuntimeApiKey ${providerId} failed (${detail}); ${suffix}`);
+			if (!lastErrorNotified) {
+				lastErrorNotified = true;
+				notify(ctx.ui, `🔑 keygate: setRuntimeApiKey(${providerId}) failed — ${detail}; ${suffix}`, "error");
+			}
+			return false;
+		}
+		injected.add(providerId);
+		markInstalled(rt, rt.keys.indexOf(entry), true);
+		return true;
+	}
+
+	/** Relinquish the runtime overlay; the last selected entry stays the rotation anchor. */
+	async function clearKey(providerId: string): Promise<void> {
+		if (credentialApi) {
+			try {
+				await credentialApi.removeRuntimeApiKey(providerId);
+				trace(`clear ${providerId} (override removed)`);
+			} catch {
+				// Best effort: the overlay is not persisted.
+			}
 		}
 		injected.delete(providerId);
 		const rt = runtimes.get(providerId);
-		if (rt) rt.injecting = false;
+		if (rt) markReleased(rt);
 	}
 
 	function leasedIndices(rt: ProviderRuntime): ReadonlySet<number> {
@@ -927,8 +1126,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		if (outcome.verdict === "newer") {
 			trace(`oauth install ${providerId} ${entry.name} kept pi's newer credential for the same account`);
 		}
-		installedAccounts.add(providerId);
-		rt.injecting = true;
+		markInstalled(rt, rt.keys.indexOf(entry), true);
 		return { ok: true };
 	}
 
@@ -1001,9 +1199,9 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		const attribution = attributeCredential({
 			credential: live,
 			states: rt.keys,
-			activeName: rt.keys[rt.currentIndex]?.name,
+			activeName: rt.selectedIndex >= 0 ? rt.keys[rt.selectedIndex]?.name : undefined,
 			expectedName: entry?.name,
-			installedByUs: installedAccounts.has(rt.providerId),
+			installedByUs: rt.installed?.owned === true,
 			identityPath: rt.identityPath,
 		});
 		const picked = attribution.kind === "match" ? rt.keys[attribution.index] : undefined;
@@ -1097,7 +1295,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	}
 
 	function setActive(rt: ProviderRuntime, idx: number): void {
-		rt.currentIndex = idx;
+		rt.selectedIndex = idx;
 		const name = idx >= 0 ? rt.keys[idx]?.name : undefined;
 		const result = saveActive(rt.providerId, name);
 		if (!result.ok) notifyStateError(result.error);
@@ -1117,6 +1315,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			at: now,
 			reason,
 			status,
+			pool: rt.kind,
 			...(fingerprint !== undefined ? { fingerprint } : {}),
 		};
 		key.exhausted = record;
@@ -1137,11 +1336,9 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	async function releaseAccount(providerId: string, rt: ProviderRuntime): Promise<void> {
 		if (!storeApi) return;
 		const stored = await readCredential(storeApi, providerId);
-		const active = rt.currentIndex >= 0 ? rt.keys[rt.currentIndex] : undefined;
-		await captureAccount(rt, active, true, stored);
+		await captureAccount(rt, installedEntry(rt), true, stored);
 		await captureDrift(rt, stored);
-		installedAccounts.delete(providerId);
-		rt.injecting = false;
+		markReleased(rt);
 		const detail =
 			stored.kind === "oauth"
 				? stored.credential.expires > Date.now()
@@ -1177,15 +1374,13 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	function adoptAccount(rt: ProviderRuntime, index: number, poolCopy: boolean): void {
 		const name = rt.keys[index]?.name;
 		if (name === undefined) return;
-		const previous = rt.currentIndex >= 0 ? rt.keys[rt.currentIndex]?.name : undefined;
+		const previous = rt.selectedIndex >= 0 ? rt.keys[rt.selectedIndex]?.name : undefined;
 		const pinned = rt.pinned;
 		rt.pinned = false;
 		rt.pendingContinue = false;
 		rt.continuations = 0;
 		// Ownership follows proof: only the pool's own stored credential is keygate's to restore.
-		rt.injecting = poolCopy;
-		if (poolCopy) installedAccounts.add(rt.providerId);
-		else installedAccounts.delete(rt.providerId);
+		markInstalled(rt, index, poolCopy);
 		setActive(rt, index);
 		trace(
 			`oauth adopt ${rt.providerId} -> ${name} (pi holds ${poolCopy ? "the pool's stored credential" : "another login to that account"}; was ${previous ?? "(none)"}${pinned ? ", pin released" : ""})`,
@@ -1208,6 +1403,9 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		const stored = known ?? (await readCredential(storeApi, rt.providerId));
 		if (stored.kind !== "oauth") {
 			trace(`drift ${rt.providerId} (pi holds ${describeStored(stored)})`);
+			// No credential (an explicit /logout) or one that is not an OAuth login: nothing from
+			// this pool is in effect. A read error proves nothing, so it leaves the state alone.
+			if (stored.kind !== "error") markReleased(rt);
 			return { kind: "none" };
 		}
 		const live = stored.credential;
@@ -1216,7 +1414,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		const attribution = attributeCredential({
 			credential: live,
 			states: rt.keys,
-			activeName: rt.keys[rt.currentIndex]?.name,
+			activeName: rt.selectedIndex >= 0 ? rt.keys[rt.selectedIndex]?.name : undefined,
 			expectedName: undefined,
 			installedByUs: false,
 			identityPath: rt.identityPath,
@@ -1264,8 +1462,9 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			slot.credential = live;
 			persistCredential(rt, slot.name, live, previous);
 		}
-		if (rt.currentIndex !== attribution.index) {
-			// Routing to an account means removing anything that would shadow it first.
+		if (rt.installed?.name !== slot.name) {
+			// With another account in effect (or none), routing has to move. Routing to an account
+			// means removing anything that would shadow it first.
 			if (prepare && !(await prepare())) {
 				trace(`drift ${rt.providerId}: ${slot.name} stays out of effect (an API-key overlay could not be cleared)`);
 				return { kind: "none" };
@@ -1283,7 +1482,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		for (const rt of runtimes.values()) {
 			if (rt.kind !== "oauth") continue;
 			try {
-				const wasInactive = rt.currentIndex < 0;
+				const wasInactive = rt.installed === undefined;
 				const live = await captureDrift(rt, undefined, () => ensureOverlayCleared(rt.providerId, ctx));
 				if (wasInactive && live.kind === "pool") adopted += 1;
 			} catch (error) {
@@ -1309,7 +1508,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		const entry = rt.keys[idx];
 		if (!entry) return undefined;
 		if (rt.kind === "oauth") {
-			await captureAccount(rt, rt.keys[rt.currentIndex]);
+			await captureAccount(rt, installedEntry(rt));
 			if (!(await ensureOverlayCleared(rt.providerId, ctx))) return undefined;
 			if (!(await applyAccount(rt.providerId, rt, entry, ctx)).ok) return undefined;
 			setActive(rt, idx);
@@ -1318,7 +1517,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		} else {
 			const previous = rt.claimedName;
 			takeLease(rt, idx);
-			if (!(await applyKey(rt.providerId, entry.value, ctx))) {
+			if (!(await applyKey(rt.providerId, rt, entry, ctx))) {
 				restoreLease(rt, previous);
 				return undefined;
 			}
@@ -1341,19 +1540,20 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				trace(`advance skip ${rt.providerId} (pinned)`);
 				continue;
 			}
-			if (rt.currentIndex < 0 || rt.keys.length < 2) continue;
+			const installedIndex = rt.keys.findIndex((key) => key.name === rt.installed?.name);
+			if (rt.installed === undefined || installedIndex < 0 || rt.keys.length < 2) continue;
 			if (rt.pendingContinue) continue;
 			if (rt.kind === "oauth" && !storeApi) continue;
 			const idx = pickStrategyNext(
 				rt.keys,
-				rt.currentIndex,
+				installedIndex,
 				rt.strategy,
 				now,
 				leasedIndices(rt),
 			);
 			const entry = idx >= 0 ? rt.keys[idx] : undefined;
-			if (!entry || idx === rt.currentIndex || !isAvailable(entry, now)) continue;
-			const previousName = rt.keys[rt.currentIndex]?.name ?? "(none)";
+			if (!entry || idx === installedIndex || !isAvailable(entry, now)) continue;
+			const previousName = rt.keys[installedIndex]?.name ?? "(none)";
 			const swapped = await swapToEntry(rt, idx, ctx);
 			if (!swapped) continue;
 			promoted = true;
@@ -1417,14 +1617,23 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		for (const providerCfg of config.providers) {
 			const providerId = resolveProviderId(ctx.modelRegistry, providerCfg.name);
 			const rt = runtimes.get(providerId);
-			if (!rt || rt.currentIndex >= 0 || rt.keys.length === 0) continue;
+			// Only a pool with nothing in effect is activated; a relinquished one rejoins on its own.
+			if (!rt || rt.installed !== undefined || rt.keys.length === 0) continue;
 			if (providerCfg.kind === "oauth") {
 				if (!(await ensureOverlayCleared(providerId, ctx))) continue;
 			}
-			const idx = pickNextKey(rt.keys, rt.resumeIndex, Date.now(), leasedIndices(rt));
+			const now = Date.now();
+			const idx = pickNextKey(
+				rt.keys,
+				rt.selectedIndex >= 0 ? rt.selectedIndex : rt.resumeIndex,
+				now,
+				leasedIndices(rt),
+			);
 			if (idx < 0) continue;
 			const key = rt.keys[idx];
 			if (!key) continue;
+			// A benched entry waits: activation installs one that can serve now.
+			if (!isAvailable(key, now)) continue;
 			if (providerCfg.kind === "oauth") {
 				if (storeApi) {
 					const stored = await readCredential(storeApi, providerId);
@@ -1452,7 +1661,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				continue;
 			}
 			takeLease(rt, idx);
-			if (await applyKey(providerId, key.value, ctx)) {
+			if (await applyKey(providerId, rt, key, ctx)) {
 				setActive(rt, idx);
 				recordUse(key);
 				newlyBootstrapped += 1;
@@ -1483,7 +1692,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		);
 	}
 
-	async function reloadAll(ctx: ExtensionContext): Promise<void> {
+	async function reloadAll(ctx: ExtensionContext, opts?: { resume?: boolean }): Promise<void> {
 		const learned = new Map<string, Map<string, KeyState>>();
 		for (const [providerId, rt] of runtimes) {
 			learned.set(providerId, new Map(rt.keys.map((key) => [key.name, { ...key }])));
@@ -1491,13 +1700,14 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		if (credentialApi) {
 			for (const providerId of [...injected]) await clearKey(providerId);
 		}
-		for (const providerId of [...installedAccounts]) {
-			const rt = runtimes.get(providerId);
-			if (rt) await releaseAccount(providerId, rt);
-		}
+		await releaseOwnedAccounts();
 		injected.clear();
-		installedAccounts.clear();
 		releaseLeases();
+		// Requests already sent keep the identity they went out with; every runtime is new, so a
+		// stale generation marks them.
+		for (const providerId of new Set([...generations.keys(), ...runtimes.keys()])) {
+			bumpGeneration(providerId);
+		}
 		probes?.clear();
 		config = undefined;
 		runtimes.clear();
@@ -1516,7 +1726,8 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		storeApiChecked = false;
 		storeApi = undefined;
 		lastErrorNotified = false;
-		paused = false;
+		// Only an explicit `/keygate reload` resumes routing; a config refresh never does.
+		if (opts?.resume === true) paused = false;
 		ensurePrepared(ctx);
 		for (const [providerId, rt] of runtimes) {
 			const prior = learned.get(providerId);
@@ -1546,6 +1757,10 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				key.failures = old.failures;
 			}
 		}
+		if (paused) {
+			trace(`reload (routing stays paused; config refreshed)`);
+			return;
+		}
 		await reconcileAndActivate(ctx);
 	}
 
@@ -1555,12 +1770,9 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		if (credentialApi) {
 			for (const providerId of [...injected]) await clearKey(providerId);
 		}
-		for (const providerId of [...installedAccounts]) {
-			const rt = runtimes.get(providerId);
-			if (rt) await releaseAccount(providerId, rt);
-		}
+		await releaseOwnedAccounts();
 		injected.clear();
-		installedAccounts.clear();
+		forgetRequests();
 		releaseLeases();
 		releaseOwnLeases();
 		const cleared = clearAllActive();
@@ -1572,11 +1784,11 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			cleanupMemoryProvider(providerId);
 		}
 		for (const rt of runtimes.values()) {
-			rt.currentIndex = -1;
+			rt.selectedIndex = -1;
 			rt.pinned = false;
 			rt.pendingContinue = false;
 			rt.continuations = 0;
-			rt.injecting = false;
+			markReleased(rt);
 			rt.claimedName = undefined;
 		}
 		activationNotified = false;
@@ -1631,7 +1843,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		if (!rt) return false;
 		return (
 			rt.strategy !== "failover" &&
-			rt.currentIndex >= 0 &&
+			rt.installed !== undefined &&
 			!rt.pinned &&
 			!rt.pendingContinue &&
 			rt.keys.length >= 2
@@ -1681,7 +1893,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			const providerId = servingProviderId(ctx);
 			const rt = providerId ? runtimes.get(providerId) : undefined;
 			const cfg = rt?.quota;
-			const snapshot = rt && rt.currentIndex >= 0 ? rt.keys[rt.currentIndex]?.quota : undefined;
+			const snapshot = rt ? installedEntry(rt)?.quota : undefined;
 			const text =
 				cfg && rt?.quotaFooter ? formatQuotaFooter(snapshot, cfg.status, Date.now()) : undefined;
 			if (!text) {
@@ -1700,14 +1912,15 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		}
 	}
 
-	function captureHeaderQuota(ctx: ExtensionContext, headers: Record<string, string>): void {
-		const providerId = responseProviderId(ctx);
-		const rt = providerId ? runtimes.get(providerId) : undefined;
-		const cfg = rt?.quota;
-		if (!rt || !cfg || rt.currentIndex < 0) return;
-		if (!quotaHasSource(cfg, "headers")) return;
-		const key = rt.keys[rt.currentIndex];
-		if (!key) return;
+	/** Read quota headers onto the entry that served the response. */
+	function captureHeaderQuota(
+		ctx: ExtensionContext,
+		rt: ProviderRuntime,
+		key: KeyState,
+		headers: Record<string, string>,
+	): void {
+		const cfg = rt.quota;
+		if (!cfg || !quotaHasSource(cfg, "headers")) return;
 		const now = Date.now();
 		const snapshot = readSnapshotFromHeaders(cfg, headers, now);
 		if (!snapshot) return;
@@ -1730,7 +1943,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			if (opts?.all) {
 				targets.push(...rt.keys);
 			} else if (rt.providerId === activeId) {
-				const current = rt.currentIndex >= 0 ? rt.keys[rt.currentIndex] : undefined;
+				const current = installedEntry(rt);
 				if (current) targets.push(current);
 				if (rt.strategy === "quota-first") {
 					for (const entry of rt.keys) {
@@ -1910,12 +2123,16 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	});
 
 	pi.on("before_provider_request", async (_event, ctx) => {
-		if (paused) return;
 		const providerId = responseProviderId(ctx);
 		if (!providerId) return;
 		const rt = runtimes.get(providerId);
-		if (!rt || rt.currentIndex < 0) return;
-		rt.busy.push(rt.currentIndex);
+		if (!rt) return;
+		// What served this request is decided here, once: the credential in effect at this instant.
+		recordRequest(providerId, {
+			name: rt.installed?.name,
+			fingerprint: rt.installed?.fingerprint,
+			generation: generationOf(providerId),
+		});
 	});
 
 	pi.on("model_select", async (_event, ctx) => {
@@ -1926,20 +2143,18 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	});
 
 	pi.on("after_provider_response", async (event, ctx) => {
-		const leaseProvider = responseProviderId(ctx);
-		if (leaseProvider) {
-			const leased = runtimes.get(leaseProvider);
-			if (leased && leased.busy.length > 0) leased.busy.shift();
-		}
-		if (paused) return;
-		if (config && event.headers) captureHeaderQuota(ctx, event.headers);
-		if (!config || !event.status || event.status >= 400) return;
 		const providerId = responseProviderId(ctx);
 		if (!providerId) return;
+		const served = answerRequest(providerId);
+		if (paused || !config) return;
 		const rt = runtimes.get(providerId);
-		if (!rt || rt.currentIndex < 0) return;
-		const key = rt.keys[rt.currentIndex];
-		if (!key || (key.lastStatus === "ok" && key.cooldownUntil === 0)) return;
+		if (!rt) return;
+		// The response belongs to the credential the request went out with, whatever is in effect now.
+		const key = served ? resolveServed(rt, served) : installedEntry(rt);
+		if (!key) return;
+		if (event.headers) captureHeaderQuota(ctx, rt, key, event.headers);
+		if (!event.status || event.status >= 400) return;
+		if (key.lastStatus === "ok" && key.cooldownUntil === 0) return;
 		markOk(key);
 		trace(`success ${providerId} key=${key.name} (cooldown cleared)`);
 	});
@@ -1976,6 +2191,24 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		});
 		const now = Date.now();
 
+		// Whose failure this is: the credential the request was SENT with, not whatever happens to
+		// be in effect now. A request that carried no pooled credential (pi's own fallback after
+		// keygate relinquished the overlay) is not keygate's to judge.
+		const served = servedRequest(providerId);
+		const currentKey = served ? resolveServed(rt, served) : installedEntry(rt);
+		if (!currentKey) {
+			trace(
+				`ignore ${providerId} (${
+					served === undefined
+						? "no pooled credential is in effect"
+						: served.name === undefined
+							? "the request carried no pooled credential"
+							: "the credential that served it is gone"
+				})`,
+			);
+			return;
+		}
+
 		// A failure that cannot be helped by rotating retires an earlier rotation's retry
 		// continuation, so a stale continue never fires on an oversized request or an overload.
 		if (classification.action === "overloaded" || classification.action === "ignore") {
@@ -1995,30 +2228,35 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			return;
 		}
 		const reason: RotationReason = classification.action;
-		const currentKey = rt.currentIndex >= 0 ? rt.keys[rt.currentIndex] : undefined;
-		if (currentKey) {
-			markBad(
+		const currentIndex = rt.keys.indexOf(currentKey);
+		markBad(
+			currentKey,
+			reason,
+			classification.cooldownMs ?? config.cooldownMs,
+			now,
+		);
+		if (classification.persistentExhaust) {
+			recordPersistentExhaustion(
+				rt,
 				currentKey,
-				reason,
-				classification.cooldownMs ?? config.cooldownMs,
+				classification.reason,
+				classification.status,
 				now,
 			);
-			if (classification.persistentExhaust) {
-				recordPersistentExhaustion(
-					rt,
-					currentKey,
-					classification.reason,
-					classification.status,
-					now,
-				);
-			}
+		}
+		if (served !== undefined && served.generation !== generationOf(providerId)) {
+			// A pin, reload, removal or another switch landed while the request was running: the
+			// failure is on record against the key that served it, and routing stays where the
+			// user put it.
+			trace(`stale ${providerId}: ${currentKey.name} served the request before a credential change; no rotation`);
+			return;
 		}
 		if (rt.pinned) {
 			rt.pinned = false;
 			trace(`unpin ${providerId} (failure)`);
 		}
-		const nextIdx = pickNextKey(rt.keys, rt.currentIndex + 1, now, leasedIndices(rt));
-		if (nextIdx < 0 || nextIdx === rt.currentIndex) {
+		const nextIdx = pickNextKey(rt.keys, currentIndex + 1, now, leasedIndices(rt));
+		if (nextIdx < 0 || nextIdx === currentIndex) {
 			const failed = rt.keys
 				.filter((key) => key.exhausted !== undefined || key.failures > 0)
 				.map((key) => key.name);
@@ -2035,7 +2273,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		}
 		const nextKey = rt.keys[nextIdx];
 		if (!nextKey) return;
-		const previousName = currentKey?.name ?? "(none)";
+		const previousName = currentKey.name;
 		const wantsContinue = isAvailable(nextKey, now);
 		const swapped = await swapToEntry(rt, nextIdx, ctx);
 		if (!swapped) return;
@@ -2074,7 +2312,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	});
 
 	pi.on("turn_end", async (_event, ctx) => {
-		for (const rt of runtimes.values()) rt.busy.length = 0;
+		forgetRequests();
 		if (!paused) refreshQuotaInBackground(ctx);
 	});
 
@@ -2082,12 +2320,9 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		if (credentialApi) {
 			for (const providerId of [...injected]) await clearKey(providerId);
 		}
-		for (const providerId of [...installedAccounts]) {
-			const rt = runtimes.get(providerId);
-			if (rt) await releaseAccount(providerId, rt);
-		}
+		await releaseOwnedAccounts();
 		injected.clear();
-		installedAccounts.clear();
+		forgetRequests();
 		releaseLeases();
 		releaseOwnLeases();
 		if (uiCtx) {
@@ -2176,17 +2411,25 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				error: `"${entry.name}" in ${found.pool.name} is persistently exhausted. Re-enable it first with /keygate enable ${found.pool.name} ${entry.name}.`,
 			};
 		}
+		if (paused) {
+			// After `/keygate reset` keygate stays off until an explicit reload: a pin must never
+			// install a pooled credential behind the pause flag.
+			return {
+				ok: false,
+				error: `keygate is paused — it stays off until /keygate reload. Reload to resume routing, then pin ${entry.name}.`,
+			};
+		}
 		const idx = rt.keys.indexOf(entry);
-		let previous = rt.currentIndex >= 0 ? rt.keys[rt.currentIndex]?.name : undefined;
+		let previous = rt.selectedIndex >= 0 ? rt.keys[rt.selectedIndex]?.name : undefined;
 		let alreadyUsing: boolean;
 		if (rt.kind === "oauth") {
 			// pi's stored credential is the only proof of what is installed, so reconcile it first:
 			// "already in use" must mean pi really holds this account, not that keygate thinks so.
 			const live = await captureDrift(rt, undefined, () => ensureOverlayCleared(rt.providerId, ctx));
-			previous = rt.currentIndex >= 0 ? rt.keys[rt.currentIndex]?.name : undefined;
-			alreadyUsing = live.kind === "pool" && live.index === idx && rt.injecting;
+			previous = rt.selectedIndex >= 0 ? rt.keys[rt.selectedIndex]?.name : undefined;
+			alreadyUsing = live.kind === "pool" && live.index === idx && rt.installed?.name === entry.name;
 		} else {
-			alreadyUsing = idx === rt.currentIndex && injected.has(found.providerId);
+			alreadyUsing = rt.installed?.name === entry.name && injected.has(found.providerId);
 		}
 		if (alreadyUsing) {
 			markOk(entry);
@@ -2230,7 +2473,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		} else {
 			const previousLease = rt.claimedName;
 			takeLease(rt, idx);
-			if (!(await applyKey(rt.providerId, entry.value, ctx))) {
+			if (!(await applyKey(rt.providerId, rt, entry, ctx))) {
 				restoreLease(rt, previousLease);
 				return {
 					ok: false,
@@ -2304,20 +2547,11 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		else if (result.cleared > cleared) cleared = result.cleared;
 		rememberClearedExhausted(providerId, entryName);
 		if (cleared > 0) trace(`enable ${providerId} ${entryName ?? "(all exhausted)"} (${cleared} cleared)`);
-		if (!paused && rt) {
-			if (rt.kind === "keys") {
-				if (!injected.has(providerId) || rt.currentIndex < 0) {
-					const start = rt.currentIndex >= 0 ? rt.currentIndex : rt.resumeIndex;
-					const idx = pickNextKey(rt.keys, start, Date.now(), leasedIndices(rt));
-					if (idx >= 0) await swapToEntry(rt, idx, ctx);
-				}
-			} else if (!rt.injecting) {
-				if (rt.currentIndex < 0) await activate(ctx);
-				else {
-					const idx = pickNextKey(rt.keys, rt.currentIndex, Date.now(), leasedIndices(rt));
-					if (idx >= 0) await swapToEntry(rt, idx, ctx);
-				}
-			}
+		if (!paused && rt && rt.installed === undefined) {
+			// Nothing from this pool is in effect: put the next usable entry to work.
+			const start = rt.selectedIndex >= 0 ? rt.selectedIndex : rt.resumeIndex;
+			const idx = pickNextKey(rt.keys, start, Date.now(), leasedIndices(rt));
+			if (idx >= 0) await swapToEntry(rt, idx, ctx);
 		}
 		return { ok: true, cleared };
 	}

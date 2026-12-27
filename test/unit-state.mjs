@@ -408,6 +408,18 @@ try {
 			loaded.state.providers.p?.exhausted?.A?.fingerprint === fingerprint,
 			JSON.stringify(loaded.state),
 		);
+
+		// M9: a record says which pool kind wrote it, so an API-key exhaustion can never bench
+		// an OAuth account that reuses the entry name.
+		const kindFile = join(baseDir, "pool-kind-state.json");
+		markExhausted("p", "A", { at: 7, reason: "402 credits depleted", status: 402, fingerprint, pool: "keys" }, kindFile);
+		markExhausted("p", "B", { at: 8, reason: "subscription window" }, kindFile);
+		const kinds = loadState(kindFile).state.providers.p?.exhausted;
+		check(
+			"the pool kind an exhaustion record belongs to round-trips",
+			kinds?.A?.pool === "keys" && kinds?.B?.pool === undefined,
+			JSON.stringify(kinds),
+		);
 		writeFileSync(
 			fpFile,
 			JSON.stringify({

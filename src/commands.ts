@@ -654,7 +654,7 @@ async function handleStatus(
 		if (providerId && provider !== providerId) continue;
 		const current = rt.currentIndex >= 0 ? rt.keys[rt.currentIndex] : undefined;
 		const source = authSource(ctx, provider);
-		const installed = rt.kind === "oauth" ? rt.injecting : source === "runtime";
+		const installed = rt.kind === "oauth" ? rt.installed !== undefined : source === "runtime";
 		const strategySuffix = rt.strategy !== "failover" ? `, strategy: ${rt.strategy}` : "";
 		const pinnedSuffix = rt.pinned ? ", pinned" : "";
 		lines.push("");
@@ -1544,7 +1544,7 @@ export async function handleKeyGateCommand(
 			await handleReset(ctx, controller);
 			return;
 		case "reload": {
-			await controller.reloadAll(ctx);
+			await controller.reloadAll(ctx, { resume: true });
 			const count = controller.getConfig()?.providers.length ?? 0;
 			notify(ctx, `reloaded (${count} provider(s))`, "info");
 			return;

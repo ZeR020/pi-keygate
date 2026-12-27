@@ -10,7 +10,7 @@ process.env.PI_KEYGATE_TRACE = "";
 
 const mod = await import("../src/index.ts");
 const { createKeyGateController, resolveProviderId, sameCredential, listAllRegisteredProviders } = mod;
-
+const { keyFingerprint } = await import("../src/state.ts");
 let checks = 0;
 let failures = 0;
 const check = (label, ok, detail) => {
@@ -615,8 +615,8 @@ try {
 		check("paused: error does not mutate runtime failure counts", runtime?.keys[1]?.failures === 0, String(runtime?.keys[1]?.failures));
 		check("paused: config file untouched", readFileSync(files.configFile, "utf8") === configBefore);
 
-		await mock.controller.reloadAll(mock.ctx);
-		check("reloadAll: unpauses routing", mock.controller.isPaused() === false);
+		await mock.controller.reloadAll(mock.ctx, { resume: true });
+		check("reloadAll: an explicit reload unpauses routing", mock.controller.isPaused() === false);
 		check("reloadAll: reactivates available key B, still skipping exhausted A", mock.setCalls.at(-1)?.apiKey === "sk-bbbbbbbb", JSON.stringify(mock.setCalls.at(-1)));
 		const stateAfterReload = readState(files.stateFile);
 		check(
@@ -1460,7 +1460,7 @@ try {
 			"openai",
 			makeOAuth({ access: "a2-access", refresh: "a2-refresh", expires: 9_000_000_000_900, accountId: "A" }),
 		);
-		await mock.controller.reloadAll(mock.ctx);
+		await mock.controller.reloadAll(mock.ctx, { resume: true });
 		const runtime = mock.controller.getRuntimes().get("openai");
 		check(
 			"H4: reload keeps pi's newer credential for the account pi already holds",
@@ -1483,7 +1483,7 @@ try {
 			"openai",
 			makeOAuth({ access: "login-b", refresh: "login-b-refresh", expires: 9_000_000_000_900, accountId: "B" }),
 		);
-		await mock.controller.reloadAll(mock.ctx);
+		await mock.controller.reloadAll(mock.ctx, { resume: true });
 		const runtime = mock.controller.getRuntimes().get("openai");
 		check(
 			"H4: reload keeps a login to another pooled account and routes to it",
@@ -1541,6 +1541,296 @@ try {
 		} finally {
 			delete process.env.KG_H4_ENV;
 		}
+	}
+
+	// -----------------------------------------------------------------------
+	// 13. v0.2 H5 H6 M1 M2 M9: what keygate owns, what served a request, what stays paused
+	// -----------------------------------------------------------------------
+	const keysPool = (keys, extra = {}) => ({ leases: false, providers: [{ name: "fireworks", keys, ...extra }] });
+	const keysOf = (runtime) => runtime?.keys ?? [];
+	const keyFailures = (runtime) => keysOf(runtime).map((key) => [key.name, key.failures]);
+
+	// M9: a keys pool replaced by an accounts pool that reuses the entry name.
+	{
+		const files = scenario(
+			"m9-pool-kind-switch",
+			{ providers: [{ name: "openai", accounts: [poolAccount("A")] }] },
+			{
+				state: {
+					version: 1,
+					providers: {
+						openai: {
+							exhausted: {
+								A: { at: 1, reason: "402 credits depleted", status: 402, fingerprint: keyFingerprint("sk-old-api-key") },
+							},
+						},
+					},
+				},
+			},
+		);
+		const mock = makeMock({ providers: oauthRegistry(), stored: {}, activeProvider: "openai" });
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const runtime = mock.controller.getRuntimes().get("openai");
+		check(
+			"M9: an API-key exhaustion record is never inherited by an OAuth account of the same name",
+			runtime?.keys[0]?.exhausted === undefined && runtime?.currentIndex === 0 && mock.stored.get("openai")?.access === "access-A",
+			JSON.stringify({ exhausted: runtime?.keys[0]?.exhausted, currentIndex: runtime?.currentIndex, stored: mock.stored.get("openai")?.access }),
+		);
+		check(
+			"M9: the API-key record stays in state for the keys pool it describes",
+			readState(files.stateFile)?.providers?.openai?.exhausted?.A?.fingerprint === keyFingerprint("sk-old-api-key"),
+			JSON.stringify(readState(files.stateFile)),
+		);
+	}
+
+	// H5: one key, a temporary failure, the overlay is relinquished — and pi's own fallback
+	// credential serves from then on.
+	{
+		const files = scenario("h5-fallback-and-rejoin", keysPool([{ name: "A", value: "sk-aaaaaaaa" }]));
+		const mock = makeMock({ providers: { fireworks: defaultProvider("fireworks") }, activeProvider: "fireworks" });
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const runtime = mock.controller.getRuntimes().get("fireworks");
+		await mock.call("message_end", errorMessage("fireworks", "401 Unauthorized"), mock.ctx);
+		check(
+			"H5: the overlay is relinquished when no other key remains",
+			mock.removeCalls.includes("fireworks") && runtime?.keys[0]?.failures === 1 && runtime?.currentIndex === 0,
+			JSON.stringify({ removes: mock.removeCalls, failures: keyFailures(runtime), currentIndex: runtime?.currentIndex }),
+		);
+		await mock.call("message_end", errorMessage("fireworks", "402 Payment Required"), mock.ctx);
+		check(
+			"H5: a billing error from pi's fallback credential never exhausts the pooled key",
+			runtime?.keys[0]?.exhausted === undefined &&
+				readState(files.stateFile)?.providers?.fireworks?.exhausted === undefined &&
+				mock.setCalls.length === 1 &&
+				runtime?.keys[0]?.failures === 1,
+			JSON.stringify({ exhausted: runtime?.keys[0]?.exhausted, state: readState(files.stateFile), sets: mock.setCalls.length }),
+		);
+		await mock.call("before_agent_start", { type: "before_agent_start" }, mock.ctx);
+		check(
+			"H5: a key still in cooldown is not reinstalled early",
+			mock.setCalls.length === 1 && runtime?.keys[0]?.cooldownUntil > Date.now(),
+			JSON.stringify({ sets: mock.setCalls.length, cooldownUntil: runtime?.keys[0]?.cooldownUntil }),
+		);
+		runtime.keys[0].cooldownUntil = Date.now() - 1;
+		await mock.call("before_agent_start", { type: "before_agent_start" }, mock.ctx);
+		check(
+			"H5: the cooled-down key rejoins routing on its own",
+			mock.setCalls.at(-1)?.apiKey === "sk-aaaaaaaa" && mock.setCalls.length === 2,
+			JSON.stringify(mock.setCalls),
+		);
+	}
+
+	// H6: the credential that served a request is the one its result is attributed to.
+	{
+		const files = scenario("h6-pin-mid-request", keysPool([{ name: "A", value: "sk-aaaaaaaa" }, { name: "B", value: "sk-bbbbbbbb" }]));
+		const mock = makeMock({ providers: { fireworks: defaultProvider("fireworks") }, activeProvider: "fireworks" });
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const runtime = mock.controller.getRuntimes().get("fireworks");
+		await mock.call("before_provider_request", { type: "before_provider_request", payload: {} }, mock.ctx);
+		const pinned = await mock.controller.pinEntry(mock.ctx, "fireworks", "B");
+		await mock.call("after_provider_response", { type: "after_provider_response", status: 402, headers: {} }, mock.ctx);
+		await mock.call("message_end", errorMessage("fireworks", "402 Payment Required"), mock.ctx);
+		const state = readState(files.stateFile);
+		check(
+			"H6: a switch mid-request never exhausts the newly pinned key",
+			pinned.ok === true &&
+				runtime?.keys[0]?.exhausted !== undefined &&
+				runtime?.keys[1]?.exhausted === undefined &&
+				state?.providers?.fireworks?.exhausted?.A !== undefined &&
+				state?.providers?.fireworks?.exhausted?.B === undefined &&
+				runtime?.currentIndex === 1,
+			JSON.stringify({ exhausted: keysOf(runtime).map((key) => [key.name, key.exhausted !== undefined]), state, currentIndex: runtime?.currentIndex }),
+		);
+	}
+	{
+		scenario(
+			"h6-headers-mid-request",
+			keysPool(
+				[{ name: "A", value: "sk-aaaaaaaa" }, { name: "B", value: "sk-bbbbbbbb" }],
+				{ quota: { from: "headers", headers: { used: "x-used" }, quotas: [{ id: "w", primary: true, usedPct: "used" }] } },
+			),
+		);
+		const mock = makeMock({ providers: { fireworks: defaultProvider("fireworks") }, activeProvider: "fireworks" });
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const runtime = mock.controller.getRuntimes().get("fireworks");
+		await mock.call("before_provider_request", { type: "before_provider_request", payload: {} }, mock.ctx);
+		await mock.controller.pinEntry(mock.ctx, "fireworks", "B");
+		await mock.call(
+			"after_provider_response",
+			{ type: "after_provider_response", status: 200, headers: { "x-used": "42" } },
+			mock.ctx,
+		);
+		check(
+			"H6: quota headers land on the key that served the response, not the one pinned meanwhile",
+			runtime?.keys[0]?.quota?.buckets[0]?.usedPct === 42 && runtime?.keys[1]?.quota === undefined,
+			JSON.stringify(keysOf(runtime).map((key) => [key.name, key.quota?.buckets[0]?.usedPct])),
+		);
+	}
+	{
+		scenario("h6-reload-mid-request", keysPool([{ name: "A", value: "sk-aaaaaaaa" }, { name: "B", value: "sk-bbbbbbbb" }]));
+		const mock = makeMock({ providers: { fireworks: defaultProvider("fireworks") }, activeProvider: "fireworks" });
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const runtime = mock.controller.getRuntimes().get("fireworks");
+		await mock.call("before_provider_request", { type: "before_provider_request", payload: {} }, mock.ctx);
+		await mock.controller.reloadAll(mock.ctx, { resume: true });
+		const setsAfterReload = mock.setCalls.length;
+		const reloaded = mock.controller.getRuntimes().get("fireworks");
+		await mock.call("after_provider_response", { type: "after_provider_response", status: 402, headers: {} }, mock.ctx);
+		await mock.call("message_end", errorMessage("fireworks", "402 Payment Required"), mock.ctx);
+		check(
+			"H6: a reload mid-request attributes the failure to the key that served it and rotates nothing",
+			reloaded?.keys[0]?.exhausted !== undefined && reloaded?.keys[1]?.exhausted === undefined && mock.setCalls.length === setsAfterReload,
+			JSON.stringify({ exhausted: keysOf(reloaded).map((key) => [key.name, key.exhausted !== undefined]), sets: mock.setCalls.length, before: setsAfterReload }),
+		);
+	}
+	{
+		scenario("h6-remove-mid-request", keysPool([{ name: "A", value: "sk-aaaaaaaa" }, { name: "B", value: "sk-bbbbbbbb" }]));
+		const mock = makeMock({ providers: { fireworks: defaultProvider("fireworks") }, activeProvider: "fireworks" });
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const runtime = mock.controller.getRuntimes().get("fireworks");
+		await mock.call("before_provider_request", { type: "before_provider_request", payload: {} }, mock.ctx);
+		const removed = await mock.controller.removeEntry(mock.ctx, "fireworks", "A");
+		const remaining = mock.controller.getRuntimes().get("fireworks");
+		await mock.call("after_provider_response", { type: "after_provider_response", status: 402, headers: {} }, mock.ctx);
+		await mock.call("message_end", errorMessage("fireworks", "402 Payment Required"), mock.ctx);
+		check(
+			"H6: a key removed mid-request is never blamed on the key that replaced it",
+			removed.ok === true &&
+				keysOf(remaining).length === 1 &&
+				remaining?.keys[0]?.name === "B" &&
+				remaining?.keys[0]?.exhausted === undefined &&
+				remaining?.keys[0]?.failures === 0 &&
+				mock.setCalls.at(-1)?.apiKey === "sk-bbbbbbbb",
+			JSON.stringify({ removed, keys: keysOf(remaining).map((key) => [key.name, key.exhausted !== undefined, key.failures]), last: mock.setCalls.at(-1) }),
+		);
+	}
+
+	// M1: reset pauses; mutations refresh config without resuming; only an explicit reload resumes.
+	{
+		scenario("m1-paused-mutations", keysPool([{ name: "A", value: "sk-aaaaaaaa" }, { name: "B", value: "sk-bbbbbbbb" }]));
+		const mock = makeMock({ providers: { fireworks: defaultProvider("fireworks") }, activeProvider: "fireworks" });
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		await mock.controller.resetAll(mock.ctx);
+		const setsAfterReset = mock.setCalls.length;
+		const added = await mock.controller.addKeysBulk(mock.ctx, "fireworks", [{ name: "C", value: "sk-cccccccc" }]);
+		const removed = await mock.controller.removeEntry(mock.ctx, "fireworks", "B");
+		const setting = await mock.controller.setProviderSetting(mock.ctx, "fireworks", { strategy: "round-robin" });
+		check(
+			"M1: config mutations refresh without resuming routing",
+			added.ok === true && removed.ok === true && setting.ok === true && mock.controller.isPaused() === true && mock.setCalls.length === setsAfterReset,
+			JSON.stringify({ added, removed, setting, paused: mock.controller.isPaused(), sets: mock.setCalls.length }),
+		);
+		const pinned = await mock.controller.pinEntry(mock.ctx, "fireworks", "A");
+		check(
+			"M1: pinning while paused is refused and installs nothing",
+			pinned.ok === false && /paused/.test(pinned.error ?? "") && mock.setCalls.length === setsAfterReset && mock.controller.isPaused() === true,
+			JSON.stringify({ pinned, sets: mock.setCalls.length }),
+		);
+		await mock.call("before_agent_start", { type: "before_agent_start" }, mock.ctx);
+		check("M1: a turn while paused installs nothing", mock.setCalls.length === setsAfterReset, JSON.stringify(mock.setCalls.slice(setsAfterReset)));
+		await mock.controller.reloadAll(mock.ctx);
+		check(
+			"M1: an internal refresh is not a resume",
+			mock.controller.isPaused() === true && mock.setCalls.length === setsAfterReset,
+			JSON.stringify({ paused: mock.controller.isPaused(), sets: mock.setCalls.length }),
+		);
+		await mock.controller.reloadAll(mock.ctx, { resume: true });
+		check(
+			"M1: an explicit reload resumes routing",
+			mock.controller.isPaused() === false && mock.setCalls.length === setsAfterReset + 1 && mock.controller.getRuntimes().get("fireworks")?.keys.length === 2,
+			JSON.stringify({ paused: mock.controller.isPaused(), sets: mock.setCalls.length }),
+		);
+	}
+
+	// M2: pi sets the overlay before it synchronizes, so a rejected install may already have
+	// switched the credential.
+	{
+		scenario("m2-partial-install", keysPool([{ name: "A", value: "sk-aaaaaaaa" }, { name: "B", value: "sk-bbbbbbbb" }]));
+		const mock = makeMock({ providers: { fireworks: defaultProvider("fireworks") }, activeProvider: "fireworks" });
+		const overlay = new Map();
+		const originalSet = mock.registry.runtime.setRuntimeApiKey.bind(mock.registry.runtime);
+		const originalRemove = mock.registry.runtime.removeRuntimeApiKey.bind(mock.registry.runtime);
+		let failNextSet = false;
+		mock.registry.runtime.credentials.hasRuntimeApiKey = (providerId) => overlay.has(providerId);
+		mock.registry.runtime.setRuntimeApiKey = async (providerId, apiKey) => {
+			overlay.set(providerId, apiKey);
+			await originalSet(providerId, apiKey);
+			if (failNextSet) {
+				failNextSet = false;
+				throw new Error("credential synchronization failed");
+			}
+		};
+		mock.registry.runtime.removeRuntimeApiKey = async (providerId) => {
+			overlay.delete(providerId);
+			await originalRemove(providerId);
+		};
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		check("M2 setup: A is installed", overlay.get("fireworks") === "sk-aaaaaaaa", JSON.stringify([...overlay]));
+		failNextSet = true;
+		await mock.call("message_end", errorMessage("fireworks", "401 Unauthorized"), mock.ctx);
+		const runtime = mock.controller.getRuntimes().get("fireworks");
+		check(
+			"M2: a rejected switch that pi had already applied is rolled back to the previous key",
+			overlay.get("fireworks") === "sk-aaaaaaaa" && runtime?.currentIndex === 0 && runtime?.injecting === true,
+			JSON.stringify({ overlay: [...overlay], currentIndex: runtime?.currentIndex, injecting: runtime?.injecting }),
+		);
+
+		// First activation fails after pi already installed the key: nothing may stay behind.
+		scenario("m2-partial-activation", keysPool([{ name: "A", value: "sk-aaaaaaaa" }]));
+		const fresh = makeMock({ providers: { fireworks: defaultProvider("fireworks") }, activeProvider: "fireworks" });
+		const freshOverlay = new Map();
+		const freshSet = fresh.registry.runtime.setRuntimeApiKey.bind(fresh.registry.runtime);
+		const freshRemove = fresh.registry.runtime.removeRuntimeApiKey.bind(fresh.registry.runtime);
+		fresh.registry.runtime.credentials.hasRuntimeApiKey = (providerId) => freshOverlay.has(providerId);
+		fresh.registry.runtime.setRuntimeApiKey = async (providerId, apiKey) => {
+			freshOverlay.set(providerId, apiKey);
+			await freshSet(providerId, apiKey);
+			throw new Error("credential synchronization failed");
+		};
+		fresh.registry.runtime.removeRuntimeApiKey = async (providerId) => {
+			freshOverlay.delete(providerId);
+			await freshRemove(providerId);
+		};
+		await fresh.call("session_start", { type: "session_start", reason: "start" }, fresh.ctx);
+		const removesAfterStart = fresh.removeCalls.length;
+		await fresh.controller.resetAll(fresh.ctx);
+		check(
+			"M2: a rejected first install leaves no key behind and nothing for reset to clean up",
+			freshOverlay.size === 0 && removesAfterStart === 1 && fresh.removeCalls.length === removesAfterStart,
+			JSON.stringify({ overlay: [...freshOverlay], removesAfterStart, removes: fresh.removeCalls.length }),
+		);
+
+		// Compensation itself fails: keygate must still know the overlay may be there.
+		scenario("m2-unrecoverable-overlay", keysPool([{ name: "A", value: "sk-aaaaaaaa" }]));
+		const stuck = makeMock({ providers: { fireworks: defaultProvider("fireworks") }, activeProvider: "fireworks" });
+		const stuckOverlay = new Map();
+		const stuckSet = stuck.registry.runtime.setRuntimeApiKey.bind(stuck.registry.runtime);
+		const stuckRemove = stuck.registry.runtime.removeRuntimeApiKey.bind(stuck.registry.runtime);
+		let failRemove = true;
+		let removeAttempts = 0;
+		stuck.registry.runtime.credentials.hasRuntimeApiKey = (providerId) => stuckOverlay.has(providerId);
+		stuck.registry.runtime.setRuntimeApiKey = async (providerId, apiKey) => {
+			stuckOverlay.set(providerId, apiKey);
+			await stuckSet(providerId, apiKey);
+			throw new Error("credential synchronization failed");
+		};
+		stuck.registry.runtime.removeRuntimeApiKey = async (providerId) => {
+			removeAttempts += 1;
+			if (failRemove) {
+				failRemove = false;
+				throw new Error("could not remove");
+			}
+			stuckOverlay.delete(providerId);
+			await stuckRemove(providerId);
+		};
+		await stuck.call("session_start", { type: "session_start", reason: "start" }, stuck.ctx);
+		const attemptsAfterStart2 = removeAttempts;
+		await stuck.controller.resetAll(stuck.ctx);
+		check(
+			"M2: an overlay keygate could not remove is retried at reset",
+			attemptsAfterStart2 === 1 && removeAttempts === 2 && stuckOverlay.size === 0,
+			JSON.stringify({ attemptsAfterStart2, attempts: removeAttempts, overlay: [...stuckOverlay] }),
+		);
 	}
 	// 11. Removed sweep subsystem exports
 	// -----------------------------------------------------------------------

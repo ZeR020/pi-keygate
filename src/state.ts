@@ -35,6 +35,7 @@ function sanitizeRecord(raw: unknown): ExhaustedRecord | undefined {
 	if (!isRecord(raw) || typeof raw.at !== "number" || !Number.isFinite(raw.at)) return undefined;
 	if (typeof raw.reason !== "string") return undefined;
 	const record: ExhaustedRecord = { at: raw.at, reason: raw.reason };
+	if (raw.pool === "keys" || raw.pool === "oauth") record.pool = raw.pool;
 	if (typeof raw.status === "number") record.status = raw.status;
 	if (typeof raw.fingerprint === "string" && /^[0-9a-f]{16,64}$/i.test(raw.fingerprint)) {
 		record.fingerprint = raw.fingerprint.toLowerCase();
@@ -281,7 +282,8 @@ const sameRecord = (a: ExhaustedRecord | undefined, b: ExhaustedRecord): boolean
 	a.at === b.at &&
 	a.reason === b.reason &&
 	a.status === b.status &&
-	a.fingerprint === b.fingerprint;
+	a.fingerprint === b.fingerprint &&
+	a.pool === b.pool;
 
 /** Persist the active entry pointer; undefined clears it. */
 export function saveActive(
@@ -316,6 +318,7 @@ export function markExhausted(
 	file?: string,
 ): SaveResult {
 	const stored: ExhaustedRecord = { at: record.at, reason: record.reason };
+	if (record.pool === "keys" || record.pool === "oauth") stored.pool = record.pool;
 	if (record.status !== undefined) stored.status = record.status;
 	if (typeof record.fingerprint === "string" && /^[0-9a-f]{16,64}$/i.test(record.fingerprint)) {
 		stored.fingerprint = record.fingerprint.toLowerCase();

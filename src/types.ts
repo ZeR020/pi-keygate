@@ -49,6 +49,8 @@ export interface ExhaustedRecord {
 	status?: number;
 	/** Non-secret SHA-256 hex fingerprint of the exhausted API key (never the key itself). */
 	fingerprint?: string;
+	/** Which pool kind wrote the record. Absent on records older than the split; only `keys` pools honor those. */
+	pool?: PoolKind;
 }
 
 export interface ProviderState {

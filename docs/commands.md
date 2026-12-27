@@ -209,8 +209,10 @@ to that store — keygate keeps no session-start credential to restore, so a `/l
 key, a newer `/login` or an expired credential stay exactly as you left them. While paused,
 `message_end` / `before_agent_start` errors or turns do not reinstall overlays or rotate. Persistent
 `exhausted` records are preserved.
-Routing stays paused on errors until `/keygate reload` (or a new session), which re-reads config,
-clears the pause, re-applies pools while still skipping exhausted keys.
+Routing stays paused until `/keygate reload` (or a new session), which re-reads config, clears the
+pause, re-applies pools while still skipping exhausted keys. Nothing else resumes it: adding or
+removing entries and changing settings refresh the config in place and leave keygate off, and
+`/keygate account` refuses to pin while paused.
 
 ### Headless tracing
 

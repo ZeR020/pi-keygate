@@ -77,7 +77,9 @@ Top-level fields:
   `[r] Re-enable exhausted`.
 - Replacing a key's value under the same name clears its `exhausted` record automatically.
 - **OAuth account pools** use temporary cooldowns for quota/window limits (subscription windows
-  reset) and do not use persistent exhaustion by default.
+  reset) and do not use persistent exhaustion by default. Each `exhausted` record names the pool
+  kind that wrote it, so replacing a `keys` pool with an `accounts` pool that reuses an entry name
+  never benches the OAuth account with a historical API-key record.
 - `/keygate reset` clears active pointers and pauses routing, but preserves `exhausted` records.
 - Missing state starts fresh; corrupt state warns once and operates in memory without overwriting.
 - Hot-path rotations/exhaustion write only this tiny state file — never `pi-keygate.json`.
