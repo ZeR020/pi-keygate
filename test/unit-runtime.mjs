@@ -274,7 +274,6 @@ try {
 								refresh: "old-refresh",
 								expires: 1_000,
 								clientId: "issued-client",
-								accountId: "openai-account-1",
 								scopes: ["openid"],
 							}),
 						},
@@ -290,7 +289,6 @@ try {
 					refresh: "live-refresh",
 					expires: 9_000_000_000_000,
 					clientId: "issued-client",
-					accountId: "openai-account-1",
 					scopes: ["openid", "chatgpt.tokens.use.direct"],
 				}),
 			},
@@ -299,19 +297,103 @@ try {
 
 		const firstRead = mock.events.findIndex((event) => event.type === "read");
 		const firstRemove = mock.events.findIndex((event) => event.type === "remove");
-		const firstModify = mock.events.findIndex((event) => event.type === "modify");
-		check("session_start: reconcile reads pi store before installing", firstRead >= 0 && firstRead < firstModify, JSON.stringify(mock.events.slice(0, 6)));
-		check("session_start: clears stale API-key overlay before OAuth install", firstRemove >= 0 && firstRemove < firstModify, JSON.stringify(mock.events.slice(0, 6)));
-		check("session_start: installs once after reconcile", mock.storeCalls.modifies === 1, `modifies=${mock.storeCalls.modifies}`);
+		check("session_start: reconcile reads pi store before any OAuth activation", firstRead >= 0 && firstRemove > firstRead, JSON.stringify(mock.events.slice(0, 6)));
+		check("session_start: preserves an unmatched newer opaque OAuth login without installing over it", firstRemove > firstRead && mock.storeCalls.modifies === 0, `modifies=${mock.storeCalls.modifies}`);
 		const installed = mock.stored.get("openai");
-		check("session_start: installed credential is the reconciled live login", installed?.access === "live-access" && installed?.refresh === "live-refresh", JSON.stringify(installed));
-		check("session_start: installed credential preserves clientId and scopes", installed?.clientId === "issued-client" && deepEqual(installed?.scopes, ["openid", "chatgpt.tokens.use.direct"]), JSON.stringify(installed));
+		check("session_start: unmatched live credential remains byte-for-byte installed", installed?.access === "live-access" && installed?.refresh === "live-refresh" && installed?.expires === 9_000_000_000_000 && installed?.clientId === "issued-client" && deepEqual(installed?.scopes, ["openid", "chatgpt.tokens.use.direct"]), JSON.stringify(installed));
 		const config = readConfig(files.configFile);
 		const account = config.providers[0].accounts[0];
-		check("session_start: captured live credential written back to config", account.credential.access === "live-access" && account.credential.refresh === "live-refresh", JSON.stringify(account.credential));
-		check("session_start: write-back preserves clientId/scopes fields", account.credential.clientId === "issued-client" && deepEqual(account.credential.scopes, ["openid", "chatgpt.tokens.use.direct"]), JSON.stringify(account.credential));
+		check("session_start: unmatched live login is not written back to account A", account.credential.access === "old-access" && account.credential.refresh === "old-refresh" && account.credential.expires === 1_000 && deepEqual(account.credential.scopes, ["openid"]), JSON.stringify(account.credential));
 		const runtime = mock.controller.getRuntimes().get("openai");
-		check("session_start: runtime marked installing with active account", runtime?.currentIndex === 0 && runtime?.injecting === true, JSON.stringify({ currentIndex: runtime?.currentIndex, injecting: runtime?.injecting }));
+		check("session_start: preserved unmatched login leaves the pool inactive", runtime?.currentIndex === -1 && runtime?.injecting === false, JSON.stringify({ currentIndex: runtime?.currentIndex, injecting: runtime?.injecting }));
+		check("session_start: unmatched-login warning contains no raw live credential", mock.notifications.some((entry) => entry.kind === "warning" && /no pool account matches/.test(entry.message)) && !JSON.stringify(mock.notifications).includes("live-refresh"), JSON.stringify(mock.notifications));
+
+		mock.setStored("openai", makeOAuth({ access: "live-matched-a", refresh: "old-refresh", expires: 9_000_000_000_005, clientId: "issued-client", scopes: ["openid"] }));
+		await mock.call("before_agent_start", { type: "before_agent_start" }, mock.ctx);
+		const resolved = readConfig(files.configFile).providers[0].accounts[0];
+		check("session_start: preservation clears once the live login is unambiguously attributed", mock.storeCalls.modifies === 1 && runtime?.currentIndex === 0 && runtime?.injecting === true && resolved.credential.access === "live-matched-a" && mock.stored.get("openai")?.access === "live-matched-a", JSON.stringify({ modifies: mock.storeCalls.modifies, currentIndex: runtime?.currentIndex, access: resolved.credential.access }));
+	}
+
+	// An older unmatched credential is stale, not a newer login to preserve.
+	{
+		scenario("oauth-older-unmatched", {
+			providers: [{
+				name: "openai",
+				accounts: [{ name: "A", credential: makeOAuth({ access: "opaque-a", refresh: "r-a", expires: 9_000_000_000_000 }) }],
+			}],
+		});
+		const mock = makeMock({
+			providers: { openai: defaultProvider("openai", { apiKey: {}, oauth: {} }) },
+			stored: { openai: makeOAuth({ access: "stale-live", refresh: "r-unmatched", expires: 1_000 }) },
+			activeProvider: "openai",
+		});
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const runtime = mock.controller.getRuntimes().get("openai");
+		check(
+			"session_start: older unmatched OAuth credentials do not block pool activation",
+			mock.storeCalls.modifies === 1 && mock.stored.get("openai")?.access === "opaque-a" && runtime?.currentIndex === 0,
+			JSON.stringify({ modifies: mock.storeCalls.modifies, stored: mock.stored.get("openai"), currentIndex: runtime?.currentIndex }),
+		);
+	}
+
+	// Wave 8 #1: shutdown attributes a live OAuth credential before any active-slot fallback.
+	{
+		const files = scenario("oauth-shutdown-attribution", {
+			providers: [{
+				name: "openai",
+				accounts: [
+					{ name: "A", credential: makeOAuth({ access: "opaque-a", refresh: "r-a", expires: 9_000_000_000_000 }) },
+					{ name: "B", credential: makeOAuth({ access: "opaque-b", refresh: "r-b", expires: 9_000_000_000_500 }) },
+				],
+			}],
+		});
+		const mock = makeMock({
+			providers: { openai: defaultProvider("openai", { apiKey: {}, oauth: {} }) },
+			stored: { openai: makeOAuth({ access: "opaque-a", refresh: "r-a", expires: 9_000_000_000_000 }) },
+			activeProvider: "openai",
+		});
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		mock.setStored("openai", makeOAuth({ access: "opaque-b-live", refresh: "r-b", expires: 9_000_000_000_002 }));
+		await mock.call("session_shutdown", { type: "session_shutdown" }, mock.ctx);
+		const accounts = readConfig(files.configFile).providers[0].accounts;
+		check(
+			"session_shutdown: live B credential never overwrites active account A and is captured into B",
+			accounts[0].credential.access === "opaque-a" && accounts[0].credential.refresh === "r-a" &&
+				accounts[1].credential.access === "opaque-b-live" && accounts[1].credential.refresh === "r-b",
+			JSON.stringify(accounts.map((account) => [account.name, account.credential.access, account.credential.refresh])),
+		);
+		check("session_shutdown: B-vs-A attribution emits no raw refresh credential", !JSON.stringify(mock.notifications).includes("r-b"), JSON.stringify(mock.notifications));
+	}
+
+	// Ambiguous opaque shutdown drift is preserved rather than assigned to the active slot.
+	{
+		const files = scenario("oauth-shutdown-ambiguous", {
+			providers: [{
+				name: "openai",
+				identityPath: "clientId",
+				accounts: [
+					{ name: "A", credential: makeOAuth({ access: "opaque-a", refresh: "r-a", clientId: "shared-client" }) },
+					{ name: "B", credential: makeOAuth({ access: "opaque-b", refresh: "r-b", clientId: "shared-client" }) },
+				],
+			}],
+		});
+		const mock = makeMock({
+			providers: { openai: defaultProvider("openai", { apiKey: {}, oauth: {} }) },
+			stored: { openai: makeOAuth({ access: "opaque-a", refresh: "r-a", clientId: "shared-client" }) },
+			activeProvider: "openai",
+		});
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		mock.setStored("openai", makeOAuth({ access: "opaque-live-unknown", refresh: "r-unknown", clientId: "shared-client", expires: 9_000_000_000_002 }));
+		await mock.call("session_shutdown", { type: "session_shutdown" }, mock.ctx);
+		const accounts = readConfig(files.configFile).providers[0].accounts;
+		check(
+			"session_shutdown: ambiguous live credential leaves both configured accounts untouched",
+			accounts[0].credential.access === "opaque-a" && accounts[0].credential.refresh === "r-a" &&
+				accounts[1].credential.access === "opaque-b" && accounts[1].credential.refresh === "r-b" &&
+				mock.stored.get("openai")?.refresh === "r-unknown",
+			JSON.stringify(accounts.map((account) => [account.name, account.credential.access])),
+		);
+		check("session_shutdown: ambiguity warning emits no raw unknown refresh credential", mock.notifications.some((entry) => /ambiguous/.test(entry.message)) && !JSON.stringify(mock.notifications).includes("r-unknown"), JSON.stringify(mock.notifications));
 	}
 
 	// -----------------------------------------------------------------------

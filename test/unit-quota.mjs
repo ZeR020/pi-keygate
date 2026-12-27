@@ -3169,6 +3169,51 @@ if (configImportError === undefined) {
 	);
 }
 
+
+// Wave 8 #4: authEnv credentials are sanitized on every exception path.
+{
+	const envSecret = "plainEnvSecret9876";
+	const env = { QUOTA_TOKEN: envSecret };
+	const envCfg = {
+		...tokenharborCfg,
+		endpoint: { ...tokenharborCfg.endpoint, authFrom: "env", authEnv: "QUOTA_TOKEN" },
+	};
+	const transport = fakeFetch(() => {
+		throw new Error(`upstream rejected credential ${envSecret}`);
+	});
+	const transportResult = await new QuotaProbes({ fetchImpl: transport.impl, env }).probe(keyCtx(envCfg), NOW);
+	check(
+		"#4 authEnv secret is redacted from transport errors",
+		transportResult.error?.includes("[redacted]") && !transportResult.error.includes(envSecret),
+		String(transportResult.error),
+	);
+
+	const throwingEndpoint = { url: "https://api.example/usage", authFrom: "env", authEnv: "QUOTA_TOKEN" };
+	Object.defineProperty(throwingEndpoint, "headers", {
+		get() { throw new Error(`header build failed for ${envSecret}`); },
+	});
+	const requestCfg = { from: "endpoint", endpoint: throwingEndpoint, quotas: tokenharborCfg.quotas };
+	const requestResult = await new QuotaProbes({ fetchImpl: fakeFetch(() => jsonResponse({})).impl, env }).probe(keyCtx(requestCfg), NOW);
+	check(
+		"#4 authEnv secret is redacted from request-build errors",
+		requestResult.error?.includes("[redacted]") && !requestResult.error.includes(envSecret),
+		String(requestResult.error),
+	);
+
+	const readCfg = {
+		from: "endpoint",
+		endpoint: { url: "https://api.example/usage", authFrom: "env", authEnv: "QUOTA_TOKEN" },
+	};
+	Object.defineProperty(readCfg, "quotas", {
+		get() { throw new Error(`snapshot parse failed for ${envSecret}`); },
+	});
+	const readResult = await new QuotaProbes({ fetchImpl: fakeFetch(() => jsonResponse({})).impl, env }).probe(keyCtx(readCfg), NOW);
+	check(
+		"#4 authEnv secret is redacted from snapshot-reading errors",
+		readResult.error?.includes("[redacted]") && !readResult.error.includes(envSecret),
+		String(readResult.error),
+	);
+}
 console.log(
 	`\n${checks - failures}/${checks} quota checks pass` +
 		(configImportError === undefined ? "" : " (sections 9 and 10, config.ts, were SKIPPED — see above)"),

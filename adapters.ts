@@ -18,7 +18,7 @@ interface ClassifiedError {
 
 const OVERLOADED_RE = /\boverloaded\b|\b529\b/i;
 const REFRESH_FAILED_RE = /OAuth refresh failed|token refresh failed|OAuth token request failed|re-?authenticate|invalid_grant|token has been revoked|refresh token/i;
-const BILLING_DEPLETED_RE = /insufficient_quota|insufficient_credits|credit_balance_exhausted|available balance|out of budget|insufficient budget|payment required|billing\s+(?:account\s+)?(?:depleted|exhausted|disabled|hard limit)|billing hard limit|account\s+(?:is\s+)?(?:depleted|in arrears)|credit balance|no credits/i;
+const BILLING_DEPLETED_RE = /insufficient_quota|insufficient[_\s]+credits?|insufficient\s+credit(?:\s+balance)?|credit_balance_exhausted|credit\s+balance\s+(?:is\s+)?(?:too\s+low|exhausted|zero|depleted|empty)|out\s+of\s+credits?|available balance|out of budget|insufficient budget|payment required|billing\s+(?:account\s+)?(?:depleted|exhausted|disabled|hard limit)|billing hard limit|account\s+(?:is\s+)?(?:depleted|in arrears)|no credits/i;
 const TRANSIENT_LIMIT_RE = /(?:requests?|tokens?|queries|calls?)\s*(?:\/|per\s+)(?:min|minute|sec|second|hour|day)|\b(?:rpm|tpm|rpd|tpd)\b|too many requests|rate.?limit/i;
 const OAUTH_USAGE_LIMIT_RE = /quota exceeded|usage limit/i;
 const RATE_LIMITED_RE = /\b429\b|rate.?limit|too many requests/i;

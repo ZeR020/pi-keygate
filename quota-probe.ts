@@ -256,7 +256,7 @@ export class QuotaProbes {
 		try {
 			request = buildRequest(ctx, this.#env);
 		} catch (error) {
-			return { error: errorText(error, ctx), at: now };
+			return { error: errorText(error, ctx, this.#env), at: now };
 		}
 		if (!request) {
 			return { error: "quota endpoint is not usable (missing url or credential)", at: now };
@@ -336,7 +336,7 @@ export class QuotaProbes {
 		} catch (error) {
 			// An abort here is ours by construction (nothing else holds the controller),
 			// so a transport's own abort wording is normalized to the same phrase.
-			return { retry: true, error: controller.signal.aborted ? "timed out" : errorText(error, ctx) };
+			return { retry: true, error: controller.signal.aborted ? "timed out" : errorText(error, ctx, this.#env) };
 		} finally {
 			clearTimeout(abortTimer);
 			clearTimeout(guardTimer);
@@ -356,7 +356,7 @@ export class QuotaProbes {
 			if (!snapshot) return { error: "endpoint returned no recognisable quota fields", at: now };
 			return { snapshot, at: now };
 		} catch (error) {
-			return { error: errorText(error, ctx), at: now };
+			return { error: errorText(error, ctx, this.#env), at: now };
 		}
 	}
 
@@ -386,7 +386,7 @@ function isRetryable(outcome: QuotaProbeResult | Retryable): outcome is Retryabl
 	return "retry" in outcome;
 }
 
-function errorText(error: unknown, ctx?: ProbeContext): string {
+function errorText(error: unknown, ctx: ProbeContext | undefined, env: Record<string, string | undefined>): string {
 	const secrets: string[] = [];
 	if (ctx) {
 		if (ctx.entry.value) secrets.push(ctx.entry.value);
@@ -394,6 +394,9 @@ function errorText(error: unknown, ctx?: ProbeContext): string {
 		if (typeof access === "string" && access) secrets.push(access);
 		const refresh = ctx.entry.credential?.refresh;
 		if (typeof refresh === "string" && refresh) secrets.push(refresh);
+		const authEnv = ctx.cfg.endpoint?.authEnv;
+		const authSecret = authEnv ? env[authEnv] : undefined;
+		if (typeof authSecret === "string" && authSecret) secrets.push(authSecret);
 	}
 	return sanitizeErrorText(error, secrets);
 }

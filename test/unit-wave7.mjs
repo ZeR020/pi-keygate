@@ -13,6 +13,8 @@ process.env.PI_KEYGATE_TRACE = traceFile;
 const { createKeyGateController } = await import("../index.ts");
 const { keyFingerprint } = await import("../state.ts");
 
+const { leaseDir } = await import("../config.ts");
+const { readOwner, safeName } = await import("../lease.ts");
 let checks = 0;
 let failures = 0;
 const check = (label, ok, detail) => {
@@ -674,6 +676,14 @@ try {
 				runtimes.get("on")?.leases === true,
 			JSON.stringify([...runtimes].map(([id, rt]) => [id, rt.leases])),
 		);
+		const leasePath = (providerId, name) => join(leaseDir(), `${safeName(providerId)}.${safeName(name)}.lease`);
+		const inheritsLease = leasePath("inherits", "A");
+		const onLease = leasePath("on", "C");
+		check(
+			"#12 setup holds claims for inheriting and explicit-on runtimes only",
+			readOwner(inheritsLease) === process.pid && readOwner(onLease) === process.pid && !existsSync(leasePath("off", "B")),
+			JSON.stringify({ inherits: readOwner(inheritsLease), on: readOwner(onLease) }),
+		);
 		await mock.controller.setGlobalSetting(mock.ctx, { leases: false });
 		check(
 			"#12 changing global leases recomputes inheriting runtimes without clobbering explicit overrides",
@@ -681,6 +691,12 @@ try {
 				runtimes.get("off")?.leases === false &&
 				runtimes.get("on")?.leases === true,
 			JSON.stringify([...runtimes].map(([id, rt]) => [id, rt.leases])),
+		);
+		check(
+			"#12 disabling global leases immediately releases inherited claims but preserves explicit-on claims",
+			!existsSync(inheritsLease) && runtimes.get("inherits")?.claimedName === undefined &&
+				readOwner(onLease) === process.pid && runtimes.get("on")?.claimedName === "C",
+			JSON.stringify({ inheritsExists: existsSync(inheritsLease), inheritedClaim: runtimes.get("inherits")?.claimedName, onOwner: readOwner(onLease), onClaim: runtimes.get("on")?.claimedName }),
 		);
 		const saved = readConfig(files.configFile);
 		check(
@@ -699,6 +715,7 @@ try {
 				runtimes.get("on")?.leases === true,
 			JSON.stringify([...runtimes].map(([id, rt]) => [id, rt.leases])),
 		);
+		await mock.call("session_shutdown", { type: "session_shutdown" });
 	}
 
 	// -----------------------------------------------------------------------

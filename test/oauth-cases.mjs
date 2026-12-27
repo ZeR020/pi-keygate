@@ -291,7 +291,7 @@ export const oauthCases = [
 		name: "oauth-dead-refresh-token-rotates",
 		config: "accounts-dead-first",
 		oauth: true,
-		auth: authJson(),
+		auth: authJson("stale-seed", { expires: 0 }),
 		plan: { default: "ok", text: "PONG" },
 		expect: ({ keys, trace, pi, oauthLog }) => [
 			["pi eventually recovered", /PONG/.test(pi.stdout)],
@@ -314,7 +314,7 @@ export const oauthCases = [
 		name: "oauth-pi-refreshes-and-keygate-syncs-back",
 		config: "accounts-expiring-first-rate-limit",
 		oauth: true,
-		auth: authJson(),
+		auth: authJson("stale-seed", { expires: 0 }),
 		plan: { sequence: [429, 429, 429, "ok"], default: "ok", text: "PONG", repeatLast: true },
 			expect: ({ keys, trace, oauthLog }) => {
 				const refreshed = (keys ?? []).filter((k) => typeof k === "string" && k.startsWith("oauth:refreshed-"));
@@ -419,7 +419,7 @@ export const oauthCases = [
 			name: "oauth-persists-refreshed-credential-to-config",
 			config: "accounts-expiring-first",
 			oauth: true,
-			auth: authJson(),
+			auth: authJson("stale-seed", { expires: 0 }),
 			plan: { default: "ok", text: "PONG" },
 			expect: ({ keys, trace, pi, configAfter }) => {
 				const a1 = configAfter?.providers?.[0]?.accounts?.[0]?.credential;
@@ -464,7 +464,7 @@ export const oauthCases = [
 		name: "oauth-login-drift-is-recorded",
 		config: "accounts-expiring-first",
 		oauth: true,
-		auth: authJson(),
+		auth: authJson("stale-seed", { expires: 0 }),
 		// a1 is the account keygate installs, and its near-expiry credential makes pi
 		// refresh on first use. The hook then stamps a2's identity onto the result, so pi
 		// ends up holding a credential for an account OTHER than the one installed —
@@ -553,7 +553,7 @@ export const oauthCases = [
 		name: "oauth-shutdown-does-not-install-an-expired-account",
 		config: "accounts-dead-only",
 		oauth: true,
-		auth: authJson(),
+		auth: authJson("stale-seed", { expires: 0 }),
 		plan: { default: "ok", text: "PONG", repeatLast: true },
 		expect: ({ trace, authAfter, configAfter }) => {
 			// The pool has one account and it cannot work, so there is nothing safe to

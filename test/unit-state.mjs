@@ -4,6 +4,7 @@
 // Run: node test/unit-state.mjs
 // =============================================================================
 
+import fs from "node:fs";
 import {
 	existsSync,
 	mkdtempSync,
@@ -15,6 +16,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { syncBuiltinESMExports } from "node:module";
 
 const {
 	statePath,
@@ -323,6 +325,45 @@ try {
 		);
 	}
 
+
+	// Wave 8 #7: a stale observation must never delete a replacement live lock.
+	{
+		const raceState = join(baseDir, "stale-lock-race.json");
+		const raceLock = `${raceState}.lock`;
+		const raceSeed = JSON.stringify(emptyState(), null, 2) + "\n";
+		writeFileSync(raceState, raceSeed, { mode: 0o600 });
+		writeFileSync(raceLock, "99999999\n", { mode: 0o600 });
+		const old = new Date(Date.now() - 10_000);
+		fs.utimesSync(raceLock, old, old);
+		const originalStat = fs.statSync;
+		const otherPid = process.ppid;
+		let hooked = false;
+		fs.statSync = (target, ...args) => {
+			if (target === raceLock && !hooked) {
+				hooked = true;
+				const stale = originalStat(target, ...args);
+				fs.rmSync(raceLock, { force: true });
+				fs.writeFileSync(raceLock, `${otherPid}\n`, { mode: 0o600 });
+				return stale;
+			}
+			return originalStat(target, ...args);
+		};
+		syncBuiltinESMExports();
+		let raced;
+		try {
+			raced = markExhausted("fireworks", "A", record, raceState);
+		} finally {
+			fs.statSync = originalStat;
+			syncBuiltinESMExports();
+		}
+		check(
+			"state stale-lock takeover preserves a newly acquired replacement lock",
+			hooked && raced.ok === false && /locked/i.test(raced.error) && readFileSync(raceState, "utf8") === raceSeed &&
+				existsSync(raceLock) && readFileSync(raceLock, "utf8") === `${otherPid}\n` && !existsSync(`${raceLock}.reclaim`),
+			JSON.stringify({ hooked, raced, lock: existsSync(raceLock) ? readFileSync(raceLock, "utf8") : "missing" }),
+		);
+		rmSync(raceLock, { force: true });
+	}
 	{
 		const fingerprint = keyFingerprint("sk-secret-value-1234");
 		check(
@@ -377,6 +418,77 @@ try {
 			"state atomic writer leaves only the pre-existing predictable temp file",
 			readdirSync(hardenDir).filter((name) => name.startsWith("state.json.") && name.endsWith(".keygate.tmp")).length === 1,
 			readdirSync(hardenDir).join(","),
+		);
+	}
+
+	// Wave 8 #9: exclusive creation refuses a colliding symlink and retries safely.
+	{
+		const exclusiveDir = mkdtempSync(join(baseDir, "exclusive-"));
+		const exclusiveState = join(exclusiveDir, "state.json");
+		const victim = join(exclusiveDir, "victim.txt");
+		writeFileSync(exclusiveState, JSON.stringify(emptyState(), null, 2) + "\n", { mode: 0o600 });
+		writeFileSync(victim, "VICTIM-DO-NOT-TOUCH", { mode: 0o644 });
+		const originalOpen = fs.openSync;
+		const originalWrite = fs.writeFileSync;
+		let collided;
+		const injectCollision = (target) => {
+			if (collided === undefined && typeof target === "string" && target.startsWith(`${exclusiveState}.${process.pid}.`) && target.endsWith(".keygate.tmp")) {
+				collided = target;
+				fs.symlinkSync(victim, target);
+			}
+		};
+		fs.openSync = (target, ...args) => { injectCollision(target); return originalOpen(target, ...args); };
+		fs.writeFileSync = (target, ...args) => { injectCollision(target); return originalWrite(target, ...args); };
+		syncBuiltinESMExports();
+		let result;
+		try {
+			result = saveActive("fireworks", "A", exclusiveState);
+		} finally {
+			fs.openSync = originalOpen;
+			fs.writeFileSync = originalWrite;
+			syncBuiltinESMExports();
+		}
+		check(
+			"state temp collision is exclusive, randomized, and never follows a symlink",
+			collided !== undefined && /\.[0-9a-f]{12}\.keygate\.tmp$/.test(collided) && result.ok === true &&
+				loadState(exclusiveState).state.providers.fireworks?.active === "A" &&
+				existsSync(collided) && fs.lstatSync(collided).isSymbolicLink() && readFileSync(victim, "utf8") === "VICTIM-DO-NOT-TOUCH" &&
+				readdirSync(exclusiveDir).filter((name) => name.startsWith("state.json.") && name.endsWith(".keygate.tmp")).length === 1,
+			JSON.stringify({ collided, result, victim: readFileSync(victim, "utf8") }),
+		);
+		if (collided) rmSync(collided, { force: true });
+	}
+
+	// Wave 8 #9: a partial write is tracked and cleaned even when writeFileSync throws.
+	{
+		const partialDir = mkdtempSync(join(baseDir, "partial-"));
+		const partialState = join(partialDir, "state.json");
+		const partialSeed = JSON.stringify(emptyState(), null, 2) + "\n";
+		writeFileSync(partialState, partialSeed, { mode: 0o600 });
+		const originalWrite = fs.writeFileSync;
+		let injected = false;
+		fs.writeFileSync = (target, ...args) => {
+			const isTemp = typeof target === "number" || (typeof target === "string" && target.startsWith(`${partialState}.${process.pid}.`) && target.endsWith(".keygate.tmp"));
+			if (!injected && isTemp) {
+				injected = true;
+				originalWrite(target, "{\"partial\":", { encoding: "utf-8" });
+				throw Object.assign(new Error("simulated ENOSPC"), { code: "ENOSPC" });
+			}
+			return originalWrite(target, ...args);
+		};
+		syncBuiltinESMExports();
+		let result;
+		try {
+			result = saveActive("fireworks", "A", partialState);
+		} finally {
+			fs.writeFileSync = originalWrite;
+			syncBuiltinESMExports();
+		}
+		const leftovers = readdirSync(partialDir).filter((name) => name.startsWith("state.json.") && name.endsWith(".keygate.tmp"));
+		check(
+			"state partial-write failure removes the owned temp and preserves the original",
+			injected && result.ok === false && /ENOSPC/.test(result.error) && readFileSync(partialState, "utf8") === partialSeed && leftovers.length === 0,
+			JSON.stringify({ injected, result, leftovers }),
 		);
 	}
 } finally {

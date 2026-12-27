@@ -212,26 +212,37 @@ export function identityLabel(credential: OAuthCredential | undefined): string |
 	return detectIdentity(credential)?.value;
 }
 
-const SENSITIVE_IDENTITY_FIELDS: ReadonlySet<string> = new Set([
+const SENSITIVE_IDENTITY_SEGMENTS: ReadonlySet<string> = new Set([
 	"access",
 	"refresh",
-	"id_token",
-	"access_token",
-	"refresh_token",
 	"token",
 	"secret",
-	"client_secret",
 	"password",
+	"apikey",
+	"key",
+	"credential",
+	"credentials",
+	"authorization",
+	"cookie",
+	"jwt",
+	"bearer",
 	"code",
 ]);
 
 /** True when an identity path names a raw credential/token rather than an account field. */
 export function isSensitiveIdentityVia(via: string): boolean {
-	const lower = via.trim().toLowerCase();
-	if (!lower) return false;
-	const colon = lower.lastIndexOf(":");
-	const leaf = colon >= 0 ? lower.slice(colon + 1) : lower;
-	return SENSITIVE_IDENTITY_FIELDS.has(leaf);
+	const trimmed = via.trim();
+	if (!trimmed) return false;
+	const colon = trimmed.lastIndexOf(":");
+	// The source before ":" (for example "access:email") describes where a safe
+	// claim came from, so only the resolved key path itself is inspected.
+	const leaf = colon >= 0 ? trimmed.slice(colon + 1) : trimmed;
+	const segments = leaf
+		.replace(/([a-z0-9])([A-Z])/g, "$1.$2")
+		.toLowerCase()
+		.split(/[^a-z0-9]+/)
+		.filter(Boolean);
+	return segments.some((segment) => SENSITIVE_IDENTITY_SEGMENTS.has(segment));
 }
 
 /** A credential value safe to use as a generated account name, if any. */

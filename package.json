@@ -73,6 +73,7 @@
     "oauth.ts",
     "identity.ts",
     "lease.ts",
+    "guard.ts",
     "notification.ts",
     "quota.ts",
     "quota-probe.ts",

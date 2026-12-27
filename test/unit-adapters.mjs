@@ -526,5 +526,52 @@ is(
 	);
 }
 
+// --- Wave 8 #5: credit-balance advice is not depletion evidence
+{
+	const rpmCreditAdvice =
+		"429 Resource exhausted: requests per minute quota exceeded. Please check your credit balance and try again.";
+	is("generic: RPM 429 with credit-balance advice is rate-limited", classify("gemini", "keys", rpmCreditAdvice), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+	});
+	is(
+		"generic: RPM 429 credit-balance advice is ignored when rateLimit is off",
+		classify("gemini", "keys", rpmCreditAdvice, { ...ALL_ON, rateLimit: false }),
+		{ action: "ignore", status: 429, persistentExhaust: false },
+	);
+	is("generic: bare 429 credit-balance advice is not permanent quota", classify("gemini", "keys", "429 Please check your credit balance"), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+	});
+	is("generic: non-429 credit-balance advice is ignored", classify("gemini", "keys", "Please check your credit balance"), {
+		action: "ignore",
+		status: 0,
+		persistentExhaust: false,
+	});
+	for (const message of [
+		"insufficient credit balance",
+		"credit balance is too low",
+		"credit balance is exhausted",
+		"credit balance is zero",
+		"credit balance is depleted",
+		"credit balance is empty",
+		"credit_balance_exhausted",
+		"out of credits",
+	]) {
+		is(`generic: explicit depletion remains quota: ${message}`, classify("gemini", "keys", message), {
+			action: "quota",
+			status: 402,
+			persistentExhaust: true,
+		});
+	}
+	is("generic: explicit depletion still wins over an RPM 429", classify("gemini", "keys", "429 requests per minute exceeded; insufficient credit balance"), {
+		action: "quota",
+		status: 429,
+		persistentExhaust: true,
+	});
+}
+
 console.log(`\n${checks - failures}/${checks} adapter checks pass`);
 if (failures > 0) process.exit(1);

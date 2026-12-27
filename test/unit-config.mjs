@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // unit-config.mjs — config defaults, atomic writer, triggers/leases, bulk key parser.
 
+import fs from "node:fs";
 import {
 	existsSync,
 	mkdirSync,
@@ -14,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { syncBuiltinESMExports } from "node:module";
 const {
 	DEFAULT_TRIGGERS,
 	configPath,
@@ -640,6 +642,44 @@ try {
 		JSON.stringify(afterUnlock),
 	);
 
+	// Wave 8 #7: a stale observation must never delete a replacement live lock.
+	{
+		const raceConfig = join(root, "stale-lock-race.json");
+		const raceSeed = JSON.stringify({ providers: [], notifications: "all" }, null, 2) + "\n";
+		writeFileSync(raceConfig, raceSeed, "utf8");
+		process.env.PI_KEYGATE_CONFIG = raceConfig;
+		writeFileSync(heldLock, "99999999\n", { mode: 0o600 });
+		const old = new Date(Date.now() - 10_000);
+		fs.utimesSync(heldLock, old, old);
+		const originalStat = fs.statSync;
+		const otherPid = process.ppid;
+		let hooked = false;
+		fs.statSync = (target, ...args) => {
+			if (target === heldLock && !hooked) {
+				hooked = true;
+				const stale = originalStat(target, ...args);
+				fs.rmSync(heldLock, { force: true });
+				fs.writeFileSync(heldLock, `${otherPid}\n`, { mode: 0o600 });
+				return stale;
+			}
+			return originalStat(target, ...args);
+		};
+		syncBuiltinESMExports();
+		let raced;
+		try {
+			raced = writeBackSettings({ notifications: "quiet" });
+		} finally {
+			fs.statSync = originalStat;
+			syncBuiltinESMExports();
+		}
+		check(
+			"config stale-lock takeover preserves a newly acquired replacement lock",
+			hooked && "error" in raced && /locked/i.test(raced.error) && readFileSync(raceConfig, "utf8") === raceSeed &&
+				existsSync(heldLock) && readFileSync(heldLock, "utf8") === `${otherPid}\n` && !existsSync(`${heldLock}.reclaim`),
+			JSON.stringify({ hooked, raced, lock: existsSync(heldLock) ? readFileSync(heldLock, "utf8") : "missing" }),
+		);
+		rmSync(heldLock, { force: true });
+	}
 	// #14 atomic writer uses a unique exclusive 0600 temp file and never reuses predictable paths.
 	const tempConfig = join(root, "temp-hardening.json");
 	writeFileSync(tempConfig, JSON.stringify({ providers: [], notifications: "all" }, null, 2) + "\n", { mode: 0o600 });
@@ -662,6 +702,77 @@ try {
 		readdirSync(root).filter((name) => name.startsWith("temp-hardening.json.") && name.endsWith(".keygate.tmp")).length === 1,
 	);
 	rmSync(predictable, { force: true });
+
+	// Wave 8 #9: exclusive creation refuses a colliding symlink and retries safely.
+	{
+		const exclusiveConfig = join(root, "exclusive-config.json");
+		const victim = join(root, "exclusive-victim.txt");
+		writeFileSync(exclusiveConfig, JSON.stringify({ providers: [], notifications: "all" }, null, 2) + "\n", { mode: 0o600 });
+		writeFileSync(victim, "VICTIM-DO-NOT-TOUCH", { mode: 0o644 });
+		process.env.PI_KEYGATE_CONFIG = exclusiveConfig;
+		const originalOpen = fs.openSync;
+		const originalWrite = fs.writeFileSync;
+		let collided;
+		const injectCollision = (target) => {
+			if (collided === undefined && typeof target === "string" && target.startsWith(`${exclusiveConfig}.${process.pid}.`) && target.endsWith(".keygate.tmp")) {
+				collided = target;
+				fs.symlinkSync(victim, target);
+			}
+		};
+		fs.openSync = (target, ...args) => { injectCollision(target); return originalOpen(target, ...args); };
+		fs.writeFileSync = (target, ...args) => { injectCollision(target); return originalWrite(target, ...args); };
+		syncBuiltinESMExports();
+		let result;
+		try {
+			result = updateConfigFile((parsed) => { parsed.notifications = "silent"; return true; });
+		} finally {
+			fs.openSync = originalOpen;
+			fs.writeFileSync = originalWrite;
+			syncBuiltinESMExports();
+		}
+		check(
+			"config temp collision is exclusive, randomized, and never follows a symlink",
+			collided !== undefined && /\.[0-9a-f]{12}\.keygate\.tmp$/.test(collided) && "updated" in result &&
+				JSON.parse(readFileSync(exclusiveConfig, "utf8")).notifications === "silent" &&
+				existsSync(collided) && fs.lstatSync(collided).isSymbolicLink() && readFileSync(victim, "utf8") === "VICTIM-DO-NOT-TOUCH" &&
+				readdirSync(root).filter((name) => name.startsWith("exclusive-config.json.") && name.endsWith(".keygate.tmp")).length === 1,
+			JSON.stringify({ collided, result, victim: readFileSync(victim, "utf8") }),
+		);
+		if (collided) rmSync(collided, { force: true });
+	}
+
+	// Wave 8 #9: a partial write is tracked and cleaned even when writeFileSync throws.
+	{
+		const partialConfig = join(root, "partial-config.json");
+		const partialSeed = JSON.stringify({ providers: [], notifications: "all" }, null, 2) + "\n";
+		writeFileSync(partialConfig, partialSeed, { mode: 0o600 });
+		process.env.PI_KEYGATE_CONFIG = partialConfig;
+		const originalWrite = fs.writeFileSync;
+		let injected = false;
+		fs.writeFileSync = (target, ...args) => {
+			const isTemp = typeof target === "number" || (typeof target === "string" && target.startsWith(`${partialConfig}.${process.pid}.`) && target.endsWith(".keygate.tmp"));
+			if (!injected && isTemp) {
+				injected = true;
+				originalWrite(target, "{\"partial\":", { encoding: "utf-8" });
+				throw Object.assign(new Error("simulated ENOSPC"), { code: "ENOSPC" });
+			}
+			return originalWrite(target, ...args);
+		};
+		syncBuiltinESMExports();
+		let result;
+		try {
+			result = updateConfigFile((parsed) => { parsed.notifications = "silent"; return true; });
+		} finally {
+			fs.writeFileSync = originalWrite;
+			syncBuiltinESMExports();
+		}
+		const leftovers = readdirSync(root).filter((name) => name.startsWith("partial-config.json.") && name.endsWith(".keygate.tmp"));
+		check(
+			"config partial-write failure removes the owned temp and preserves the original",
+			injected && "error" in result && /ENOSPC/.test(result.error) && readFileSync(partialConfig, "utf8") === partialSeed && leftovers.length === 0,
+			JSON.stringify({ injected, result, leftovers }),
+		);
+	}
 } finally {
 	if (previousConfig === undefined) delete process.env.PI_KEYGATE_CONFIG;
 	else process.env.PI_KEYGATE_CONFIG = previousConfig;

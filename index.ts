@@ -924,54 +924,39 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			}
 		}
 
-		const liveIdentity = resolveIdentity(live, rt.identityPath);
-		const entryIdentity = entry?.credential
-			? resolveIdentity(entry.credential, rt.identityPath)
-			: undefined;
 		let target: KeyState;
 		let via: string;
-		if (
-			entry !== undefined &&
-			installedAccounts.has(rt.providerId) &&
-			(liveIdentity === undefined ||
-				entryIdentity === undefined ||
-				liveIdentity.value === entryIdentity.value)
-		) {
-			target = entry;
-			via = "installed";
-		} else {
-			const attribution = attributeCredential({
-				credential: live,
-				states: rt.keys,
-				activeName: rt.keys[rt.currentIndex]?.name,
-				expectedName: entry?.name,
-				installedByUs: installedAccounts.has(rt.providerId),
-				identityPath: rt.identityPath,
-			});
-			const picked =
-				attribution.kind === "match" || attribution.kind === "active-fallback"
-					? rt.keys[attribution.index]
-					: undefined;
-			if (!picked) {
-				const where =
-					attribution.kind === "ambiguous"
-						? `ambiguous: ${attribution.names.join(", ")} share ${attribution.via}`
-						: attribution.kind === "none"
-							? attribution.reason
-							: "no attributable slot";
-				trace(`identity skip ${rt.providerId} (${where})`);
-				if (attribution.kind === "ambiguous") {
-					notify(
-						uiCtx,
-						`🔑 keygate: not saving a refreshed ${rt.providerId} credential — ${where}. Writing could overwrite the wrong account. Nothing was written; set "identityPath" for this provider to tell them apart.`,
-						"warning",
-					);
-				}
-				return;
+		const attribution = attributeCredential({
+			credential: live,
+			states: rt.keys,
+			activeName: rt.keys[rt.currentIndex]?.name,
+			expectedName: entry?.name,
+			installedByUs: installedAccounts.has(rt.providerId),
+			identityPath: rt.identityPath,
+		});
+		const picked =
+			attribution.kind === "match" || attribution.kind === "active-fallback"
+				? rt.keys[attribution.index]
+				: undefined;
+		if (!picked) {
+			const where =
+				attribution.kind === "ambiguous"
+					? `ambiguous: ${attribution.names.join(", ")} share ${attribution.via}`
+					: attribution.kind === "none"
+						? attribution.reason
+						: "no attributable slot";
+			trace(`identity skip ${rt.providerId} (${where})`);
+			if (attribution.kind === "ambiguous") {
+				notify(
+					uiCtx,
+					`🔑 keygate: not saving a refreshed ${rt.providerId} credential — ${where}. Writing could overwrite the wrong account. Nothing was written; set "identityPath" for this provider to tell them apart.`,
+					"warning",
+				);
 			}
-			target = picked;
-			via = attribution.kind === "match" ? attribution.via : "active-fallback";
+			return;
 		}
+		target = picked;
+		via = attribution.kind === "match" ? attribution.via : "active-fallback";
 
 		const tripwire = checkTripwire({
 			target,
@@ -1296,6 +1281,23 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			const key = rt.keys[idx];
 			if (!key) continue;
 			if (providerCfg.kind === "oauth") {
+				if (storeApi) {
+					const live = await captureCredential(storeApi, providerId);
+					if (live && isNewer(live, key.credential)) {
+						const attribution = attributeCredential({
+							credential: live,
+							states: rt.keys,
+							activeName: undefined,
+							expectedName: key.name,
+							installedByUs: false,
+							identityPath: rt.identityPath,
+						});
+						if (attribution.kind !== "match") {
+							trace(`oauth preserve ${providerId} (unmatched newer live login)`);
+							continue;
+						}
+					}
+				}
 				if (!(await applyAccount(providerId, key, ctx))) continue;
 				setActive(rt, idx);
 				recordUse(key);
@@ -2281,7 +2283,9 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				config.leases = patch.leases;
 				for (const rt of runtimes.values()) {
 					const poolCfg = config.providers.find((candidate) => candidate.name === rt.configName);
-					rt.leases = poolCfg?.leases ?? config.leases;
+					const effective = poolCfg?.leases ?? config.leases;
+					if (rt.leases && !effective) releaseCurrentLease(rt);
+					rt.leases = effective;
 				}
 			}
 		}

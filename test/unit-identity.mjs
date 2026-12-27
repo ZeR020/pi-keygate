@@ -433,6 +433,44 @@ check(
 		isSensitiveIdentityVia("access:token") &&
 		!isSensitiveIdentityVia("access:email"),
 );
+check(
+	"#8 nested sensitive identity key segments are recognized at any depth",
+	[
+		"session.refresh",
+		"session.access_token",
+		"session[refresh]",
+		"profile.password",
+		"headers.authorization",
+		"auth.apiKey",
+		"auth.api_key",
+		"x-api-key",
+		"session.refreshToken",
+		"session.credential",
+		"auth.cookie",
+		"id.jwt",
+		"auth.bearer",
+		"access:session.refresh",
+	].every((path) => isSensitiveIdentityVia(path)),
+);
+check(
+	"#8 safe nested identity paths remain usable",
+	!isSensitiveIdentityVia("access:email") &&
+		!isSensitiveIdentityVia("access:sub") &&
+		!isSensitiveIdentityVia("profile.displayName") &&
+		!isSensitiveIdentityVia("preferred_username"),
+);
+const nestedRefresh = cred({ access: "opaque", session: { refresh: "NESTED_REFRESH_SECRET_123" } });
+check(
+	"#8 accountNameLabel refuses nested session.refresh",
+	accountNameLabel(nestedRefresh, "session.refresh") === undefined,
+	String(accountNameLabel(nestedRefresh, "session.refresh")),
+);
+const nestedClaimRefresh = cred({ access: jwt({ session: { refresh: "NESTED_JWT_REFRESH_456" } }) });
+check(
+	"#8 accountNameLabel refuses a nested sensitive JWT claim path",
+	accountNameLabel(nestedClaimRefresh, "access:session.refresh") === undefined,
+	String(accountNameLabel(nestedClaimRefresh, "access:session.refresh")),
+);
 const opaqueWithRefresh = cred({ access: "opaque", refresh: "REFRESH_SECRET_NAME_XYZ" });
 check(
 	"#1 accountNameLabel refuses a sensitive identityPath value",

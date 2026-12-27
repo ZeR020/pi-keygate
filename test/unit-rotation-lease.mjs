@@ -56,6 +56,22 @@ try {
 		rotation.pickNextKey(states, -1, NOW) === 0 && rotation.pickNextKey(states, -3, NOW) === 0,
 		`${rotation.pickNextKey(states, -1, NOW)}/${rotation.pickNextKey(states, -3, NOW)}`,
 	);
+	check(
+		"pickNextKey: every negative preferredIndex clamps to zero rather than wrapping",
+		[-1, -2, -3, -4, -6, -7].every((index) => rotation.pickNextKey(states, index, NOW) === 0),
+	);
+	const negativeLeased = rotation.initKeyStates(states);
+	check(
+		"pickNextKey: negative clamp scans forward through a lease",
+		rotation.pickNextKey(negativeLeased, -1, NOW, new Set([0])) === 1,
+		String(rotation.pickNextKey(negativeLeased, -1, NOW, new Set([0]))),
+	);
+	check(
+		"pickNextKey: negative clamp scans forward through an exclusion",
+		rotation.pickNextKey(negativeLeased, -1, NOW, undefined, (state) => state.name === "A") === 1,
+		String(rotation.pickNextKey(negativeLeased, -1, NOW, undefined, (state) => state.name === "A")),
+	);
+	check("pickNextKey: negative preferredIndex handles an empty pool", rotation.pickNextKey([], -1, NOW) === -1);
 
 	const exhausted = rotation.initKeyStates([
 		{ name: "A", value: "sk-a" },
@@ -70,7 +86,7 @@ try {
 	}
 	check(
 		"pickNextKey: returns -1 when every entry is persistently exhausted",
-		rotation.pickNextKey(exhausted, 0, NOW) === -1,
+		rotation.pickNextKey(exhausted, 0, NOW) === -1 && rotation.pickNextKey(exhausted, -2, NOW) === -1,
 		String(rotation.pickNextKey(exhausted, 0, NOW)),
 	);
 	const mixed = rotation.initKeyStates([
@@ -116,6 +132,12 @@ try {
 		source: "endpoint",
 		fetchedAt: NOW,
 	});
+	const spentWindowSnap = (resetAt) => ({
+		buckets: [{ id: "win", kind: "window", unit: "percent", usedPct: 100, exhausted: true, ...(resetAt === undefined ? {} : { resetAt }) }],
+		primary: "win",
+		source: "endpoint",
+		fetchedAt: NOW - 120_000,
+	});
 	quotaStates[0].quota = balanceSnap({ remaining: 50, exhausted: true });
 	quotaStates[1].quota = balanceSnap({ remaining: 10 });
 	check(
@@ -149,6 +171,47 @@ try {
 		String(rotation.pickStrategyNext(fallbackStates, 0, "quota-first", NOW)),
 	);
 
+	// Wave 8 #6: recovered windows re-enter fallback; permanent balances stay excluded.
+	{
+		const recovered = rotation.initKeyStates([{ name: "dead", value: "sk-dead" }, { name: "window", value: "sk-window" }]);
+		recovered[0].quota = balanceSnap({ remaining: 0 });
+		recovered[1].quota = spentWindowSnap(NOW - 60_000);
+		recovered[1].quotaExhaustedUntil = NOW - 1;
+		check(
+			"quota-first: expired spent window re-enters fallback",
+			rotation.pickStrategyNext(recovered, 0, "quota-first", NOW) === 1,
+			String(rotation.pickStrategyNext(recovered, 0, "quota-first", NOW)),
+		);
+	}
+	{
+		const benchExpired = rotation.initKeyStates([{ name: "dead", value: "sk-dead" }, { name: "window", value: "sk-window" }]);
+		benchExpired[0].quota = balanceSnap({ remaining: 0 });
+		benchExpired[1].quota = spentWindowSnap(NOW + 3_600_000);
+		benchExpired[1].quotaExhaustedUntil = NOW - 1;
+		check(
+			"quota-first: spent window re-enters fallback after its bench deadline",
+			rotation.pickStrategyNext(benchExpired, 0, "quota-first", NOW) === 1,
+			String(rotation.pickStrategyNext(benchExpired, 0, "quota-first", NOW)),
+		);
+	}
+	{
+		const activeBench = rotation.initKeyStates([{ name: "dead", value: "sk-dead" }, { name: "window", value: "sk-window" }]);
+		activeBench[0].quota = balanceSnap({ remaining: 0 });
+		activeBench[1].quota = spentWindowSnap(NOW + 3_600_000);
+		activeBench[1].quotaExhaustedUntil = NOW + 60_000;
+		check(
+			"quota-first: still-depleted window with an active bench stays excluded",
+			rotation.pickStrategyNext(activeBench, 0, "quota-first", NOW) === -1,
+			String(rotation.pickStrategyNext(activeBench, 0, "quota-first", NOW)),
+		);
+		activeBench[1].quota = spentWindowSnap(undefined);
+		activeBench[1].quotaExhaustedUntil = 0;
+		check(
+			"quota-first: spent window with no recovery instant stays excluded",
+			rotation.pickStrategyNext(activeBench, 0, "quota-first", NOW) === -1,
+			String(rotation.pickStrategyNext(activeBench, 0, "quota-first", NOW)),
+		);
+	}
 	const noExpiry = rotation.initAccountStates([{ name: "A" }, { name: "B" }, { name: "C" }]);
 	check(
 		"stalest-first: no expiry fallback advances from (currentIndex + 1) % length",
@@ -160,6 +223,26 @@ try {
 		rotation.pickStrategyNext(noExpiry, 1, "stalest-first", NOW) === 2,
 		String(rotation.pickStrategyNext(noExpiry, 1, "stalest-first", NOW)),
 	);
+	check(
+		"strategies: unset currentIndex -1 starts at the first entry",
+		rotation.pickStrategyNext(states, -1, "round-robin", NOW) === 0 &&
+			rotation.pickStrategyNext(noExpiry, -1, "stalest-first", NOW) === 0 &&
+			rotation.pickStrategyNext(noExpiry, -1, "quota-first", NOW) === 0,
+	);
+	const negativeFirstBlocked = rotation.initKeyStates(states);
+	negativeFirstBlocked[0].exhausted = { at: NOW, reason: "402", status: 402 };
+	check(
+		"round-robin: unset currentIndex -1 scans past an unavailable first entry",
+		rotation.pickStrategyNext(negativeFirstBlocked, -1, "round-robin", NOW) === 1,
+		String(rotation.pickStrategyNext(negativeFirstBlocked, -1, "round-robin", NOW)),
+	);
+	const originalRandom = Math.random;
+	Math.random = () => 0;
+	try {
+		check("random: unset currentIndex -1 never returns -1 with candidates", rotation.pickStrategyNext(states, -1, "random", NOW) === 0);
+	} finally {
+		Math.random = originalRandom;
+	}
 	check("matchProvider is removed", rotation.matchProvider === undefined);
 	check("waitForNextKey is removed", rotation.waitForNextKey === undefined);
 
@@ -399,6 +482,129 @@ try {
 			syncBuiltinESMExports();
 		}
 		lease.releaseFile(staleFile);
+	}
+
+	// Wave 8 #7: stale-guard recovery must not rename a live replacement guard.
+	{
+		const target = join(sharedDir, "guard-replacement.claim");
+		const guard = `${target}.reclaim`;
+		const deadPid = 99_999_999;
+		fs.writeFileSync(target, `${deadPid}\n`, { mode: 0o600 });
+		fs.writeFileSync(guard, `${deadPid}\n`, { mode: 0o600 });
+		const originalRead = fs.readFileSync;
+		let hooked = false;
+		let freshIno;
+		fs.readFileSync = (file, ...args) => {
+			if (file === guard && !hooked) {
+				hooked = true;
+				const stale = originalRead(file, ...args);
+				fs.rmSync(guard, { force: true });
+				fs.writeFileSync(guard, `${otherPid}\n`, { mode: 0o600 });
+				freshIno = fs.statSync(guard).ino;
+				return stale;
+			}
+			return originalRead(file, ...args);
+		};
+		syncBuiltinESMExports();
+		let result;
+		try {
+			result = lease.claimFile(target, 5000);
+		} finally {
+			fs.readFileSync = originalRead;
+			syncBuiltinESMExports();
+		}
+		check(
+			"stale-guard recovery leaves a newly acquired live guard and its target untouched",
+			hooked && result === "held" && lease.readOwner(target) === deadPid &&
+				lease.readOwner(guard) === otherPid && fs.statSync(guard).ino === freshIno,
+			JSON.stringify({ hooked, result, targetOwner: lease.readOwner(target), guardOwner: lease.readOwner(guard), freshIno }),
+		);
+		fs.rmSync(target, { force: true });
+		fs.rmSync(guard, { force: true });
+	}
+
+	// A replacement after the final snapshot must never be displaced or stranded.
+	{
+		const target = join(sharedDir, "post-check-rename.claim");
+		const guard = `${target}.reclaim`;
+		const deadPid = 99_999_999;
+		fs.writeFileSync(target, `${deadPid}\n`, { mode: 0o600 });
+		fs.writeFileSync(guard, `${deadPid}\n`, { mode: 0o600 });
+		const originalRename = fs.renameSync;
+		const originalLink = fs.linkSync;
+		const originalReaddir = fs.readdirSync;
+		const installLiveGuard = () => {
+			fs.rmSync(guard, { force: true });
+			fs.writeFileSync(guard, `${otherPid}\n`, { mode: 0o600 });
+		};
+		fs.renameSync = (source, destination) => {
+			if (source === guard) installLiveGuard();
+			return originalRename(source, destination);
+		};
+		fs.linkSync = (source, destination) => {
+			if (destination === guard && String(source).endsWith(".stale")) {
+				fs.writeFileSync(guard, `${process.pid}\n`, { flag: "wx", mode: 0o600 });
+			}
+			return originalLink(source, destination);
+		};
+		fs.readdirSync = (directory, ...args) => {
+			if (directory === sharedDir) installLiveGuard();
+			return originalReaddir(directory, ...args);
+		};
+		syncBuiltinESMExports();
+		let result;
+		try {
+			result = lease.claimFile(target, 5000);
+		} finally {
+			fs.renameSync = originalRename;
+			fs.linkSync = originalLink;
+			fs.readdirSync = originalReaddir;
+			syncBuiltinESMExports();
+		}
+		const stranded = fs.readdirSync(sharedDir).filter((name) => name.startsWith("post-check-rename.claim.reclaim.") && name.endsWith(".stale"));
+		check(
+			"stale-guard recovery never displaces a live replacement even with a third claimant",
+			result === "held" && lease.readOwner(guard) === otherPid && stranded.length === 0,
+			JSON.stringify({ result, guardOwner: lease.readOwner(guard), stranded }),
+		);
+		fs.rmSync(target, { force: true });
+		fs.rmSync(guard, { force: true });
+		for (const name of stranded) fs.rmSync(join(sharedDir, name), { force: true });
+	}
+
+	// Guard release must never unlink a replacement installed after its ownership check.
+	{
+		const target = join(sharedDir, "release-replacement.claim");
+		const guard = `${target}.reclaim`;
+		const deadPid = 99_999_999;
+		fs.writeFileSync(target, `${deadPid}\n`, { mode: 0o600 });
+		const originalRm = fs.rmSync;
+		let hooked = false;
+		fs.rmSync = (file, options) => {
+			if (file === guard) {
+				hooked = true;
+				originalRm(file, options);
+				fs.writeFileSync(guard, `${otherPid}\n`, { mode: 0o600 });
+				return originalRm(file, options);
+			}
+			return originalRm(file, options);
+		};
+		syncBuiltinESMExports();
+		let result;
+		try {
+			result = lease.claimFile(target, 5000);
+		} finally {
+			fs.rmSync = originalRm;
+			syncBuiltinESMExports();
+		}
+		const candidates = fs.readdirSync(sharedDir).filter((name) => name.startsWith("release-replacement.claim.reclaim."));
+		check(
+			"guard release cannot delete a live replacement and cleans up its own claim",
+			result === "acquired" && (!hooked || (fs.existsSync(guard) && lease.readOwner(guard) === otherPid)) && candidates.length === 0,
+			JSON.stringify({ result, hooked, guardOwner: lease.readOwner(guard), candidates }),
+		);
+		fs.rmSync(target, { force: true });
+		fs.rmSync(guard, { force: true });
 	}
 
 	fs.rmSync(join(dir, `${lease.safeName("p")}.${lease.safeName("race")}.lease`), { force: true });

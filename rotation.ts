@@ -349,7 +349,15 @@ function pickQuotaFirst(
 		(currentIndex + 1) % states.length,
 		now,
 		leased,
-		(state) => isBucketSpent(primaryBucket(state.quota)),
+		(state) => {
+			const bucket = primaryBucket(state.quota);
+			if (!bucket || !isBucketSpent(bucket)) return false;
+			if (bucket.kind === "balance") return true;
+			if (bucket.resetAt !== undefined && bucket.resetAt <= now) return false;
+			const benchUntil = state.quotaExhaustedUntil ?? 0;
+			if (benchUntil > 0 && benchUntil <= now) return false;
+			return true;
+		},
 	);
 }
 

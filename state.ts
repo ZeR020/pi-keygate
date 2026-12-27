@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExhaustedRecord, KeyGateState, ProviderState } from "./types.ts";
+import { acquireReclaimGuard, releaseReclaimGuard } from "./guard.ts";
 
 const STATE_FILE = "pi-keygate-state.json";
 const LOCK_TTL_MS = 5_000;
@@ -96,6 +97,9 @@ export function loadState(file?: string): LoadResult {
 	return { state: read.state, corrupt: false };
 }
 
+type LockOwnership = { payload: string; dev: number; ino: number };
+type FileSnapshot = { stat: fs.Stats; payload: string };
+
 function sleepSync(ms: number): void {
 	try {
 		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -104,56 +108,83 @@ function sleepSync(ms: number): void {
 	}
 }
 
-function acquireLock(lock: string): boolean {
+function snapshotFile(file: string): FileSnapshot | undefined {
+	try {
+		return { stat: fs.statSync(file), payload: fs.readFileSync(file, "utf-8") };
+	} catch {
+		return undefined;
+	}
+}
+
+function sameSnapshot(a: FileSnapshot, b: FileSnapshot): boolean {
+	return a.stat.dev === b.stat.dev && a.stat.ino === b.stat.ino && a.stat.size === b.stat.size &&
+		a.stat.mtimeMs === b.stat.mtimeMs && a.payload === b.payload;
+}
+
+function createLockFile(file: string, payload: string): LockOwnership | undefined {
+	try {
+		fs.writeFileSync(file, payload, { encoding: "utf-8", flag: "wx", mode: 0o600 });
+		const stat = fs.statSync(file);
+		return { payload, dev: stat.dev, ino: stat.ino };
+	} catch {
+		return undefined;
+	}
+}
+
+
+function acquireLock(lock: string): LockOwnership | undefined {
 	try {
 		fs.mkdirSync(path.dirname(lock), { recursive: true, mode: 0o700 });
 	} catch {
-		return false;
+		return undefined;
 	}
+	const payload = `${process.pid}:${randomBytes(8).toString("hex")}\n`;
 	const deadline = Date.now() + LOCK_WAIT_MS;
 	for (;;) {
-		try {
-			fs.writeFileSync(lock, `${process.pid}\n`, { encoding: "utf-8", flag: "wx", mode: 0o600 });
-			return true;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
-		}
-		let age: number;
-		try {
-			age = Date.now() - fs.statSync(lock).mtimeMs;
-		} catch {
-			continue;
-		}
-		if (age > LOCK_TTL_MS) {
-			try {
-				fs.rmSync(lock, { force: true });
-			} catch {
-				return false;
+		const created = createLockFile(lock, payload);
+		if (created) return created;
+		const before = snapshotFile(lock);
+		if (before && Date.now() - before.stat.mtimeMs > LOCK_TTL_MS) {
+			const guard = acquireReclaimGuard(lock);
+			if (guard) {
+				try {
+					const current = snapshotFile(lock);
+					if (current && sameSnapshot(before, current) && Date.now() - current.stat.mtimeMs > LOCK_TTL_MS) {
+						fs.rmSync(lock, { force: true });
+					}
+				} catch {
+					releaseReclaimGuard(lock, guard);
+					return undefined;
+				}
+				releaseReclaimGuard(lock, guard);
+				continue;
 			}
-			continue;
 		}
-		if (Date.now() >= deadline) return false;
+		if (Date.now() >= deadline) return undefined;
 		sleepSync(1);
 	}
 }
 
-function releaseLock(lock: string): void {
+function releaseLock(lock: string, ownership: LockOwnership): void {
+	const guard = acquireReclaimGuard(lock);
+	if (!guard) return;
 	try {
-		if (fs.readFileSync(lock, "utf-8").trim() !== String(process.pid)) return;
-	} catch {
-		return;
-	}
-	try {
-		fs.rmSync(lock, { force: true });
+		const current = snapshotFile(lock);
+		if (current && current.payload === ownership.payload && current.stat.dev === ownership.dev && current.stat.ino === ownership.ino) {
+			fs.rmSync(lock, { force: true });
+		}
 	} catch {
 		// Best effort: stale locks expire after LOCK_TTL_MS.
+	} finally {
+		releaseReclaimGuard(lock, guard);
 	}
 }
 
 function withLock<T>(file: string, fn: () => T, onLockFailure: () => T): T {
 	const lock = `${file}.lock`;
 	const depth = writeLockDepth.get(lock) ?? 0;
-	if (depth === 0 && !acquireLock(lock)) return onLockFailure();
+	const ownership = depth === 0 ? acquireLock(lock) : undefined;
+	if (depth === 0 && !ownership) return onLockFailure();
 	writeLockDepth.set(lock, depth + 1);
 	try {
 		return fn();
@@ -163,36 +194,51 @@ function withLock<T>(file: string, fn: () => T, onLockFailure: () => T): T {
 			writeLockDepth.set(lock, left);
 		} else {
 			writeLockDepth.delete(lock);
-			releaseLock(lock);
+			if (ownership) releaseLock(lock, ownership);
 		}
 	}
 }
 
 function writeState(file: string, state: KeyGateState): SaveResult {
 	let temp: string | undefined;
+	let fd: number | undefined;
 	try {
 		fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
 		const data = `${JSON.stringify(state, null, 2)}\n`;
 		for (let attempt = 0; attempt < 5; attempt += 1) {
 			const candidate = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.keygate.tmp`;
 			try {
-				fs.writeFileSync(candidate, data, { encoding: "utf-8", flag: "wx", mode: 0o600 });
+				fd = fs.openSync(candidate, "wx", 0o600);
+				// Track our exclusively created path before any write can partially fail.
 				temp = candidate;
 				break;
 			} catch (error) {
 				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 			}
 		}
-		if (!temp) throw new Error("could not create a unique temp file");
+		if (!temp || fd === undefined) throw new Error("could not create a unique temp file");
+		try {
+			fs.writeFileSync(fd, data, { encoding: "utf-8" });
+		} finally {
+			fs.closeSync(fd);
+			fd = undefined;
+		}
 		fs.chmodSync(temp, 0o600);
 		fs.renameSync(temp, file);
 		temp = undefined;
 	} catch (error) {
+		if (fd !== undefined) {
+			try {
+				fs.closeSync(fd);
+			} catch {
+				// best effort cleanup
+			}
+		}
 		if (temp) {
 			try {
 				fs.rmSync(temp, { force: true });
 			} catch {
-				// Best effort cleanup.
+				// best effort cleanup.
 			}
 		}
 		const code = (error as NodeJS.ErrnoException).code ?? "write error";
