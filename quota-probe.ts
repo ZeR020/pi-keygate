@@ -252,11 +252,12 @@ export class QuotaProbes {
 			// should name the mistake rather than the 401 it causes.
 			return { error: "quota endpoint sends no body on GET; use POST", at: now };
 		}
+		const authSecret = endpoint?.authFrom === "env" && endpoint.authEnv ? this.#env[endpoint.authEnv] : undefined;
 		let request: ReturnType<typeof buildRequest>;
 		try {
 			request = buildRequest(ctx, this.#env);
 		} catch (error) {
-			return { error: errorText(error, ctx, this.#env), at: now };
+			return { error: errorText(error, ctx, authSecret), at: now };
 		}
 		if (!request) {
 			return { error: "quota endpoint is not usable (missing url or credential)", at: now };
@@ -270,7 +271,7 @@ export class QuotaProbes {
 		const policy = retryPolicy(ctx.cfg);
 		let waited = 0;
 		let retries = 0;
-		let outcome: QuotaProbeResult | Retryable = await this.#attempt(ctx, request, now);
+		let outcome: QuotaProbeResult | Retryable = await this.#attempt(ctx, request, now, authSecret);
 		while (isRetryable(outcome) && policy && retries < policy.maxRetries) {
 			const step = policy.steps[retries % policy.steps.length];
 			if (!step) break;
@@ -281,7 +282,7 @@ export class QuotaProbes {
 				if (ms > 0) await sleep(ms);
 			}
 			retries += 1;
-			outcome = await this.#attempt(ctx, request, now);
+			outcome = await this.#attempt(ctx, request, now, authSecret);
 		}
 		return isRetryable(outcome) ? { error: outcome.error, at: now } : outcome;
 	}
@@ -291,6 +292,7 @@ export class QuotaProbes {
 		ctx: ProbeContext,
 		request: NonNullable<ReturnType<typeof buildRequest>>,
 		now: number,
+		authSecret: string | undefined,
 	): Promise<QuotaProbeResult | Retryable> {
 		let abortTimer: ReturnType<typeof setTimeout> | undefined;
 		let guardTimer: ReturnType<typeof setTimeout> | undefined;
@@ -336,7 +338,7 @@ export class QuotaProbes {
 		} catch (error) {
 			// An abort here is ours by construction (nothing else holds the controller),
 			// so a transport's own abort wording is normalized to the same phrase.
-			return { retry: true, error: controller.signal.aborted ? "timed out" : errorText(error, ctx, this.#env) };
+			return { retry: true, error: controller.signal.aborted ? "timed out" : errorText(error, ctx, authSecret) };
 		} finally {
 			clearTimeout(abortTimer);
 			clearTimeout(guardTimer);
@@ -356,7 +358,7 @@ export class QuotaProbes {
 			if (!snapshot) return { error: "endpoint returned no recognisable quota fields", at: now };
 			return { snapshot, at: now };
 		} catch (error) {
-			return { error: errorText(error, ctx, this.#env), at: now };
+			return { error: errorText(error, ctx, authSecret), at: now };
 		}
 	}
 
@@ -386,7 +388,7 @@ function isRetryable(outcome: QuotaProbeResult | Retryable): outcome is Retryabl
 	return "retry" in outcome;
 }
 
-function errorText(error: unknown, ctx: ProbeContext | undefined, env: Record<string, string | undefined>): string {
+function errorText(error: unknown, ctx: ProbeContext | undefined, authSecret: string | undefined): string {
 	const secrets: string[] = [];
 	if (ctx) {
 		if (ctx.entry.value) secrets.push(ctx.entry.value);
@@ -394,8 +396,6 @@ function errorText(error: unknown, ctx: ProbeContext | undefined, env: Record<st
 		if (typeof access === "string" && access) secrets.push(access);
 		const refresh = ctx.entry.credential?.refresh;
 		if (typeof refresh === "string" && refresh) secrets.push(refresh);
-		const authEnv = ctx.cfg.endpoint?.authEnv;
-		const authSecret = authEnv ? env[authEnv] : undefined;
 		if (typeof authSecret === "string" && authSecret) secrets.push(authSecret);
 	}
 	return sanitizeErrorText(error, secrets);

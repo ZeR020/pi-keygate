@@ -326,6 +326,31 @@ try {
 	}
 
 
+	// Wave 9 #4: age alone never makes a live owner's lock stale.
+	for (const [kind, payload, recoverable] of [
+		["live", `${process.pid}:wave9\n`, false],
+		["dead", "99999999\n", true],
+		["corrupt", "not-a-pid\n", true],
+	]) {
+		const file = join(baseDir, `wave9-${kind}-lock.json`);
+		const lock = `${file}.lock`;
+		const seed = JSON.stringify(emptyState(), null, 2) + "\n";
+		writeFileSync(file, seed, { mode: 0o600 });
+		writeFileSync(lock, payload, { mode: 0o600 });
+		const old = new Date(Date.now() - 10_000);
+		fs.utimesSync(lock, old, old);
+		const result = markExhausted("fireworks", "A", record, file);
+		const lockAfter = existsSync(lock) ? readFileSync(lock, "utf8") : "missing";
+		check(
+			`state ${kind} owner with expired mtime is ${recoverable ? "recovered" : "refused without takeover"}`,
+			recoverable
+				? result.ok === true && loadState(file).state.providers.fireworks?.exhausted?.A !== undefined && lockAfter === "missing"
+				: result.ok === false && /locked/i.test(result.error) && readFileSync(file, "utf8") === seed && lockAfter === payload,
+			JSON.stringify({ result, lockAfter, changed: readFileSync(file, "utf8") !== seed }),
+		);
+		rmSync(lock, { force: true });
+	}
+
 	// Wave 8 #7: a stale observation must never delete a replacement live lock.
 	{
 		const raceState = join(baseDir, "stale-lock-race.json");

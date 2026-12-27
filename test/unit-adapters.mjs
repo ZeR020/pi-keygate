@@ -573,5 +573,89 @@ is(
 	});
 }
 
+// --- Wave 9 #5/#6: anchored statuses, explicit depletion, and Neuralwatt exceptions
+{
+	const rpmAvailableAdvice = "429 requests per minute exceeded; check your available balance";
+	is("generic: RPM 429 with available-balance advice is rate-limited", classify("gemini", "keys", rpmAvailableAdvice), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+	});
+	is(
+		"generic: RPM 429 available-balance advice is ignored when rateLimit is off",
+		classify("gemini", "keys", rpmAvailableAdvice, { ...ALL_ON, rateLimit: false }),
+		{ action: "ignore", status: 429, persistentExhaust: false },
+	);
+	is("generic: Expected 402 tokens is not an HTTP status", classify("gemini", "keys", "Expected 402 tokens"), {
+		action: "ignore",
+		status: 0,
+		persistentExhaust: false,
+	});
+	for (const message of ["Expected 401 tokens", "Expected 429 tokens", "Expected 529 tokens"]) {
+		is(`generic: arbitrary embedded status-like number is ignored: ${message}`, classify("gemini", "keys", message), {
+			action: "ignore",
+			status: 0,
+			persistentExhaust: false,
+		});
+	}
+	for (const message of ["402 economic_hold_exceeded", "402 X-Economic-Hold-Exceeded: true", "402 budget reserved by in-flight requests"]) {
+		is(`generic: real 402 temporary hold is ignored: ${message}`, classify("gemini", "keys", message), {
+			action: "ignore",
+			status: 402,
+			persistentExhaust: false,
+		});
+	}
+	for (const message of [
+		"402 Payment Required",
+		"402 credit_balance_exhausted",
+		"insufficient credits",
+		"insufficient available balance",
+		"no available balance",
+		"available balance is zero",
+		"available balance is $0",
+	]) {
+		is(`generic: real depletion still exhausts keys: ${message}`, classify("gemini", "keys", message), {
+			action: "quota",
+			persistentExhaust: true,
+		});
+	}
+	for (const [message, action, status] of [
+		["HTTP 402 Payment Required", "quota", 402],
+		["HTTP/1.1 429 Too Many Requests", "rate-limited", 429],
+		['{"status":402,"error":"Payment Required"}', "quota", 402],
+		['{"statusCode":402,"error":"Payment Required"}', "quota", 402],
+		["status code: 503", "ignore", 503],
+		["OpenAI API error (402): Payment Required", "quota", 402],
+		["Mistral API error (429): Too Many Requests", "rate-limited", 429],
+	]) {
+		is(`generic: anchored real HTTP status is preserved: ${message}`, classify("gemini", "keys", message), {
+			action,
+			status,
+			persistentExhaust: action === "quota",
+		});
+	}
+
+	is("neuralwatt: non-retryable oversized TPM request is ignored", classify("neuralwatt", "keys", "429 tpm_uncached_request_too_large"), {
+		action: "ignore",
+		status: 429,
+		persistentExhaust: false,
+	});
+	is(
+		"neuralwatt: oversized TPM request stays ignored with every trigger off",
+		classify("neuralwatt", "keys", "429 tpm_uncached_request_too_large", ALL_OFF),
+		{ action: "ignore", status: 429, persistentExhaust: false },
+	);
+	is("neuralwatt: fleet capacity is provider-wide overloaded", classify("neuralwatt", "keys", "503 fleet_capacity"), {
+		action: "overloaded",
+		status: 503,
+		persistentExhaust: false,
+	});
+	is(
+		"neuralwatt: fleet capacity overload is never trigger-gated",
+		classify("neuralwatt", "keys", "503 fleet_capacity", ALL_OFF),
+		{ action: "overloaded", status: 503, persistentExhaust: false },
+	);
+}
+
 console.log(`\n${checks - failures}/${checks} adapter checks pass`);
 if (failures > 0) process.exit(1);

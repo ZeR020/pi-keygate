@@ -396,6 +396,41 @@ try {
 		check("session_shutdown: ambiguity warning emits no raw unknown refresh credential", mock.notifications.some((entry) => /ambiguous/.test(entry.message)) && !JSON.stringify(mock.notifications).includes("r-unknown"), JSON.stringify(mock.notifications));
 	}
 
+	// Wave 9 #1: an unmatched opaque login must not use the active-slot fallback.
+	{
+		const files = scenario("oauth-shutdown-unmatched-opaque", {
+			providers: [{
+				name: "openai",
+				accounts: [
+					{ name: "A", credential: makeOAuth({ access: "opaque-a", refresh: "r-a" }) },
+					{ name: "B", credential: makeOAuth({ access: "opaque-b", refresh: "r-b" }) },
+				],
+			}],
+		});
+		const mock = makeMock({
+			providers: { openai: defaultProvider("openai", { apiKey: {}, oauth: {} }) },
+			stored: { openai: makeOAuth({ access: "opaque-a", refresh: "r-a" }) },
+			activeProvider: "openai",
+		});
+		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		mock.setStored("openai", makeOAuth({ access: "opaque-unmatched-live", refresh: "r-unmatched", expires: 9_000_000_000_002 }));
+		await mock.call("session_shutdown", { type: "session_shutdown" }, mock.ctx);
+		const accounts = readConfig(files.configFile).providers[0].accounts;
+		check(
+			"session_shutdown: unmatched opaque login leaves active A and every other account untouched",
+			accounts[0].credential.access === "opaque-a" && accounts[0].credential.refresh === "r-a" &&
+				accounts[1].credential.access === "opaque-b" && accounts[1].credential.refresh === "r-b" &&
+				mock.stored.get("openai")?.refresh === "r-unmatched",
+			JSON.stringify(accounts.map((account) => [account.name, account.credential.access, account.credential.refresh])),
+		);
+		check(
+			"session_shutdown: unmatched opaque skip warns without exposing credentials",
+			mock.notifications.some((entry) => entry.kind === "warning" && /not saving|unmatched|no attributable/.test(entry.message)) &&
+				!JSON.stringify(mock.notifications).includes("r-unmatched") && !JSON.stringify(mock.notifications).includes("opaque-unmatched-live"),
+			JSON.stringify(mock.notifications),
+		);
+	}
+
 	// -----------------------------------------------------------------------
 	// 2. identityPath precedence in captureDrift and captureAccount
 	// -----------------------------------------------------------------------
@@ -673,6 +708,74 @@ try {
 		check("enableExhausted: clears all exhausted keys", enabledAll.ok === true && enabledAll.cleared === 2, JSON.stringify(enabledAll));
 		const stateAfterAll = readState(files.stateFile);
 		check("enableExhausted: exhausted map removed when all cleared", stateAfterAll?.providers?.fireworks?.exhausted === undefined, JSON.stringify(stateAfterAll));
+	}
+
+	// Wave 9 #7: suppressed rotations do not even read statistics for their payload.
+	{
+		const runRotation = async (name, notifications, text, providerExtra = {}) => {
+			scenario(`notification-stats-${name}`, {
+				notifications,
+				leases: false,
+				providers: [{
+					name: "fireworks",
+					...providerExtra,
+					keys: [
+						{ name: "A", value: "sk-aaaaaaaa" },
+						{ name: "B", value: "sk-bbbbbbbb" },
+						{ name: "C", value: "sk-cccccccc" },
+					],
+				}],
+			});
+			const mock = makeMock({ providers: { fireworks: defaultProvider("fireworks") }, activeProvider: "fireworks" });
+			await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+			const runtime = mock.controller.getRuntimes().get("fireworks");
+			if (!runtime) throw new Error("missing fireworks runtime");
+			let armed = false;
+			const reads = { failures: 0, exhausted: 0 };
+			for (const key of runtime.keys) {
+				for (const property of ["failures", "exhausted"]) {
+					let value = key[property];
+					Object.defineProperty(key, property, {
+						configurable: true,
+						enumerable: true,
+						get() {
+							if (armed) reads[property] += 1;
+							return value;
+						},
+						set(next) { value = next; },
+					});
+				}
+			}
+			const originalSet = mock.registry.runtime.setRuntimeApiKey.bind(mock.registry.runtime);
+			mock.registry.runtime.setRuntimeApiKey = async (...args) => {
+				await originalSet(...args);
+				armed = true;
+			};
+			await mock.call("message_end", errorMessage("fireworks", text), mock.ctx);
+			return { mock, reads };
+		};
+
+		const silent = await runRotation("silent", "silent", "401 Unauthorized");
+		check(
+			"notifications silent: failover rotates without computing suppressed stats or payload notification",
+			silent.mock.setCalls.at(-1)?.apiKey === "sk-bbbbbbbb" && silent.reads.failures === 0 && silent.reads.exhausted === 0 &&
+				!silent.mock.notifications.some((entry) => entry.message.includes("fireworks A → B")),
+			JSON.stringify({ reads: silent.reads, calls: silent.mock.setCalls, notifications: silent.mock.notifications }),
+		);
+		const quiet = await runRotation("quiet", "quiet", "429 Too Many Requests", { triggers: { rateLimit: true } });
+		check(
+			"notifications quiet: suppressed rate-limit failover skips stats while still rotating",
+			quiet.mock.setCalls.at(-1)?.apiKey === "sk-bbbbbbbb" && quiet.reads.failures === 0 && quiet.reads.exhausted === 0 &&
+				!quiet.mock.notifications.some((entry) => entry.message.includes("fireworks A → B")),
+			JSON.stringify({ reads: quiet.reads, calls: quiet.mock.setCalls, notifications: quiet.mock.notifications }),
+		);
+		const enabled = await runRotation("all", "all", "401 Unauthorized");
+		check(
+			"notifications all: enabled failover still computes stats and emits the existing payload",
+			enabled.mock.setCalls.at(-1)?.apiKey === "sk-bbbbbbbb" && enabled.reads.failures > 0 && enabled.reads.exhausted > 0 &&
+				enabled.mock.notifications.some((entry) => entry.message.includes("fireworks A → B (unauthorized, 2 left)")),
+			JSON.stringify({ reads: enabled.reads, notifications: enabled.mock.notifications }),
+		);
 	}
 
 	// -----------------------------------------------------------------------

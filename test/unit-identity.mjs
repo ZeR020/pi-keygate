@@ -471,6 +471,34 @@ check(
 	accountNameLabel(nestedClaimRefresh, "access:session.refresh") === undefined,
 	String(accountNameLabel(nestedClaimRefresh, "access:session.refresh")),
 );
+
+check(
+	"#9 mixed-case and colon-separated sensitive identity segments are recognized",
+	[
+		"session.ReFrEsH",
+		"session.credential:value",
+		"session.RefreshToken",
+		"access:session.ReFrEsH",
+		"id_token:session.RefreshToken",
+	].every((path) => isSensitiveIdentityVia(path)),
+);
+check(
+	"#9 safe mixed-case fields and decoded-token claims remain usable",
+	["email", "name", "org", "username", "profile.displayName", "access:email", "id_token:preferred_username"]
+		.every((path) => !isSensitiveIdentityVia(path)),
+);
+const mixedCaseRefresh = cred({ access: "opaque", session: { ReFrEsH: "MIXED_CASE_REFRESH_SECRET" } });
+check(
+	"#9 accountNameLabel refuses mixed-case session.ReFrEsH",
+	accountNameLabel(mixedCaseRefresh, "session.ReFrEsH") === undefined,
+	String(accountNameLabel(mixedCaseRefresh, "session.ReFrEsH")),
+);
+const colonCredential = cred({ access: "opaque", session: { credential: { value: "COLON_CREDENTIAL_SECRET" } } });
+check(
+	"#9 accountNameLabel refuses session.credential:value",
+	accountNameLabel(colonCredential, "session.credential:value") === undefined,
+	String(accountNameLabel(colonCredential, "session.credential:value")),
+);
 const opaqueWithRefresh = cred({ access: "opaque", refresh: "REFRESH_SECRET_NAME_XYZ" });
 check(
 	"#1 accountNameLabel refuses a sensitive identityPath value",

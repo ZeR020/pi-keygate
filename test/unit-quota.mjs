@@ -3214,6 +3214,27 @@ if (configImportError === undefined) {
 		String(readResult.error),
 	);
 }
+// Wave 9 #3: redact the secret sent at request start, not a later env value.
+{
+	const originalSecret = "originalEnvSecret1234";
+	const replacementSecret = "replacementEnvSecret5678";
+	const env = { QUOTA_TOKEN: originalSecret };
+	const cfg = {
+		...tokenharborCfg,
+		endpoint: { ...tokenharborCfg.endpoint, authFrom: "env", authEnv: "QUOTA_TOKEN" },
+	};
+	const transport = fakeFetch(() => {
+		env.QUOTA_TOKEN = replacementSecret;
+		throw new Error(`upstream rejected credential ${originalSecret}`);
+	});
+	const result = await new QuotaProbes({ fetchImpl: transport.impl, env }).probe(keyCtx(cfg), NOW);
+	check(
+		"#9 mid-flight authEnv change still redacts the original request credential",
+		env.QUOTA_TOKEN === replacementSecret && transport.calls[0]?.init.headers.Authorization === `Bearer ${originalSecret}` &&
+			result.error?.includes("[redacted]") && !result.error.includes(originalSecret),
+		JSON.stringify({ sent: transport.calls[0]?.init.headers.Authorization, error: result.error }),
+	);
+}
 console.log(
 	`\n${checks - failures}/${checks} quota checks pass` +
 		(configImportError === undefined ? "" : " (sections 9 and 10, config.ts, were SKIPPED — see above)"),

@@ -99,9 +99,9 @@ Additional rules:
 | Signal | Behavior |
 |---|---|
 | `529` / overloaded | Provider-wide cooldown (`overloadedCooldownMs`), **no rotation** and no failure count. |
-| `500` / `502` / `503` generic server error | Ignored by keygate; pi retries the same credential. (Adapters classify `503` for `river`/`neuralwatt`/`fireworks` as rate-limited, gated by `rateLimit`.) |
+| `500` / `502` / `503` generic server error | Ignored by keygate; pi retries the same credential. (Adapters classify ordinary `503` for `river`/`neuralwatt`/`fireworks` as rate-limited, gated by `rateLimit`; Neuralwatt `503 fleet_capacity` is provider-wide overloaded instead.) |
 | Any 2xx | Active entry marked ok, cooldown cleared. |
-| Custom `rotationTriggers` | If matched, rotate with that reason even when the generic rules would ignore. |
+| Custom `rotationTriggers` | If matched, rotate with that reason even when generic rules would ignore. Matches intentionally bypass normal trigger gates and can override an adapter `ignore`. |
 
 Because "credit exhaustion" is ON by default and "rate limits" are OFF by default, a funded API key
 hitting a routine 429 is never permanently killed by default. Enable `rateLimit: true` globally or
@@ -118,9 +118,11 @@ per provider when you want 429 failover (common for OAuth subscription pools).
    `X-Economic-Hold-Exceeded: true`, `reserved by in-flight requests`, or scoped session/request
    allowance caps (`Session allowance exhausted`, `exceeds request allowance`) → **ignore** (temporary
    hold, not key death). Other `402` balance depletion (`credit_balance_exhausted`, `Insufficient
-   budget`, `API key allowance reached`, `payment required`) → quota. `429` (even with
-   `concurrent_budget_exceeded` or `quota` text) / `503` → rate-limited; `401`/`403` → unauthorized.
-   `X-Allowance-Remaining-USD` works as a free header quota signal.
+   budget`, `API key allowance reached`, `payment required`) → quota. `429 tpm_uncached_request_too_large`
+   (`retryable: false`) → **ignore** (never rotate or continue); `503 fleet_capacity` → **overloaded**
+   (provider-wide cooldown, no key rotation). Other `429` (even with `concurrent_budget_exceeded` or
+   `quota` text) / `503` → rate-limited; `401`/`403` → unauthorized. `X-Allowance-Remaining-USD` works
+   as a free header quota signal.
 3. **`fireworks`** (built-in): `402` → quota; `412` + `/Account (?:\S+ )?is suspended/i` → quota;
    other `412` (e.g. LoRA load failure) → ignore; `429` (even with `quota_exceeded` / `insufficient
    credits`) / `503` → rate-limited; `401`/`403` → unauthorized.
@@ -136,13 +138,13 @@ per provider when you want 429 failover (common for OAuth subscription pools).
    `OpenAI OAuth token request failed` → refresh-failed. On an `accounts` pool keygate clears any
    stale runtime API-key overlay and preserves `clientId` / `scopes` across install/capture/write-back.
 
-Generic fallback for all other providers: `OVERLOADED_RE` → overload; OAuth refresh failure →
-refresh-failed; strict billing depletion (`402`, `insufficient_quota`, `insufficient_credits`,
-`credit_balance_exhausted`, `available balance`, `out of budget`, `insufficient budget`,
-`payment required`, `billing`) → quota; broad `quota exceeded`/`usage limit` on OAuth pools → quota,
-but on API-key `429` → rate-limited; `429`/rate-limit/too-many-requests → rate-limited;
+Generic fallback for all other providers: anchored HTTP statuses; `OVERLOADED_RE` → overload; OAuth refresh
+failure → refresh-failed; strict billing depletion (real `402` payment/balance exhaustion,
+`insufficient_quota`, `insufficient_credits`, `credit_balance_exhausted`, explicit credit/available-balance
+depletion, `out of budget`, `insufficient budget`, `payment required`, explicit billing depletion/hard limit)
+→ quota; generic `402` temporary economic holds → ignore; broad `quota exceeded`/`usage limit` on OAuth pools
+→ quota, but on API-key `429` → rate-limited; `429`/rate-limit/too-many-requests → rate-limited;
 `401`/`403`/unauthorized/forbidden/invalid_api_key → unauthorized.
-
 > **River cold-start catalog note:** a pool-only River setup with no seed key in `auth.json` or
 > `RIVER_API_KEY` may need one seed key for `pi-river`'s initial cold-start `/v1/models` catalog load.
 > Once the catalog is loaded, pooled keys serve requests normally.
@@ -150,6 +152,9 @@ but on API-key `429` → rate-limited; `429`/rate-limit/too-many-requests → ra
 ### Pi retry interaction
 
 - `429` and `5xx` are retryable by pi itself, so rate-limit rotation needs no settle continuation.
+- Caveat: pi's built-in retry classifier may skip retrying a `429` whose message contains a `billing` URL
+  (such as Neuralwatt's `/billing/account-levels`). With the default `rateLimit: false`, keygate also ignores
+  ordinary `429`s; do not assume every `429` is retried automatically.
 - `401`/`403` and billing/quota errors are **not** retryable by pi. For those, keygate uses
   `agent_before_settle` (`pi-keygate.retry` fallback if a valid context edit cannot be produced) to
   ask for one more request with the rotated credential. Continuations are capped at `maxRetries`.
@@ -178,7 +183,8 @@ against the assistant error message.
 ```
 
 Invalid regexes or unknown reasons are ignored with warnings, and the rest of the pool keeps
-working. A custom match overrides a generic `ignore`, so use it only when another entry can succeed.
+working. A custom match intentionally bypasses ordinary trigger gates and can override an adapter `ignore`,
+so use it only when another entry can succeed.
 
 ## Strategies
 

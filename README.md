@@ -93,19 +93,25 @@ can still add matches):
 | Provider | Adapter behavior |
 |---|---|
 | **`river`** (`pi-river`) | Allows API-key pooling even when `pi-river`'s `/login` stored a pseudo-OAuth API-key blob. `402` → quota; `429`/`503` → rate-limited; `401`/`403` → unauthorized. |
-| **`neuralwatt`** (`@aliou/pi-neuralwatt`) | `402` + `economic_hold_exceeded` / `X-Economic-Hold-Exceeded: true` / `"reserved by in-flight requests"` / scoped session-allowance messages → ignored (temporary hold, not dead key). Other `402` balance depletion → quota. `429` (even with `concurrent_budget_exceeded`) / `503` → rate-limited. `401`/`403` → unauthorized. Works with `X-Allowance-Remaining-USD` as a free quota header. |
+| **`neuralwatt`** (`@aliou/pi-neuralwatt`) | `402` + `economic_hold_exceeded` / `X-Economic-Hold-Exceeded: true` / `"reserved by in-flight requests"` / scoped session-allowance messages → ignored (temporary hold, not dead key). Other `402` balance depletion → quota. `429 tpm_uncached_request_too_large` (`retryable: false`) → ignored (never rotate or continue); `503 fleet_capacity` → overloaded (provider-wide cooldown, no key rotation). Other `429` (even with `concurrent_budget_exceeded`) / `503` → rate-limited. `401`/`403` → unauthorized. Works with `X-Allowance-Remaining-USD` as a free quota header. |
 | **`fireworks`** (built-in) | `402` → quota; `412` + `Account … is suspended` → quota; other `412` (e.g. LoRA load failure) → ignored. `429` (even with `quota_exceeded`) / `503` → rate-limited; `401`/`403` → unauthorized. |
 | **`openai-codex`** (built-in, OAuth-only) | Usage-limit `429`s (`usage_limit_reached`, `spend_limit_reached`, `usage_not_included`, `credit_balance_exhausted`, `organization_usage_limit_exceeded`, `"You have hit your ChatGPT usage limit"`) → quota, honoring `resets_at` / `"Try again in ~N min"`. Generic `429` → rate-limited. Refresh errors → refresh-failed. |
 | **`openai`** (built-in, dual-auth) | ChatGPT subscription `429` codes (`subscription_sharing_usage_limit_exceeded` and workspace variant) → quota on accounts pools. OpenAI billing `insufficient_quota` / `"exceeded your current quota"` → quota (persistent on keys pools). Generic `429` → rate-limited; `401`/`403` → unauthorized; token-request failures → refresh-failed. |
 
-The generic fallback preserves the same safe split: strict billing depletion (`402`, `insufficient_quota`,
-`insufficient_credits`, `credit_balance_exhausted`, `out of budget`, `payment required`, explicit
-`billing depleted/exhausted/disabled` or `billing hard limit`) is quota; recognizable RPM/TPM/rate-limit
-wording takes precedence over generic `"plan and billing details"` advice and is **rate-limited** (so a
-mixed Gemini-style RPM `429` never permanently exhausts a funded key); broad `quota exceeded`/`usage limit`
-wording on an API-key `429` is **rate-limited** (never permanent key death); `429` / rate-limit wording is
-rate-limited; `401`/`403` is unauthorized.
+The generic fallback preserves the same safe split: anchored HTTP statuses and strict billing depletion
+(real `402` payment/balance exhaustion, `insufficient_quota`, `insufficient_credits`,
+`credit_balance_exhausted`, explicit credit/available-balance depletion, `out of budget`, `payment required`,
+explicit `billing depleted/exhausted/disabled` or `billing hard limit`) are quota; generic `402` temporary
+economic holds are ignored. Recognizable RPM/TPM/rate-limit wording takes precedence over generic balance
+advice and is **rate-limited** (so a mixed Gemini-style RPM `429` never permanently exhausts a funded key);
+broad `quota exceeded`/`usage limit` wording on an API-key `429` is **rate-limited** (never permanent key
+death); `429` / rate-limit wording is rate-limited; `401`/`403` is unauthorized.
 
+> **Pi retry and custom-trigger caveats:** Pi's own retry classifier may skip retrying a `429` whose message
+> contains a `billing` URL, such as Neuralwatt's `/billing/account-levels`; with the default `rateLimit: false`,
+> keygate ignores ordinary `429`s too, so do not assume every `429` is retried automatically. Custom
+> `rotationTriggers` matches intentionally bypass normal trigger gates and can override adapter `ignore`
+> results, so use them only when another entry can succeed.
 > **River cold-start catalog note:** `pi-river` may fetch its model catalog at startup with only a
 > seed credential. If you use a `river` pool with no key in `auth.json` or `RIVER_API_KEY`, the initial
 > cold-start `/v1/models` load may need one seed key; once the catalog is loaded, pooled keys can serve

@@ -16,15 +16,22 @@ interface ClassifiedError {
 	persistentExhaust: boolean;
 }
 
-const OVERLOADED_RE = /\boverloaded\b|\b529\b/i;
+const OVERLOADED_RE = /\boverloaded\b/i;
 const REFRESH_FAILED_RE = /OAuth refresh failed|token refresh failed|OAuth token request failed|re-?authenticate|invalid_grant|token has been revoked|refresh token/i;
-const BILLING_DEPLETED_RE = /insufficient_quota|insufficient[_\s]+credits?|insufficient\s+credit(?:\s+balance)?|credit_balance_exhausted|credit\s+balance\s+(?:is\s+)?(?:too\s+low|exhausted|zero|depleted|empty)|out\s+of\s+credits?|available balance|out of budget|insufficient budget|payment required|billing\s+(?:account\s+)?(?:depleted|exhausted|disabled|hard limit)|billing hard limit|account\s+(?:is\s+)?(?:depleted|in arrears)|no credits/i;
+const BILLING_DEPLETED_RE = /insufficient_quota|insufficient[_\s]+credits?|credit_balance_exhausted|(?:credit|available)\s+balance\s+(?:is\s+)?(?:too\s+low|exhausted|zero|depleted|empty|\$?0+(?:\.0+)?(?![\d.]))|insufficient\s+available\s+balance|no\s+available\s+balance|out\s+of\s+credits?|out of budget|insufficient budget|payment required|billing\s+(?:account\s+)?(?:depleted|exhausted|disabled|hard limit)|billing hard limit|account\s+(?:is\s+)?(?:depleted|in arrears)|no credits/i;
 const TRANSIENT_LIMIT_RE = /(?:requests?|tokens?|queries|calls?)\s*(?:\/|per\s+)(?:min|minute|sec|second|hour|day)|\b(?:rpm|tpm|rpd|tpd)\b|too many requests|rate.?limit/i;
 const OAUTH_USAGE_LIMIT_RE = /quota exceeded|usage limit/i;
-const RATE_LIMITED_RE = /\b429\b|rate.?limit|too many requests/i;
-const UNAUTHORIZED_RE = /\b40[13]\b|unauthorized|forbidden|invalid_api_key/i;
-const STATUS_RE = /\b(400|401|402|403|404|408|409|412|413|422|429|500|502|503|504|529)\b/;
-
+const RATE_LIMITED_RE = /rate.?limit|too many requests/i;
+const UNAUTHORIZED_RE = /unauthorized|forbidden|invalid_api_key/i;
+const GENERIC_402_IGNORE_RE = /economic_hold_exceeded|X-Economic-Hold-Exceeded\s*:\s*true|reserved by in-flight requests|\btemporary hold\b/i;
+const STATUS_RES = [
+	/^(?:HTTP(?:\/[\d.]+)?\s+)?(400|401|402|403|404|408|409|412|413|422|429|500|502|503|504|529)\b/i,
+	/\bHTTP\s+(400|401|402|403|404|408|409|412|413|422|429|500|502|503|504|529)\b/i,
+	/^[^\n:]{0,100}\((400|401|402|403|404|408|409|412|413|422|429|500|502|503|504|529)\)\s*:/i,
+	/\bstatus(?:\s+code|Code)?["']?\s*[:=]\s*"?(400|401|402|403|404|408|409|412|413|422|429|500|502|503|504|529)\b/i,
+];
+const NW_REQUEST_TOO_LARGE_RE = /tpm_uncached_request_too_large/i;
+const NW_FLEET_CAPACITY_RE = /\bfleet_capacity\b/i;
 const NW_IGNORE_RE = /economic_hold_exceeded|X-Economic-Hold-Exceeded\s*:\s*true|reserved by in-flight requests|session allowance exhausted|exceeds request allowance/i;
 const NW_QUOTA_RE = /credit_balance_exhausted|insufficient budget|api key allowance reached|payment required/i;
 const FW_SUSPENDED_RE = /Account (?:\S+ )?is suspended/i;
@@ -33,8 +40,11 @@ const OPENAI_SUBSCRIPTION_LIMIT_RE = /subscription_sharing_(?:workplace_individu
 const OPENAI_INSUFFICIENT_QUOTA_RE = /insufficient_quota|exceeded your current quota/i;
 
 const parseStatus = (msg: string): number => {
-	const match = msg.match(STATUS_RE);
-	return match ? Number(match[1]) : 0;
+	for (const pattern of STATUS_RES) {
+		const match = msg.match(pattern);
+		if (match) return Number(match[1]);
+	}
+	return 0;
 };
 
 const makeResult = (
@@ -107,6 +117,8 @@ const NEURALWATT: ProviderAdapter = {
 	id: "neuralwatt",
 	classifyError(msg, poolKind) {
 		const status = parseStatus(msg);
+		if (NW_REQUEST_TOO_LARGE_RE.test(msg)) return makeResult("ignore", status || 429, "non-retryable oversized request", poolKind);
+		if (NW_FLEET_CAPACITY_RE.test(msg)) return makeResult("overloaded", status || 503, "provider fleet capacity", poolKind);
 		if (status === 429 || status === 503) return makeResult("rate-limited", status, `${status} rate limited`, poolKind);
 		if (status === 401 || status === 403) return makeResult("unauthorized", status, `${status} unauthorized`, poolKind);
 		// 429 always wins above; holds and session/request caps are temporary, not dead keys.
@@ -238,7 +250,7 @@ export function classifyProviderError(args: {
 	const msg = args.errorMessage ?? "";
 	const status = parseStatus(msg);
 
-	if (OVERLOADED_RE.test(msg)) {
+	if (status === 529 || OVERLOADED_RE.test(msg)) {
 		return makeResult("overloaded", status || 529, "provider overloaded", poolKind);
 	}
 	if (poolKind === "oauth" && REFRESH_FAILED_RE.test(msg)) {
@@ -261,6 +273,9 @@ export function classifyProviderError(args: {
 	if (custom) return customResult(custom.reason, msg, poolKind);
 	if (ignoredProvider) return ignoredProvider;
 
+	if (status === 402 && GENERIC_402_IGNORE_RE.test(msg)) {
+		return makeResult("ignore", 402, "temporary hold", poolKind);
+	}
 	// Generic split: explicit billing depletion is persistent; transient RPM/TPM
 	// and rate-limit wording wins over generic "plan and billing details" advice.
 	if (status === 429 && TRANSIENT_LIMIT_RE.test(msg) && !BILLING_DEPLETED_RE.test(msg)) {
@@ -279,7 +294,7 @@ export function classifyProviderError(args: {
 		return gate(makeResult("rate-limited", status || 429, "rate limited", poolKind), triggers);
 	}
 	if (status === 401 || status === 403 || UNAUTHORIZED_RE.test(msg)) {
-		const authStatus = status === 401 || /\b401\b/.test(msg) ? 401 : 403;
+		const authStatus = status === 401 ? 401 : 403;
 		return gate(makeResult("unauthorized", authStatus, `${authStatus} unauthorized`, poolKind), triggers);
 	}
 	return makeResult("ignore", status, "unrecognized error", poolKind);

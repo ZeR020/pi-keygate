@@ -34,9 +34,13 @@ function stableSnapshot(file: string): FileSnapshot | null | undefined {
 	return second && sameSnapshot(first, second) ? first : null;
 }
 
-function ownerOf(snapshot: FileSnapshot): number | undefined {
-	const pid = Number(snapshot.payload.trim().split(/[:\n]/, 1)[0]);
+function ownerPid(payload: string): number | undefined {
+	const pid = Number(payload.trim().split(/[:\n]/, 1)[0]);
 	return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+}
+
+function ownerOf(snapshot: FileSnapshot): number | undefined {
+	return ownerPid(snapshot.payload);
 }
 
 function pidAlive(pid: number): boolean {
@@ -46,6 +50,12 @@ function pidAlive(pid: number): boolean {
 	} catch (error) {
 		return (error as NodeJS.ErrnoException).code === "EPERM";
 	}
+}
+
+/** True only for a parseable owner PID that still exists (EPERM counts alive). */
+export function isLiveOwnerPayload(payload: string): boolean {
+	const pid = ownerPid(payload);
+	return pid !== undefined && pidAlive(pid);
 }
 
 function createGuard(base: string, pid: number): ReclaimGuardOwnership | undefined {

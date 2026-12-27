@@ -642,6 +642,31 @@ try {
 		JSON.stringify(afterUnlock),
 	);
 
+
+	// Wave 9 #4: age alone never makes a live owner's lock stale.
+	for (const [kind, payload, recoverable] of [
+		["live", `${process.pid}:wave9\n`, false],
+		["dead", "99999999\n", true],
+		["corrupt", "not-a-pid\n", true],
+	]) {
+		const file = join(root, `wave9-${kind}-lock.json`);
+		const seed = JSON.stringify({ providers: [], notifications: "all" }, null, 2) + "\n";
+		writeFileSync(file, seed, "utf8");
+		process.env.PI_KEYGATE_CONFIG = file;
+		writeFileSync(heldLock, payload, { mode: 0o600 });
+		const old = new Date(Date.now() - 10_000);
+		fs.utimesSync(heldLock, old, old);
+		const result = writeBackSettings({ notifications: "quiet" });
+		const lockAfter = existsSync(heldLock) ? readFileSync(heldLock, "utf8") : "missing";
+		check(
+			`config ${kind} owner with expired mtime is ${recoverable ? "recovered" : "refused without takeover"}`,
+			recoverable
+				? "updated" in result && result.updated === 1 && JSON.parse(readFileSync(file, "utf8")).notifications === "quiet" && lockAfter === "missing"
+				: "error" in result && /locked/i.test(result.error) && readFileSync(file, "utf8") === seed && lockAfter === payload,
+			JSON.stringify({ result, lockAfter, changed: readFileSync(file, "utf8") !== seed }),
+		);
+		rmSync(heldLock, { force: true });
+	}
 	// Wave 8 #7: a stale observation must never delete a replacement live lock.
 	{
 		const raceConfig = join(root, "stale-lock-race.json");

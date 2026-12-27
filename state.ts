@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExhaustedRecord, KeyGateState, ProviderState } from "./types.ts";
-import { acquireReclaimGuard, releaseReclaimGuard } from "./guard.ts";
+import { acquireReclaimGuard, isLiveOwnerPayload, releaseReclaimGuard } from "./guard.ts";
 
 const STATE_FILE = "pi-keygate-state.json";
 const LOCK_TTL_MS = 5_000;
@@ -144,12 +144,12 @@ function acquireLock(lock: string): LockOwnership | undefined {
 		const created = createLockFile(lock, payload);
 		if (created) return created;
 		const before = snapshotFile(lock);
-		if (before && Date.now() - before.stat.mtimeMs > LOCK_TTL_MS) {
+		if (before && Date.now() - before.stat.mtimeMs > LOCK_TTL_MS && !isLiveOwnerPayload(before.payload)) {
 			const guard = acquireReclaimGuard(lock);
 			if (guard) {
 				try {
 					const current = snapshotFile(lock);
-					if (current && sameSnapshot(before, current) && Date.now() - current.stat.mtimeMs > LOCK_TTL_MS) {
+					if (current && sameSnapshot(before, current) && Date.now() - current.stat.mtimeMs > LOCK_TTL_MS && !isLiveOwnerPayload(current.payload)) {
 						fs.rmSync(lock, { force: true });
 					}
 				} catch {

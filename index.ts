@@ -49,6 +49,7 @@ import {
 	notifyOAuthUnsupported,
 	notifyOverloaded,
 	notifyRotation,
+	rotationIsNotifiable,
 } from "./notification.ts";
 import {
 	captureCredential,
@@ -934,19 +935,18 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			installedByUs: installedAccounts.has(rt.providerId),
 			identityPath: rt.identityPath,
 		});
-		const picked =
-			attribution.kind === "match" || attribution.kind === "active-fallback"
-				? rt.keys[attribution.index]
-				: undefined;
+		const picked = attribution.kind === "match" ? rt.keys[attribution.index] : undefined;
 		if (!picked) {
 			const where =
 				attribution.kind === "ambiguous"
 					? `ambiguous: ${attribution.names.join(", ")} share ${attribution.via}`
 					: attribution.kind === "none"
 						? attribution.reason
+					: attribution.kind === "active-fallback"
+						? "the live login does not match any configured account"
 						: "no attributable slot";
 			trace(`identity skip ${rt.providerId} (${where})`);
-			if (attribution.kind === "ambiguous") {
+			if (attribution.kind === "ambiguous" || attribution.kind === "active-fallback") {
 				notify(
 					uiCtx,
 					`🔑 keygate: not saving a refreshed ${rt.providerId} credential — ${where}. Writing could overwrite the wrong account. Nothing was written; set "identityPath" for this provider to tell them apart.`,
@@ -1892,7 +1892,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		if (!swapped) return;
 		rt.pendingContinue = wantsContinue;
 		trace(`rotate ${providerId} ${previousName} -> ${swapped.name} (${classification.status} ${reason})`);
-		if (uiCtx) {
+		if (uiCtx && rotationIsNotifiable(config.notifications, reason)) {
 			const rotation: RotationEvent = {
 				provider: providerId,
 				fromKey: previousName,

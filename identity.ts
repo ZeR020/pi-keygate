@@ -230,19 +230,31 @@ const SENSITIVE_IDENTITY_SEGMENTS: ReadonlySet<string> = new Set([
 ]);
 
 /** True when an identity path names a raw credential/token rather than an account field. */
+function hasSensitiveIdentitySegment(path: string): boolean {
+	return path.split(/[^a-zA-Z0-9]+/).filter(Boolean).some((part) => {
+		// Case-folding catches arbitrary capitalization (ReFrEsH); camel splitting
+		// catches normal camelCase (refreshToken) without substring matching.
+		if (SENSITIVE_IDENTITY_SEGMENTS.has(part.toLowerCase())) return true;
+		return part
+			.replace(/([a-z0-9])([A-Z])/g, "$1.$2")
+			.toLowerCase()
+			.split(/[^a-z0-9]+/)
+			.some((segment) => SENSITIVE_IDENTITY_SEGMENTS.has(segment));
+	});
+}
+
+/** True when an identity path names a raw credential/token rather than an account field. */
 export function isSensitiveIdentityVia(via: string): boolean {
 	const trimmed = via.trim();
 	if (!trimmed) return false;
-	const colon = trimmed.lastIndexOf(":");
-	// The source before ":" (for example "access:email") describes where a safe
-	// claim came from, so only the resolved key path itself is inspected.
-	const leaf = colon >= 0 ? trimmed.slice(colon + 1) : trimmed;
-	const segments = leaf
-		.replace(/([a-z0-9])([A-Z])/g, "$1.$2")
-		.toLowerCase()
-		.split(/[^a-z0-9]+/)
-		.filter(Boolean);
-	return segments.some((segment) => SENSITIVE_IDENTITY_SEGMENTS.has(segment));
+	const colon = trimmed.indexOf(":");
+	if (colon < 0) return hasSensitiveIdentitySegment(trimmed);
+	const source = trimmed.slice(0, colon).trim();
+	const claimPath = trimmed.slice(colon + 1);
+	// Decoded-token source prefixes are not claim names: access:email is safe,
+	// but both sides of ordinary field:claim paths must be inspected.
+	if (source === "access" || source === "id_token") return hasSensitiveIdentitySegment(claimPath);
+	return hasSensitiveIdentitySegment(source) || hasSensitiveIdentitySegment(claimPath);
 }
 
 /** A credential value safe to use as a generated account name, if any. */
