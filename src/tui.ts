@@ -1,9 +1,9 @@
 // tui.ts — full-fledged 3-tab /keygate TUI (Pools · Triggers · Settings).
 //
 // Pure, exported seams (list building, entry badges, row models, rendering) are unit
-// tested; the component only maps keys to state changes. Dialogs (editor/input/
-// select/confirm) run between component mounts because pi replaces the editor area
-// while a dialog is open, so the TUI re-mounts with its view state preserved.
+// tested; the component only maps keys to state changes. Every action — key import,
+// file import, removal — runs in a rounded card inside the one `ctx.ui.custom` mount:
+// pi never swaps in a built-in dialog and the frame never flashes.
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
@@ -72,11 +72,11 @@ const NOTIFICATION_HINTS: Record<NotificationLevel, string> = {
 
 const STRATEGY_ORDER = ["failover", "round-robin", "stalest-first", "random", "quota-first"] as const;
 const STRATEGY_HINTS: Record<string, string> = {
-	failover: "First live entry",
+	failover: "First key until it fails",
 	"round-robin": "Rotate on every use",
-	"stalest-first": "Least recently used",
-	random: "Random live entry",
-	"quota-first": "Most quota left",
+	"stalest-first": "Least recently used first",
+	random: "Pick a random live key",
+	"quota-first": "Most quota left first",
 };
 
 export type AuthKind = "api_key" | "oauth" | "dual" | "none";
@@ -231,6 +231,16 @@ export interface TuiSnapshot {
 
 export type PoolsMode = "list" | "detail" | "add" | "kind";
 
+export type ImportMode = "paste" | "file" | "single";
+
+/** An in-shell dialog card; nothing leaves the `/keygate` frame while one is open. */
+export type TuiDialog =
+	| { kind: "import-mode"; provider: string; creating: boolean; selected: number }
+	| { kind: "bulk-paste"; provider: string; buffer: string; back?: TuiDialog }
+	| { kind: "import-file"; provider: string; buffer: string; back?: TuiDialog }
+	| { kind: "single-key"; provider: string; buffer: string; back?: TuiDialog }
+	| { kind: "confirm-remove"; provider: string; entry: string };
+
 export interface TuiViewState {
 	tab: TuiTab;
 	poolsMode: PoolsMode;
@@ -246,6 +256,7 @@ export interface TuiViewState {
 	settingsSelected: number;
 	settingsProvider: number;
 	editing: { rowId: string; buffer: string } | undefined;
+	dialog: TuiDialog | undefined;
 	status: TuiStatus | undefined;
 }
 
@@ -265,6 +276,7 @@ export function createViewState(): TuiViewState {
 		settingsSelected: 0,
 		settingsProvider: 0,
 		editing: undefined,
+		dialog: undefined,
 		status: undefined,
 	};
 }
@@ -543,7 +555,7 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 		section: "global",
 		id: "leases",
 		label: "Multi-window leases",
-		hint: "Coordinate Pi windows",
+		hint: "Isolate keys across windows",
 		value: config.leases ? "ON" : "OFF",
 		tone: config.leases ? "success" : "muted",
 		action: { type: "toggle-global-leases" },
@@ -567,7 +579,7 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 		section: "provider",
 		id: "leases",
 		label: "Leases",
-		hint: leases === undefined ? "Use global setting" : "Provider override",
+		hint: "Isolate keys across windows",
 		value: leases === undefined ? formatTriggerOverride(config.leases, undefined) : leases ? "ON" : "OFF",
 		tone: leases === undefined ? "dim" : leases ? "success" : "muted",
 		action: { type: "cycle-provider-leases" },
@@ -577,7 +589,7 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 		section: "provider",
 		id: "takeoverOAuth",
 		label: "Takeover OAuth",
-		hint: "Prefer keys to stored OAuth",
+		hint: "Keys override saved OAuth",
 		value: takeover ? "ON" : "OFF",
 		tone: takeover ? "success" : "muted",
 		action: { type: "toggle-takeover-oauth" },
@@ -587,7 +599,7 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 		section: "provider",
 		id: "quotaFooter",
 		label: "Quota footer",
-		hint: quota ? "Usage bar under the editor" : "Needs quota configuration",
+		hint: quota ? "Show usage bar below" : "Add quota block to enable",
 		value: !quota ? "—" : quota.footer === true ? "ON" : "OFF",
 		tone: !quota ? "dim" : quota.footer === true ? "success" : "muted",
 		action: quota ? { type: "toggle-quota-footer" } : { type: "none", reason: `${pool.name} has no quota block in pi-keygate.json.` },
@@ -638,6 +650,8 @@ const WIDE_PAD = 2;
 const NARROW_PAD = 1;
 /** Below this height the frame keeps one shell and drops its inner cards. */
 const CARDS_MIN_HEIGHT = 18;
+/** From this height on, cards keep a blank row above and below their content. */
+const ROOMY_MIN_HEIGHT = 28;
 /** Smallest card lane that still holds the compact grid. */
 const CARD_MIN_WIDTH = 52;
 /** Below this card lane the compact grid replaces the wide columns. */
@@ -797,6 +811,10 @@ function blankLane(geo: Geometry): string {
 	return " ".repeat(Math.max(0, geo.lane));
 }
 
+function blankCard(geo: Geometry): string {
+	return " ".repeat(Math.max(0, geo.card));
+}
+
 function cardLine(theme: TuiTheme, color: string, geo: Geometry, content: string): string {
 	const pad = " ".repeat(geo.pad);
 	return `${theme.fg(color, "│")}${pad}${exact(content, geo.card)}${pad}${theme.fg(color, "│")}`;
@@ -872,10 +890,10 @@ function textField(width: number, text: string, color?: string, bold = false): F
 }
 
 /** Marker column plus one field per column; nothing shifts when the cursor moves. */
-function fieldRow(fields: readonly Field[], selected: boolean): Piece[] {
+function fieldRow(fields: readonly Field[], selected: boolean, gap = COLUMN_GAP): Piece[] {
 	const pieces: Piece[] = [{ text: selected ? "▸ " : "  ", color: selected ? "accent" : undefined }];
 	for (const [index, item] of fields.entries()) {
-		if (index > 0) pieces.push(plain(" ".repeat(COLUMN_GAP)));
+		if (index > 0) pieces.push(plain(" ".repeat(gap)));
 		const built = item.build(item.width);
 		const text = piecesText(built);
 		const shown = visibleWidth(text) <= item.width ? built : [{ text: fitText(text, item.width) }];
@@ -913,7 +931,7 @@ function fitFields(sum: number, base: readonly number[], shrink: readonly { inde
 	return widths;
 }
 
-type Grid = "pools" | "detail" | "picker" | "kind" | "form";
+type Grid = "pools" | "detail" | "picker" | "kind";
 
 /** Column widths for a card lane: the 88-column grid, reclaimed, or the compact grid. */
 function gridFields(grid: Grid, card: number, compact: boolean, oauth = false): number[] {
@@ -930,10 +948,20 @@ function gridFields(grid: Grid, card: number, compact: boolean, oauth = false): 
 	if (grid === "picker") {
 		return compact ? fitFields(sum(2), [21, 27], []) : fitFields(sum(2), [34, 38], [{ index: 0, max: 10 }, { index: 1, max: 9999 }]);
 	}
-	if (grid === "kind") {
-		return compact ? fitFields(sum(2), [21, 27], []) : fitFields(sum(2), [22, 50], [{ index: 1, max: 9999 }]);
-	}
-	return compact ? fitFields(sum(2), [32, 16], []) : fitFields(sum(3), [24, 30, 16], [{ index: 1, max: 9999 }]);
+	return compact ? fitFields(sum(2), [21, 27], []) : fitFields(sum(2), [22, 50], [{ index: 1, max: 9999 }]);
+}
+
+/** Wide form grid: label, description and the room a value needs. */
+const FORM_COLUMNS: readonly number[] = [24, 27, 16];
+
+/** Form columns with their gap: tight frames close the gaps before a description is cut short. */
+function formGrid(card: number, compact: boolean): { widths: number[]; gap: number } {
+	if (compact) return { widths: fitFields(card - MARKER_WIDTH - COLUMN_GAP, [32, 16], []), gap: COLUMN_GAP };
+	const natural = FORM_COLUMNS.reduce((total, width) => total + width, 0);
+	// The value column can spare one cell; past that the gaps close before a description is cut short.
+	const gap = card - MARKER_WIDTH - natural + 1 >= COLUMN_GAP * 2 ? COLUMN_GAP : 1;
+	// The value keeps room for `[inherit → ON]`; the description gives way only after it does.
+	return { widths: fitFields(card - MARKER_WIDTH - gap * 2, FORM_COLUMNS, [{ index: 2, max: 1 }, { index: 1, max: 9999 }]), gap };
 }
 
 interface NarrowCell {
@@ -1108,11 +1136,14 @@ interface BodyFlags {
 	headings: boolean;
 	spacers: boolean;
 	collapse: boolean;
+	/** One blank row inside each card rail, above and below its content. */
+	pad: boolean;
 }
 
-type Surface = "pools" | "detail" | "add" | "kind" | "triggers" | "settings";
+type Surface = "pools" | "detail" | "add" | "kind" | "triggers" | "settings" | TuiDialog["kind"];
 
 function surfaceOf(view: TuiViewState): Surface {
+	if (view.dialog !== undefined) return view.dialog.kind;
 	if (view.tab === "triggers") return "triggers";
 	if (view.tab === "settings") return "settings";
 	switch (view.poolsMode) {
@@ -1131,12 +1162,13 @@ function isCollapsed(group: Group, collapse: boolean): boolean {
 	return collapse && !group.focused && group.rows.length > 0;
 }
 
-function groupFixed(group: Group, geo: Geometry, headings: boolean, collapse: boolean): number {
+function groupFixed(group: Group, geo: Geometry, headings: boolean, collapse: boolean, pad: boolean): number {
 	const collapsed = isCollapsed(group, collapse);
 	const rails = geo.cards ? 2 : 1;
 	const heading = headings && group.heading !== undefined && !collapsed ? 2 : 0;
 	const extras = collapsed ? 0 : (group.lead?.length ?? 0) + (group.rows.length === 0 ? (group.empty?.length ?? 0) : 0);
-	return rails + heading + extras;
+	const padding = pad && geo.cards && !collapsed ? 2 : 0;
+	return rails + heading + extras + padding;
 }
 
 /** Body height with the focused group keeping one row and the other panels at their caption. */
@@ -1144,7 +1176,7 @@ function minimumHeight(groups: readonly Group[], geo: Geometry, headings: boolea
 	let total = spacers ? Math.max(0, groups.length - 1) : 0;
 	for (const group of groups) {
 		const collapsed = !group.focused && group.rows.length > 0;
-		total += groupFixed(group, geo, headings, true) + (collapsed ? 0 : Math.min(group.rows.length, 1));
+		total += groupFixed(group, geo, headings, true, false) + (collapsed ? 0 : Math.min(group.rows.length, 1));
 	}
 	return total;
 }
@@ -1211,6 +1243,7 @@ function drawCard(
 	shown: RowWindow | undefined,
 	headings: boolean,
 	collapsed: boolean,
+	pad: boolean,
 ): string[] {
 	const color = group.focused ? "borderAccent" : "borderMuted";
 	const tight = geo.lane < 70;
@@ -1220,6 +1253,7 @@ function drawCard(
 	const lines: string[] = [cardRail(theme, color, "top", geo.lane, group.title, topNote)];
 	if (!collapsed) {
 		const content: string[] = [];
+		if (pad) content.push(blankCard(geo));
 		if (headings && group.heading !== undefined) {
 			content.push(exact(paint(theme, group.heading), geo.card));
 			content.push(theme.fg("borderMuted", "─".repeat(Math.max(0, geo.card))));
@@ -1227,6 +1261,7 @@ function drawCard(
 		for (const row of group.lead ?? []) content.push(exact(paint(theme, row), geo.card));
 		if (group.rows.length === 0) for (const row of group.empty ?? []) content.push(exact(paint(theme, row), geo.card));
 		for (const row of shown?.rows ?? []) content.push(paintRow(theme, geo, row));
+		if (pad) content.push(blankCard(geo));
 		for (const line of content) lines.push(cardLine(theme, color, geo, line));
 	}
 	lines.push(cardRail(theme, color, "bottom", geo.lane, undefined, hiddenBelow > 0 ? moreNote("↓", hiddenBelow, tight) : undefined));
@@ -1265,15 +1300,20 @@ function drawBody(groups: readonly Group[], geo: Geometry, theme: TuiTheme, budg
 	let headings = flags.headings;
 	let spacers = flags.spacers;
 	let collapse = flags.collapse;
+	let pad = flags.pad;
 	const visible = groups.map(() => true);
 	const fixed = (): number => {
 		let total = spacers ? Math.max(0, visible.filter(Boolean).length - 1) : 0;
 		for (const [index, group] of groups.entries()) {
-			if (visible[index] === true) total += groupFixed(group, geo, headings, collapse);
+			if (visible[index] === true) total += groupFixed(group, geo, headings, collapse, pad);
 		}
 		return total;
 	};
 	while (fixed() > budget) {
+		if (pad) {
+			pad = false;
+			continue;
+		}
 		if (headings) {
 			headings = false;
 			continue;
@@ -1299,7 +1339,10 @@ function drawBody(groups: readonly Group[], geo: Geometry, theme: TuiTheme, budg
 		if (index > 0 && spacers) lines.push(blankLane(geo));
 		const collapsed = isCollapsed(group, collapse);
 		const shown = collapsed ? undefined : windowRows(group.rows, group.focus, counts[index] ?? group.rows.length);
-		lines.push(...(geo.cards ? drawCard(group, geo, theme, shown, headings, collapsed) : drawSection(group, geo, theme, shown, collapsed)));
+		const drawn = geo.cards
+			? drawCard(group, geo, theme, shown, headings, collapsed, pad)
+			: drawSection(group, geo, theme, shown, collapsed);
+		lines.push(...drawn);
 	}
 	return lines.slice(0, budget);
 }
@@ -1806,8 +1849,6 @@ interface FormItem {
 	value: { text: string; pieces: readonly Piece[] };
 	/** Present while the row is being edited: range, unit, saved value and draft. */
 	edit?: { min: number; max: number; unit: "count" | "seconds"; saved: string; buffer: string };
-	/** Provider row with an explicit override: its focused hint may name the pool. */
-	override: boolean;
 }
 
 function triggerItems(rows: readonly TriggerRow[]): FormItem[] {
@@ -1824,7 +1865,6 @@ function triggerItems(rows: readonly TriggerRow[]): FormItem[] {
 			label: row.label,
 			hint: row.hint,
 			value,
-			override: row.scope === "provider" && row.override !== undefined,
 		};
 	});
 }
@@ -1845,7 +1885,6 @@ function settingsItems(rows: readonly SettingsRow[], view: TuiViewState): FormIt
 			label: row.label,
 			hint: row.hint,
 			value,
-			override: row.section === "provider" && inherited === null && (row.value === "ON" || row.value === "OFF"),
 			...(editing && action !== undefined
 				? { edit: { min: action.min, max: action.max, unit: action.unit, saved: row.value, buffer: view.editing?.buffer ?? "" } }
 				: {}),
@@ -1895,10 +1934,9 @@ function formValue(item: FormItem, selected: boolean): { text: string; pieces: r
 	return selected && item.edit !== undefined ? editValue(item.edit.buffer, item.edit.unit) : item.value;
 }
 
-function formHint(item: FormItem, selected: boolean, poolName: string | undefined): string {
-	if (selected && item.edit !== undefined) return editHint(item);
-	if (selected && item.override && poolName !== undefined) return `Only for ${poolName}`;
-	return item.global ? item.hint : "";
+/** The description column never blanks: only an inline edit takes the hint's place. */
+function formHint(item: FormItem, selected: boolean): string {
+	return selected && item.edit !== undefined ? editHint(item) : item.hint;
 }
 
 /** Narrow columns: the label, then a value that is never cut in half. */
@@ -1910,19 +1948,20 @@ function formNarrowCells(item: FormItem, selected: boolean): NarrowCell[] {
 	];
 }
 
-function formCardRow(item: FormItem, selected: boolean, geo: Geometry, poolName: string | undefined): Row {
+function formCardRow(item: FormItem, selected: boolean, geo: Geometry): Row {
 	const value = formValue(item, selected);
-	const hint = formHint(item, selected, poolName);
-	const fields = gridFields("form", geo.card, geo.compact);
+	const hint = formHint(item, selected);
+	const { widths, gap } = formGrid(geo.card, geo.compact);
 	if (geo.compact) {
 		return {
 			selected,
 			pieces: fieldRow(
 				[
-					textField(fields[0] ?? 32, item.label, "text", selected),
-					field(fields[1] ?? 16, () => value.pieces, "right"),
+					textField(widths[0] ?? 32, item.label, "text", selected),
+					field(widths[1] ?? 16, () => value.pieces, "right"),
 				],
 				selected,
+				gap,
 			),
 		};
 	}
@@ -1930,11 +1969,12 @@ function formCardRow(item: FormItem, selected: boolean, geo: Geometry, poolName:
 		selected,
 		pieces: fieldRow(
 			[
-				textField(fields[0] ?? 24, item.label, "text", selected),
-				field(fields[1] ?? 30, (available) => (available < 4 || hint === "" ? [] : [{ text: fitText(hint, available), color: "muted" }])),
-				field(fields[2] ?? 16, () => value.pieces, "right"),
+				textField(widths[0] ?? 24, item.label, "text", selected),
+				field(widths[1] ?? 30, (available) => (available < 4 || hint === "" ? [] : [{ text: fitText(hint, available), color: "muted" }])),
+				field(widths[2] ?? 16, () => value.pieces, "right"),
 			],
 			selected,
+			gap,
 		),
 	};
 }
@@ -1943,15 +1983,13 @@ function formBoard(surface: "triggers" | "settings", snapshot: TuiSnapshot, view
 	const triggers = surface === "triggers";
 	const pools = providerPools(snapshot);
 	const poolIndex = triggers ? view.triggersProvider : view.settingsProvider;
-	const pool = pools[clamp(poolIndex, 0, Math.max(0, pools.length - 1))];
-	const poolName = pool === undefined ? undefined : cleanText(pool.name);
 	const items = triggers ? triggerItems(triggerRows(snapshot, view)) : settingsItems(settingsRows(snapshot, view), view);
 	const globals = items.filter((item) => item.global);
 	const locals = items.filter((item) => !item.global);
 	const selectedIndex = clamp(triggers ? view.triggersSelected : view.settingsSelected, 0, Math.max(0, items.length - 1));
 	const rowsFor = (items: readonly FormItem[], offset: number): Row[] =>
 		geo.cards
-			? items.map((item, index) => formCardRow(item, offset + index === selectedIndex, geo, poolName))
+			? items.map((item, index) => formCardRow(item, offset + index === selectedIndex, geo))
 			: narrowRows(
 					geo.lane,
 					items.map((item, index) => ({
@@ -2002,6 +2040,243 @@ function formBoard(surface: "triggers" | "settings", snapshot: TuiSnapshot, view
 }
 
 // ---------------------------------------------------------------------------
+// Dialog boards: import menu, paste, file path, single key, removal confirmation
+// ---------------------------------------------------------------------------
+
+const OPTION_PASTE = "Paste multiple keys";
+const OPTION_FILE = "Import from .txt file";
+const OPTION_SINGLE = "Add a single key";
+
+const IMPORT_OPTIONS: readonly { mode: ImportMode; label: string; hint: string; short: string }[] = [
+	{ mode: "paste", label: OPTION_PASTE, hint: "One key per line, or label=key", short: "One key per line" },
+	{ mode: "file", label: OPTION_FILE, hint: "Read keys from a .txt file", short: "Read a .txt file" },
+	{ mode: "single", label: OPTION_SINGLE, hint: "Type one key, or label=key", short: "Type one key" },
+];
+
+/** Ways to bring keys in; an existing pool leaves out the single-key card. */
+function importModes(creating: boolean): readonly ImportMode[] {
+	return IMPORT_OPTIONS.filter((option) => creating || option.mode !== "single").map((option) => option.mode);
+}
+
+const DIALOG_LABELS: Record<TuiDialog["kind"], string> = {
+	"import-mode": "Add keys",
+	"bulk-paste": "Paste keys",
+	"import-file": "Import file",
+	"single-key": "Single key",
+	"confirm-remove": "Remove entry",
+};
+
+const CARET: Piece = { text: "▏", color: "accent" };
+
+/**
+ * Masked preview of one raw line, judged by the parser that would save it: a line the parser
+ * accepts shows its label and `••••last4`; comments, short keys and empty keys become bullets.
+ */
+function previewLine(raw: string): Piece[] {
+	const line = raw.trim();
+	if (line === "") return [];
+	if (line.startsWith("#")) return [{ text: "# comment", color: "dim" }];
+	const saved = parseBulkKeys(line, []).added[0];
+	if (saved === undefined) return [{ text: "••••", color: "muted" }];
+	const eq = line.indexOf("=");
+	const label = eq >= 0 ? cleanText(line.slice(0, eq).trim()) : "";
+	return label === ""
+		? [{ text: maskKey(saved.value), color: "muted" }]
+		: [{ text: label, color: "text" }, { text: "=", color: "dim" }, { text: maskKey(saved.value), color: "muted" }];
+}
+
+/** Rail note for the paste card: what the lines would add. Counts only, never key material. */
+function pasteNote(buffer: string, existing: ReadonlyArray<{ name: string; value: string }>): RailNote | undefined {
+	if (buffer.trim() === "") return undefined;
+	const parsed = parseBulkKeys(buffer, existing);
+	const ready = parsed.added.length;
+	const parts = [
+		ready === 0 ? "No valid keys" : `${ready} key${ready === 1 ? "" : "s"} ready`,
+		...(parsed.duplicates.length > 0 ? [`${parsed.duplicates.length} duplicate`] : []),
+		...(parsed.invalid > 0 ? [`${parsed.invalid} invalid`] : []),
+	];
+	return dimNote(parts.join(" · "));
+}
+
+function leadNote(text: string, geo: Geometry): Piece[][] {
+	return [[{ text: fitText(text, width(geo)), color: "muted" }]];
+}
+
+function importModeBoard(dialog: Extract<TuiDialog, { kind: "import-mode" }>, geo: Geometry): Board {
+	const options = IMPORT_OPTIONS.filter((option) => dialog.creating || option.mode !== "single");
+	const selectedIndex = clamp(dialog.selected, 0, Math.max(0, options.length - 1));
+	const provider = cleanText(dialog.provider);
+	const compactHints = !geo.cards || geo.compact;
+	const fields = gridFields("kind", geo.card, geo.compact);
+	const rows: Row[] = geo.cards
+		? options.map((option, index) => ({
+				selected: index === selectedIndex,
+				pieces: fieldRow(
+					[
+						textField(fields[0] ?? 21, option.label, "text", index === selectedIndex),
+						textField(fields[1] ?? 27, compactHints ? option.short : option.hint, "muted"),
+					],
+					index === selectedIndex,
+				),
+			}))
+		: narrowRows(
+				geo.lane,
+				options.map((option, index) => ({
+					selected: index === selectedIndex,
+					cells: [
+						{ text: option.label, color: "text", bold: index === selectedIndex, min: 6, sheds: 1 },
+						{ text: compactHints ? option.short : option.hint, color: "muted", min: 4, sheds: 2 },
+					],
+				})),
+			);
+	return {
+		context: { left: breadcrumb("Pools", provider, dialog.creating ? "New pool" : "Bulk add") },
+		groups: [
+			{
+				title: dialog.creating ? `Add API keys to ${provider}` : `Bulk add API keys to ${provider}`,
+				rows,
+				focus: options.length === 0 ? -1 : selectedIndex,
+				focused: true,
+			},
+		],
+	};
+}
+
+function pasteBoard(snapshot: TuiSnapshot, dialog: Extract<TuiDialog, { kind: "bulk-paste" }>, geo: Geometry): Board {
+	const provider = cleanText(dialog.provider);
+	const pool = poolFor(snapshot, dialog.provider);
+	const existing = pool === undefined || pool.kind === "oauth" ? [] : (pool.keys ?? []);
+	const note = pasteNote(dialog.buffer, existing);
+	const placeholder: Piece[] = dialog.buffer === "" ? [{ text: " Paste or type keys here…", color: "dim" }] : [];
+	const lines = dialog.buffer.split("\n");
+	const rows: Row[] = lines.map((line, index) => ({
+		selected: false,
+		pieces: index === lines.length - 1 ? [...placeholder, ...previewLine(line), CARET] : previewLine(line),
+	}));
+	return {
+		context: { left: breadcrumb("Pools", provider, "Paste keys") },
+		groups: [
+			{
+				title: `Paste API keys to ${provider}`,
+				...(note === undefined ? {} : { note }),
+				lead: leadNote("One key per line · label=key names a key · # starts a comment", geo),
+				rows,
+				focus: rows.length - 1,
+				focused: true,
+			},
+		],
+	};
+}
+
+function fileBoard(dialog: Extract<TuiDialog, { kind: "import-file" }>, geo: Geometry): Board {
+	const provider = cleanText(dialog.provider);
+	const row: Row =
+		dialog.buffer === ""
+			? { selected: false, pieces: [CARET, { text: " ~/keys.txt", color: "dim" }] }
+			: { selected: false, pieces: [{ text: tailText(cleanText(dialog.buffer), Math.max(1, width(geo) - 1)), color: "text" }, CARET] };
+	return {
+		context: { left: breadcrumb("Pools", provider, "Import file") },
+		groups: [
+			{
+				title: `Import API keys into ${provider}`,
+				lead: leadNote("One key or label=key per line · # lines are comments", geo),
+				rows: [row],
+				focus: 0,
+				focused: true,
+			},
+		],
+	};
+}
+
+function singleKeyBoard(dialog: Extract<TuiDialog, { kind: "single-key" }>, geo: Geometry): Board {
+	const provider = cleanText(dialog.provider);
+	const row: Row =
+		dialog.buffer.trim() === ""
+			? { selected: false, pieces: [CARET, { text: " key, or label=key", color: "dim" }] }
+			: { selected: false, pieces: [...previewLine(dialog.buffer), CARET] };
+	return {
+		context: { left: breadcrumb("Pools", provider, "Single key") },
+		groups: [
+			{
+				title: `Add an API key to ${provider}`,
+				lead: leadNote("Type or paste one key. It stays masked.", geo),
+				rows: [row],
+				focus: 0,
+				focused: true,
+			},
+		],
+	};
+}
+
+function confirmBoard(dialog: Extract<TuiDialog, { kind: "confirm-remove" }>, geo: Geometry): Board {
+	const provider = cleanText(dialog.provider);
+	const entry = cleanText(dialog.entry);
+	return {
+		context: { left: breadcrumb("Pools", provider, "Remove") },
+		groups: [
+			{
+				title: "Remove entry",
+				rows: [],
+				focus: -1,
+				focused: true,
+				empty: [
+					[{ text: `Remove "${entry}" from ${provider}?`, color: "text" }],
+					[{ text: fitText("The entry is deleted from pi-keygate.json. You can re-add it later.", width(geo)), color: "muted" }],
+				],
+			},
+		],
+	};
+}
+
+function dialogBoard(dialog: TuiDialog, snapshot: TuiSnapshot, geo: Geometry): Board {
+	switch (dialog.kind) {
+		case "import-mode":
+			return importModeBoard(dialog, geo);
+		case "bulk-paste":
+			return pasteBoard(snapshot, dialog, geo);
+		case "import-file":
+			return fileBoard(dialog, geo);
+		case "single-key":
+			return singleKeyBoard(dialog, geo);
+		default:
+			return confirmBoard(dialog, geo);
+	}
+}
+
+/** Keycaps for the open dialog: each one is a binding that card really has. */
+function dialogLegend(dialog: TuiDialog): LegendEntry[] {
+	switch (dialog.kind) {
+		case "import-mode":
+			return [
+				{ keys: "↑↓", label: "Move" },
+				{ keys: "Enter", label: "Choose", primary: true },
+				{ keys: "Esc", label: "Cancel" },
+			];
+		case "bulk-paste":
+			return [
+				{ keys: "Enter", label: "New line" },
+				{ keys: "Ctrl+S", label: "Import", primary: true },
+				{ keys: "Esc", label: "Cancel" },
+			];
+		case "import-file":
+			return [
+				{ keys: "Enter", label: "Import", primary: true },
+				{ keys: "Esc", label: "Cancel" },
+			];
+		case "single-key":
+			return [
+				{ keys: "Enter", label: "Add", primary: true },
+				{ keys: "Esc", label: "Cancel" },
+			];
+		default:
+			return [
+				{ keys: "Enter", label: "Confirm", primary: true },
+				{ keys: "y", label: "Confirm" },
+				{ keys: "Esc", label: "Cancel" },
+			];
+	}
+}
+// ---------------------------------------------------------------------------
 // Header, legend, status and the full frame
 // ---------------------------------------------------------------------------
 
@@ -2012,7 +2287,7 @@ function tabPieces(tab: TuiTab, active: boolean, wide: boolean): Piece[] {
 }
 
 /** Wordmark, three stable tab slots and the tab chips; chips drop before the active tab does. */
-function renderNav(view: TuiViewState, geo: Geometry, theme: TuiTheme, editingLabel: string | undefined): string {
+function renderNav(view: TuiViewState, geo: Geometry, theme: TuiTheme, side: { label: string; editing: boolean } | undefined): string {
 	const wide = geo.cards && geo.lane >= 70;
 	const slots: Piece[] = [];
 	for (const [index, tab] of TUI_TABS.entries()) {
@@ -2022,11 +2297,11 @@ function renderNav(view: TuiViewState, geo: Geometry, theme: TuiTheme, editingLa
 	const wordmark: Piece[] = [{ text: "keygate", color: "accent", bold: true }, plain(wide ? "    " : "  ")];
 	const left: Piece[] = [...wordmark, ...slots];
 	const right: Piece[] =
-		editingLabel === undefined
+		side === undefined
 			? [...keycap("Tab"), plain(" "), ...keycap("Shift+Tab")]
-			: [{ text: `Editing ${editingLabel}`, color: "muted" }];
+			: [{ text: side.editing ? `Editing ${side.label}` : side.label, color: "muted" }];
 	const options: Array<{ left: Piece[]; right: Piece[] }> =
-		editingLabel === undefined
+		side === undefined
 			? [
 					{ left, right },
 					{ left, right: right.slice(0, 3) },
@@ -2173,6 +2448,7 @@ function formLegend(snapshot: TuiSnapshot, view: TuiViewState, triggers: boolean
 
 /** Footer chips for the current screen: the snapshot decides which bindings are relevant. */
 function legendFor(snapshot: TuiSnapshot, view: TuiViewState): LegendEntry[] {
+	if (view.dialog !== undefined) return dialogLegend(view.dialog);
 	if (view.editing !== undefined) {
 		return [
 			{ keys: "0–9", label: "Type" },
@@ -2242,14 +2518,22 @@ function editingLabel(snapshot: TuiSnapshot, view: TuiViewState): string | undef
 	return row === undefined ? undefined : row.label.toLowerCase();
 }
 
+/** What the nav bar says on the right: the inline editor, the open dialog, or nothing (tab keys). */
+function navLabel(snapshot: TuiSnapshot, view: TuiViewState): { label: string; editing: boolean } | undefined {
+	if (view.dialog !== undefined) return { label: DIALOG_LABELS[view.dialog.kind], editing: false };
+	const editing = editingLabel(snapshot, view);
+	return editing === undefined ? undefined : { label: editing, editing: true };
+}
 /** Navigation plus the optional context line, both measured to the shell lane. */
 function renderHeader(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry, theme: TuiTheme, board: Board): string[] {
-	const lines = [renderNav(view, geo, theme, editingLabel(snapshot, view))];
+	const lines = [renderNav(view, geo, theme, navLabel(snapshot, view))];
 	if (board.context !== undefined) lines.push(contextLine(geo, theme, board.context));
 	return lines;
 }
 
 function buildBoard(surface: Surface, snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): Board {
+	const dialog = view.dialog;
+	if (dialog !== undefined) return dialogBoard(dialog, snapshot, geo);
 	switch (surface) {
 		case "pools":
 			return poolsBoard(snapshot, view, geo);
@@ -2268,12 +2552,13 @@ function buildBoard(surface: Surface, snapshot: TuiSnapshot, view: TuiViewState,
 
 /** Body lines for one screen, each exactly the shell content lane and within the budget. */
 function renderBoard(surface: Surface, snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
-	const geo = geometry(opts.width, (opts.frameHeight ?? opts.height) >= CARDS_MIN_HEIGHT);
+	const geo = geometry(opts.width, (opts.frameHeight ?? opts.height) >= CARDS_MIN_HEIGHT || view.dialog !== undefined);
 	const board = buildBoard(surface, snapshot, view, geo);
 	return drawBody(board.groups, geo, opts.theme, Math.max(0, Math.floor(opts.height)), {
 		headings: opts.headings ?? true,
 		spacers: opts.spacers ?? true,
 		collapse: opts.collapse ?? false,
+		pad: (opts.frameHeight ?? opts.height) >= ROOMY_MIN_HEIGHT,
 	});
 }
 
@@ -2295,7 +2580,7 @@ export function renderTui(snapshot: TuiSnapshot, view: TuiViewState, opts: Rende
 	const frameHeight = Math.max(1, Math.floor(opts.height));
 	// Rails cannot fit: emit bounded text instead of a broken frame.
 	if (frameWidth < 4) return [exact(theme.fg("accent", "keygate"), frameWidth)];
-	const geo = geometry(frameWidth, frameHeight >= CARDS_MIN_HEIGHT);
+	const geo = geometry(frameWidth, frameHeight >= CARDS_MIN_HEIGHT || view.dialog !== undefined);
 	const surface = surfaceOf(view);
 	const board = buildBoard(surface, snapshot, view, geo);
 	const header = renderHeader(snapshot, view, geo, theme, board);
@@ -2304,8 +2589,16 @@ export function renderTui(snapshot: TuiSnapshot, view: TuiViewState, opts: Rende
 	const full = status === undefined ? [] : resultLines(status, geo, theme, false);
 	const strip = status === undefined ? [] : resultLines(status, geo, theme, true);
 
-	const flags = { strip: false, spacers: true, headings: true, context: true, rule: true, footer: legend.length };
-	const bodyFlags = (): BodyFlags => ({ headings: flags.headings, spacers: flags.spacers, collapse: false });
+	const flags = {
+		strip: false,
+		spacers: true,
+		headings: true,
+		context: true,
+		rule: true,
+		footer: legend.length,
+		pad: frameHeight >= ROOMY_MIN_HEIGHT,
+	};
+	const bodyFlags = (): BodyFlags => ({ headings: flags.headings, spacers: flags.spacers, collapse: false, pad: flags.pad });
 	const fixed = (): number =>
 		2 +
 		1 +
@@ -2389,14 +2682,8 @@ export function renderSettingsTab(snapshot: TuiSnapshot, view: TuiViewState, opt
 }
 
 // ---------------------------------------------------------------------------
-// Intents: anything that needs a pi dialog leaves the component first
+// Session: the view state and the controller work behind every card
 // ---------------------------------------------------------------------------
-
-export type TuiIntent =
-	| { kind: "create-pool"; provider: string; poolKind: PoolKind }
-	| { kind: "bulk-add"; provider: string }
-	| { kind: "add-key"; provider: string }
-	| { kind: "remove-entry"; provider: string; entry: string };
 
 export type TuiController = Pick<
 	KeyGateController,
@@ -2419,10 +2706,6 @@ export type TuiController = Pick<
 	| "removeEntry"
 >;
 
-const OPTION_PASTE = "Paste multiple keys";
-const OPTION_FILE = "Import from .txt file";
-const OPTION_SINGLE = "Add a single key";
-
 function detectAuthKind(ctx: ExtensionContext, providerId: string): AuthKind {
 	try {
 		const provider = ctx.modelRegistry?.getProvider?.(providerId) as
@@ -2438,7 +2721,7 @@ function detectAuthKind(ctx: ExtensionContext, providerId: string): AuthKind {
 	return "none";
 }
 
-/** Owns the snapshot + view state across component mounts, and runs dialog-backed actions. */
+/** Owns the snapshot + view state, and runs the controller work behind each in-shell card. */
 export class KeyGateTuiSession {
 	readonly view: TuiViewState = createViewState();
 	snapshot: TuiSnapshot = emptySnapshot();
@@ -2483,44 +2766,15 @@ export class KeyGateTuiSession {
 		ctx: ExtensionContext,
 		theme: TuiTheme,
 		host: TuiHost | undefined,
-		done: (intent: TuiIntent | undefined) => void,
+		done: (result: undefined) => void,
 	): KeyGateTuiComponent {
 		this.refresh(ctx);
 		return new KeyGateTuiComponent(this, ctx, theme, host, done);
 	}
 
-	/** Run one dialog-backed action, then refresh so the next frame shows the result. */
-	async handleIntent(ctx: ExtensionContext, intent: TuiIntent): Promise<void> {
-		try {
-			switch (intent.kind) {
-				case "create-pool":
-					await this.createPool(ctx, intent.provider, intent.poolKind);
-					break;
-				case "bulk-add":
-					await this.bulkAdd(ctx, intent.provider);
-					break;
-				case "add-key":
-					if (await this.importKeys(ctx, intent.provider, "single")) this.openDetail(intent.provider);
-					break;
-				case "remove-entry":
-					await this.removeEntry(ctx, intent.provider, intent.entry);
-					break;
-			}
-		} catch {
-			this.view.status = { tone: "error", text: "Unexpected error — nothing was changed." };
-		}
-		this.refresh(ctx);
-	}
-
-	/** Mount the TUI, run each dialog-backed intent, and re-mount until the user closes it. */
+	/** One mount for the whole session: every action runs inside the component. */
 	async open(ctx: ExtensionContext): Promise<void> {
-		for (;;) {
-			const intent = await ctx.ui.custom<TuiIntent | undefined>((tui, theme, _keybindings, done) =>
-				this.createComponent(ctx, theme, tui, done),
-			);
-			if (!intent) return;
-			await this.handleIntent(ctx, intent);
-		}
+		await ctx.ui.custom<undefined>((tui, theme, _keybindings, done) => this.createComponent(ctx, theme, tui, done));
 	}
 
 	openDetail(providerId: string): void {
@@ -2532,20 +2786,8 @@ export class KeyGateTuiSession {
 		this.view.detailSelected = active >= 0 ? active : 0;
 	}
 
-	private async createPool(ctx: ExtensionContext, provider: string, poolKind: PoolKind): Promise<void> {
-		if (poolKind === "keys") {
-			const mode = await this.pickImportMode(ctx, `Add API keys to ${provider}`, [
-				OPTION_PASTE,
-				OPTION_FILE,
-				OPTION_SINGLE,
-			]);
-			if (mode === undefined) {
-				this.view.status = { tone: "info", text: "No keys added — pool not created." };
-				return;
-			}
-			if (await this.importKeys(ctx, provider, mode)) this.openDetail(provider);
-			return;
-		}
+	/** Start a new accounts pool from the credential /login is currently using. */
+	async createOAuthPool(ctx: ExtensionContext, provider: string): Promise<void> {
 		const result = await this.controller.captureOAuthAccount(ctx, provider);
 		if (!result.ok) {
 			this.view.status = {
@@ -2564,32 +2806,8 @@ export class KeyGateTuiSession {
 		this.openDetail(provider);
 	}
 
-	private async bulkAdd(ctx: ExtensionContext, provider: string): Promise<void> {
-		const mode = await this.pickImportMode(ctx, `Bulk add API keys to ${provider}`, [OPTION_PASTE, OPTION_FILE]);
-		if (mode === undefined) {
-			this.view.status = { tone: "info", text: "Bulk add cancelled — nothing changed." };
-			return;
-		}
-		if (await this.importKeys(ctx, provider, mode)) this.openDetail(provider);
-	}
-
-	private async pickImportMode(
-		ctx: ExtensionContext,
-		title: string,
-		options: string[],
-	): Promise<"paste" | "file" | "single" | undefined> {
-		const choice = await ctx.ui.select(title, options);
-		if (choice === OPTION_PASTE) return "paste";
-		if (choice === OPTION_FILE) return "file";
-		if (choice === OPTION_SINGLE) return "single";
-		return undefined;
-	}
-
-	private async importKeys(
-		ctx: ExtensionContext,
-		provider: string,
-		mode: "paste" | "file" | "single",
-	): Promise<boolean> {
+	/** Save what an import card collected; true when the pool gained keys. */
+	async importKeys(ctx: ExtensionContext, provider: string, mode: ImportMode, input: string): Promise<boolean> {
 		const pool = this.controller.findPool(ctx, provider)?.pool;
 		if (pool && pool.kind !== "keys") {
 			this.view.status = {
@@ -2602,28 +2820,20 @@ export class KeyGateTuiSession {
 
 		let parsed: BulkKeyParseResult | { error: string };
 		if (mode === "paste") {
-			const text = await ctx.ui.editor(`Paste API keys for ${provider} — one per line, optionally label=key`);
-			if (text === undefined) {
-				this.view.status = { tone: "info", text: "Bulk add cancelled — nothing changed." };
-				return false;
-			}
-			parsed = parseBulkKeys(text, existing);
+			parsed = parseBulkKeys(input, existing);
 		} else if (mode === "file") {
-			const path = await ctx.ui.input(`Import API keys into ${provider} from a .txt file`, "~/keys.txt");
-			if (path === undefined || path.trim() === "") {
+			if (input.trim() === "") {
 				this.view.status = { tone: "info", text: "Bulk add cancelled — nothing changed." };
 				return false;
 			}
-			parsed = loadBulkKeysFromFile(path, existing);
+			parsed = loadBulkKeysFromFile(input, existing);
 		} else {
-			const line = await ctx.ui.input(`Add an API key to ${provider}`, "key, or label=key");
-			if (line === undefined || line.trim() === "") {
+			if (input.trim() === "") {
 				this.view.status = { tone: "info", text: "No key added." };
 				return false;
 			}
-			parsed = parseBulkKeys(line, existing);
+			parsed = parseBulkKeys(input, existing);
 		}
-
 		if ("error" in parsed) {
 			this.view.status = { tone: "error", text: `Import failed: ${sanitizeErrorText(parsed.error)}` };
 			return false;
@@ -2659,15 +2869,8 @@ export class KeyGateTuiSession {
 		return true;
 	}
 
-	private async removeEntry(ctx: ExtensionContext, provider: string, entry: string): Promise<void> {
-		const confirmed = await ctx.ui.confirm(
-			`Remove "${entry}" from ${provider}?`,
-			"The entry is deleted from pi-keygate.json. You can re-add it later.",
-		);
-		if (!confirmed) {
-			this.view.status = { tone: "info", text: "Nothing removed." };
-			return;
-		}
+	/** Remove one entry; the in-shell confirmation card already agreed. */
+	async removeEntry(ctx: ExtensionContext, provider: string, entry: string): Promise<void> {
 		const result = await this.controller.removeEntry(ctx, provider, entry);
 		this.view.status = result.ok
 			? { tone: "success", text: `Removed ${entry} from ${provider}.` }
@@ -2690,20 +2893,44 @@ function printableChar(data: string): string | undefined {
 	return visibleWidth(data) === 1 ? data : undefined;
 }
 
+const PASTE_START = "\u001b[200~";
+const PASTE_END = "\u001b[201~";
+
+/** Pasted text as stored: CRLF and lone CR become newlines, tabs become spaces, other control bytes go. */
+function pasteText(raw: string): string {
+	return stripTerminalSequences(raw)
+		.replace(/\r\n?/g, "\n")
+		.replace(/\t/g, " ")
+		.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, "");
+}
+
+function firstLine(text: string): string {
+	return text.split("\n").find((line) => line.trim() !== "") ?? "";
+}
+
+/** Typed text: one printable character, or a plain chunk from a terminal without bracketed paste. */
+function typedText(data: string): string | undefined {
+	const char = printableChar(data);
+	if (char !== undefined) return char;
+	return /[\u0000-\u001f\u007f-\u009f]/.test(data) ? undefined : data;
+}
+
 export class KeyGateTuiComponent implements Component {
 	private pending: Promise<void> = Promise.resolve();
 	private readonly session: KeyGateTuiSession;
 	private readonly ctx: ExtensionContext;
 	private readonly theme: TuiTheme;
 	private readonly host: TuiHost | undefined;
-	private readonly done: (intent: TuiIntent | undefined) => void;
+	private readonly done: (result: undefined) => void;
+	/** Text of a bracketed paste still arriving across several inputs. */
+	private pasteTail: string | undefined;
 
 	constructor(
 		session: KeyGateTuiSession,
 		ctx: ExtensionContext,
 		theme: TuiTheme,
 		host: TuiHost | undefined,
-		done: (intent: TuiIntent | undefined) => void,
+		done: (result: undefined) => void,
 	) {
 		this.session = session;
 		this.ctx = ctx;
@@ -2738,6 +2965,11 @@ export class KeyGateTuiComponent implements Component {
 		const view = this.session.view;
 		if (matchesKey(data, "ctrl+c")) {
 			this.done(undefined);
+			return;
+		}
+		if (view.dialog !== undefined) {
+			this.handleDialogInput(data);
+			this.requestRender();
 			return;
 		}
 		if (view.editing) {
@@ -2855,10 +3087,10 @@ export class KeyGateTuiComponent implements Component {
 					if (!selected) this.setStatus("info", "No entries yet — press n to add one.");
 					else this.run(() => this.pinEntry(target, selected.name));
 				} else if (matchesKey(data, "n")) {
-					if (!pool || pool.kind === "keys") this.done({ kind: "add-key", provider: target });
+					if (!pool || pool.kind === "keys") this.openDialog({ kind: "single-key", provider: target, buffer: "" });
 					else this.run(() => this.captureOAuth(target));
 				} else if (matchesKey(data, "b")) {
-					if (!pool || pool.kind === "keys") this.done({ kind: "bulk-add", provider: target });
+					if (!pool || pool.kind === "keys") this.openDialog({ kind: "import-mode", provider: target, creating: false, selected: 0 });
 					else this.setStatus("warning", "Bulk add is for API-key pools — press n to capture an OAuth login.");
 				} else if (matchesKey(data, "r")) {
 					if (!selected) this.setStatus("info", "No entry selected.");
@@ -2869,7 +3101,7 @@ export class KeyGateTuiComponent implements Component {
 					else this.run(() => this.enableExhausted(target));
 				} else if (matchesKey(data, "d")) {
 					if (!selected) this.setStatus("info", "No entry selected.");
-					else this.done({ kind: "remove-entry", provider: target, entry: selected.name });
+					else this.openDialog({ kind: "confirm-remove", provider: target, entry: selected.name });
 				}
 				return;
 			}
@@ -2909,7 +3141,7 @@ export class KeyGateTuiComponent implements Component {
 				else if (this.isClose(data)) view.poolsMode = "list";
 				else if (matchesKey(data, "enter") || matchesKey(data, "space")) {
 					const kind = choice.kinds[clamp(view.kindSelected, 0, choice.kinds.length - 1)];
-					if (kind) this.done({ kind: "create-pool", provider: providerId, poolKind: kind });
+					if (kind) this.createPool(providerId, kind);
 				}
 				return;
 			}
@@ -2922,10 +3154,16 @@ export class KeyGateTuiComponent implements Component {
 		view.kindProvider = providerId;
 		view.kindSelected = Math.max(0, choice.kinds.indexOf(choice.defaultKind));
 		if (choice.kinds.length === 1) {
-			this.done({ kind: "create-pool", provider: providerId, poolKind: choice.defaultKind });
+			this.createPool(providerId, choice.defaultKind);
 			return;
 		}
 		view.poolsMode = "kind";
+	}
+
+	/** A chosen pool kind: keys open the import card, accounts capture the current login. */
+	private createPool(providerId: string, kind: PoolKind): void {
+		if (kind === "keys") this.openDialog({ kind: "import-mode", provider: providerId, creating: true, selected: 0 });
+		else this.run(() => this.session.createOAuthPool(this.ctx, providerId));
 	}
 
 	private async pinEntry(provider: string, entry: string): Promise<void> {
@@ -2960,6 +3198,125 @@ export class KeyGateTuiComponent implements Component {
 			return;
 		}
 		this.setStatus("success", name ? `Re-enabled ${name}.` : `Re-enabled ${result.cleared} exhausted entries.`);
+	}
+
+	// -- Dialogs --------------------------------------------------------------
+
+	private openDialog(dialog: TuiDialog): void {
+		this.pasteTail = undefined;
+		this.session.view.dialog = dialog;
+		this.session.view.status = undefined;
+	}
+
+	/**
+	 * Bracketed paste arrives wrapped in `\u001b[200~ … \u001b[201~`, sometimes split across
+	 * inputs: its text is inserted verbatim and must never be read as key presses.
+	 */
+	private handleDialogInput(data: string): void {
+		if (this.pasteTail !== undefined) {
+			const end = data.indexOf(PASTE_END);
+			const text = this.pasteTail + (end === -1 ? data : data.slice(0, end));
+			this.pasteTail = end === -1 ? text : undefined;
+			if (end === -1) return;
+			this.insertText(text);
+			const rest = data.slice(end + PASTE_END.length);
+			if (rest !== "") this.handleDialogInput(rest);
+			return;
+		}
+		const start = data.indexOf(PASTE_START);
+		if (start === -1) {
+			this.handleDialogKey(data);
+			return;
+		}
+		const before = data.slice(0, start);
+		const after = data.slice(start + PASTE_START.length);
+		const end = after.indexOf(PASTE_END);
+		if (before !== "") this.handleDialogKey(before);
+		if (end === -1) {
+			this.pasteTail = after;
+			return;
+		}
+		this.insertText(after.slice(0, end));
+		const rest = after.slice(end + PASTE_END.length);
+		if (rest !== "") this.handleDialogInput(rest);
+	}
+
+	private insertText(raw: string): void {
+		const dialog = this.session.view.dialog;
+		if (dialog === undefined || !("buffer" in dialog)) return;
+		const text = pasteText(raw);
+		dialog.buffer += dialog.kind === "bulk-paste" ? text : firstLine(text);
+	}
+
+	private handleDialogKey(data: string): void {
+		const view = this.session.view;
+		const dialog = view.dialog;
+		if (dialog === undefined) return;
+		if (matchesKey(data, "escape")) {
+			this.closeDialog(dialog);
+			return;
+		}
+		if (!("buffer" in dialog)) {
+			if (dialog.kind === "import-mode") {
+				this.moveImportMode(dialog, data);
+			} else if (matchesKey(data, "enter") || matchesKey(data, "y")) {
+				view.dialog = undefined;
+				this.run(() => this.session.removeEntry(this.ctx, dialog.provider, dialog.entry));
+			} else if (matchesKey(data, "n")) {
+				this.closeDialog(dialog);
+			}
+			return;
+		}
+		const text = typedText(data);
+		if (matchesKey(data, "enter")) {
+			if (dialog.kind === "bulk-paste") dialog.buffer += "\n";
+			else this.submitDialog(dialog);
+		} else if (dialog.kind === "bulk-paste" && (matchesKey(data, "ctrl+s") || matchesKey(data, "ctrl+d"))) {
+			this.submitDialog(dialog);
+		} else if (matchesKey(data, "backspace")) {
+			dialog.buffer = [...dialog.buffer].slice(0, -1).join("");
+		} else if (text !== undefined) {
+			dialog.buffer += dialog.kind === "bulk-paste" ? text : firstLine(text);
+		}
+	}
+
+	private moveImportMode(dialog: Extract<TuiDialog, { kind: "import-mode" }>, data: string): void {
+		const modes = importModes(dialog.creating);
+		if (matchesKey(data, "up")) dialog.selected = wrap(dialog.selected - 1, modes.length);
+		else if (matchesKey(data, "down")) dialog.selected = wrap(dialog.selected + 1, modes.length);
+		else if (matchesKey(data, "home")) dialog.selected = 0;
+		else if (matchesKey(data, "end")) dialog.selected = Math.max(0, modes.length - 1);
+		else if (matchesKey(data, "enter") || matchesKey(data, "space")) {
+			const mode = modes[clamp(dialog.selected, 0, Math.max(0, modes.length - 1))];
+			if (mode === undefined) return;
+			const kind = mode === "paste" ? "bulk-paste" : mode === "file" ? "import-file" : "single-key";
+			this.openDialog({ kind, provider: dialog.provider, buffer: "", back: { ...dialog } });
+		}
+	}
+
+	private closeDialog(dialog: TuiDialog): void {
+		const view = this.session.view;
+		if ("back" in dialog && dialog.back !== undefined) {
+			view.dialog = dialog.back;
+			return;
+		}
+		view.dialog = undefined;
+		if (dialog.kind === "import-mode") {
+			this.setStatus("info", dialog.creating ? "No keys added — pool not created." : "Bulk add cancelled — nothing changed.");
+		} else if (dialog.kind === "single-key") {
+			this.setStatus("info", "No key added.");
+		} else if (dialog.kind === "confirm-remove") {
+			this.setStatus("info", "Nothing removed.");
+		}
+	}
+
+	private submitDialog(dialog: Extract<TuiDialog, { kind: "bulk-paste" | "import-file" | "single-key" }>): void {
+		const mode: ImportMode = dialog.kind === "bulk-paste" ? "paste" : dialog.kind === "import-file" ? "file" : "single";
+		const { provider, buffer } = dialog;
+		this.session.view.dialog = undefined;
+		this.run(async () => {
+			if (await this.session.importKeys(this.ctx, provider, mode, buffer)) this.session.openDetail(provider);
+		});
 	}
 
 	// -- Triggers -------------------------------------------------------------

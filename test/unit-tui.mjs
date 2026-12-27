@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // unit-tui.mjs — tabbed /keygate TUI: pool filtering, tab/trigger cycling, masked
-// rendering at narrow widths, and bulk-import flows with zero secret leakage.
+// rendering at narrow widths, in-shell import and removal cards, card descriptions and
+// adaptive spacing — with zero secret leakage.
 // Run: node test/unit-tui.mjs
 
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -273,7 +274,7 @@ function createController() {
 	};
 }
 
-function createCtx(answers = {}) {
+function createCtx() {
 	const dialogs = { select: [], confirm: [], input: [], editor: [] };
 	const providerAuth = {
 		openai: { apiKey: true, oauth: true },
@@ -292,26 +293,31 @@ function createCtx(answers = {}) {
 			},
 		},
 		ui: {
+			// Every built-in popup records its call: the TUI must never open one.
 			select: async (title, options) => {
 				dialogs.select.push({ title, options });
-				return answers.select ? answers.select(title, options) : options[0];
+				return undefined;
 			},
 			confirm: async (title, message) => {
 				dialogs.confirm.push({ title, message });
-				return answers.confirm ? answers.confirm(title, message) : true;
+				return false;
 			},
 			input: async (title, placeholder) => {
 				dialogs.input.push({ title, placeholder });
-				return answers.input ? answers.input(title, placeholder) : undefined;
+				return undefined;
 			},
 			editor: async (title, prefill) => {
 				dialogs.editor.push({ title, prefill });
-				return answers.editor ? answers.editor(title, prefill) : undefined;
+				return undefined;
 			},
 			notify: () => {},
 		},
 	};
 }
+
+/** How many built-in Pi popups a context was asked to open. */
+const popups = (ctx) =>
+	ctx.dialogs.select.length + ctx.dialogs.confirm.length + ctx.dialogs.input.length + ctx.dialogs.editor.length;
 
 function mount(session, ctx, rows = 40) {
 	const intents = [];
@@ -325,6 +331,12 @@ function mount(session, ctx, rows = 40) {
 	);
 	return { component, intents };
 }
+
+/** One bracketed-paste chunk, exactly as pi hands pasted text to a component. */
+const pasted = (value) => `\u001b[200~${value}\u001b[201~`;
+const typed = (component, value) => {
+	for (const ch of value) component.handleInput(ch);
+};
 
 const text = (lines) => lines.join("\n");
 const ids = (items) => items.map((item) => item.providerId);
@@ -601,10 +613,16 @@ try {
 
 	{
 		const session = new KeyGateTuiSession(controller);
-		const paste = `# spare keys\r\n${KEY_ONE}\r\n\r\nteam-b=sk-paste-2222\r\nshort\r\n`;
-		const ctx = createCtx({ editor: () => paste, select: () => "Paste multiple keys" });
-		session.refresh(ctx);
-		await session.handleIntent(ctx, { kind: "bulk-add", provider: "fireworks" });
+		const ctx = createCtx();
+		const { component } = mount(session, ctx);
+		component.handleInput("\r"); // open the fireworks pool
+		component.handleInput("b"); // bulk add → import-mode card
+		component.handleInput("\r"); // Paste multiple keys
+		const chunk = `# spare keys\r\n${KEY_ONE}\r\n\r\nteam-b=sk-paste-2222\r\nshort\r\n`;
+		component.handleInput(pasted(chunk));
+		const preview = render(session);
+		component.handleInput("\u0013"); // Ctrl+S imports
+		await component.flush();
 
 		const status = session.view.status;
 		const rendered = render(session);
@@ -619,17 +637,34 @@ try {
 		);
 		check(
 			"bulk paste feedback never echoes a raw key",
-			!leaked(status?.text ?? "") && !leaked(rendered) && !leaked(JSON.stringify(ctx.dialogs)),
+			!leaked(status?.text ?? "") && !leaked(rendered) && !leaked(preview),
+		);
+		check(
+			"the paste and the import never leave the shell",
+			session.view.dialog === undefined && popups(ctx) === 0,
+			`${JSON.stringify(session.view.dialog)} | ${popups(ctx)} popups`,
 		);
 	}
 
 	{
 		const session = new KeyGateTuiSession(controller);
+		const { component } = mount(session, createCtx());
 		const file = join(root, "keys.txt");
 		writeFileSync(file, `sk-file-0001\r\n${KEY_TWO}\r\nbad\r\n`, "utf8");
-		const ctx = createCtx({ select: () => "Import from .txt file", input: () => file });
-		session.refresh(ctx);
-		await session.handleIntent(ctx, { kind: "bulk-add", provider: "fireworks" });
+		component.handleInput("\r");
+		component.handleInput("b");
+		component.handleInput("\u001b[B");
+		component.handleInput("\r");
+		const placeholder = render(session);
+		typed(component, file);
+		const typedPath = render(session);
+		check(
+			"the .txt card shows its placeholder, then the typed path",
+			placeholder.includes("~/keys.txt") && typedPath.includes(file) && session.view.dialog?.kind === "import-file",
+			typedPath,
+		);
+		component.handleInput("\r");
+		await component.flush();
 		check(
 			"bulk .txt import adds valid keys and counts duplicate + invalid lines",
 			JSON.stringify(controller.calls.addKeysBulk.at(-1)?.[1]) === JSON.stringify([{ name: "key-5", value: "sk-file-0001" }]) &&
@@ -637,14 +672,19 @@ try {
 			`${JSON.stringify(controller.calls.addKeysBulk.at(-1))} | ${session.view.status?.text}`,
 		);
 
-		const missing = createCtx({ select: () => "Import from .txt file", input: () => join(root, "nope.txt") });
 		const before = controller.calls.addKeysBulk.length;
-		await session.handleIntent(missing, { kind: "bulk-add", provider: "fireworks" });
+		component.handleInput("b");
+		component.handleInput("\u001b[B");
+		component.handleInput("\r");
+		typed(component, join(root, "nope.txt"));
+		component.handleInput("\r");
+		await component.flush();
 		check(
 			"missing .txt file reports a sanitized error and adds nothing",
 			session.view.status?.tone === "error" &&
 				/cannot read/.test(session.view.status.text) &&
-				controller.calls.addKeysBulk.length === before,
+				controller.calls.addKeysBulk.length === before &&
+				session.view.dialog === undefined,
 			session.view.status?.text,
 		);
 	}
@@ -661,9 +701,13 @@ try {
 			};
 		};
 		const session = new KeyGateTuiSession(local);
-		const ctx = createCtx({ editor: () => "newlabel=sk-new-0001\n" });
-		session.refresh(ctx);
-		await session.handleIntent(ctx, { kind: "bulk-add", provider: "fireworks" });
+		const { component } = mount(session, createCtx());
+		component.handleInput("\r");
+		component.handleInput("b");
+		component.handleInput("\r");
+		component.handleInput(pasted("newlabel=sk-new-0001\n"));
+		component.handleInput("\u0004"); // Ctrl+D imports too
+		await component.flush();
 		check(
 			"#11 bulk import reports authoritative zero saved and skipped collisions instead of success",
 			local.calls.addKeysBulk.length === 1 &&
@@ -694,18 +738,120 @@ try {
 			"#12 provider leases row shows inherited global value and updates when global changes",
 			inheritRow?.value === "Inherit (ON)" &&
 				inheritRow?.tone === "dim" &&
-				inheritRow?.hint === "Use global setting" &&
+				inheritRow?.hint === "Isolate keys across windows" &&
 				offRow?.value === "Inherit (OFF)",
 			JSON.stringify({ inheritRow, offRow }),
+		);
+	}
+
+	// ------------------------------------------------------------------------
+	// 10. Descriptions on both cards: label · description · value, one grid
+	// ------------------------------------------------------------------------
+	{
+		const local = createController();
+		local.config.providers[0].triggers = { quota: true };
+		const session = new KeyGateTuiSession(local);
+		session.refresh(createCtx());
+
+		/** Card rows of a form frame with the column each description and value lands in. */
+		const columns = (view, width, height = 40) => {
+			const rows = [];
+			for (const line of renderTui(session.snapshot, view, { width, height, theme: plainTheme })) {
+				const bare = stripTerminalSequences(line);
+				const inner = /^│ {2}│ {2}[▸ ] /.exec(bare);
+				if (!inner) continue;
+				const content = bare.slice(inner[0].length).replace(/\s*│ {2}│$/, "");
+				const parts = /^(\S.*?) {2,}(.*?) {2,}(\S.*?)\s*$/.exec(content);
+				if (!parts) continue;
+				rows.push({
+					label: parts[1],
+					hint: parts[2],
+					value: parts[3],
+					hintColumn: content.indexOf(parts[2]),
+					valueEnd: content.trimEnd().length,
+				});
+			}
+			return rows;
+		};
+
+		const settingsHints = (quota) => [
+			["Max retries", "Retries per request"],
+			["Cooldown", "Bench a failed key"],
+			["Overload cooldown", "Provider-wide backoff"],
+			["Notifications", "Every rotation"],
+			["Multi-window leases", "Isolate keys across windows"],
+			["Strategy", "First key until it fails"],
+			["Leases", "Isolate keys across windows"],
+			["Takeover OAuth", "Keys override saved OAuth"],
+			["Quota footer", quota],
+		];
+		const settingsView = (overrides = {}) => ({ ...session.view, tab: "settings", ...overrides });
+		const triggersView = (overrides = {}) => ({ ...session.view, tab: "triggers", ...overrides });
+		const pairs = (rows) => JSON.stringify(rows.map((row) => [row.label, row.hint]));
+
+		for (const [pool, quota] of [
+			[0, "Add quota block to enable"],
+			[1, "Show usage bar below"],
+		]) {
+			const view = settingsView({ settingsProvider: pool });
+			const rows = columns(view, 100);
+			check(
+				`settings pool ${pool}: every global and per-provider row explains itself in plain English`,
+				pairs(rows) === JSON.stringify(settingsHints(quota)),
+				pairs(rows),
+			);
+			for (const width of [84, 88, 100]) {
+				const grid = columns(view, width);
+				check(
+					`settings pool ${pool}: label, description and value share one untruncated column grid at ${width} cols`,
+					grid.length === 9 &&
+						pairs(grid) === JSON.stringify(settingsHints(quota)) &&
+						grid.every((row) => row.hintColumn === grid[0].hintColumn && row.valueEnd === grid[0].valueEnd),
+					JSON.stringify(grid.map((row) => [row.hintColumn, row.valueEnd])),
+				);
+			}
+		}
+
+		const triggerRowsSeen = columns(triggersView(), 100);
+		check(
+			"triggers: global defaults and per-provider overrides both carry their description",
+			pairs(triggerRowsSeen) ===
+				JSON.stringify([
+					["Credit / quota exhausted", "Out of credits"],
+					["Rate limit (429)", "Too many requests"],
+					["Auth error (401 / 403)", "Invalid or revoked access"],
+					["OAuth refresh failed", "Login cannot refresh"],
+					["Credit / quota exhausted", "Out of credits"],
+					["Rate limit (429)", "Too many requests"],
+					["Auth error (401 / 403)", "Invalid or revoked access"],
+					["OAuth refresh failed", "Login cannot refresh"],
+				]),
+			pairs(triggerRowsSeen),
+		);
+
+		const overrideSettings = columns(settingsView({ settingsSelected: 6 }), 100).find((row) => row.label === "Leases");
+		const overrideTrigger = columns(triggersView({ triggersSelected: 4 }), 100)[4];
+		check(
+			"a selected override row keeps its description instead of a pool name",
+			overrideSettings?.hint === "Isolate keys across windows" &&
+				overrideSettings.value === "[ON]" &&
+				overrideTrigger?.hint === "Out of credits",
+			JSON.stringify({ overrideSettings, overrideTrigger }),
 		);
 	}
 
 	{
 		const local = createController();
 		const session = new KeyGateTuiSession(local);
-		const ctx = createCtx({ editor: () => `${KEY_ONE}\nsk-two-0002\nsk-two-0002\ntiny\n` });
-		session.refresh(ctx);
-		await session.handleIntent(ctx, { kind: "create-pool", provider: "groq", poolKind: "keys" });
+		const { component } = mount(session, createCtx());
+		component.handleInput("a");
+		typed(component, "groq");
+		component.handleInput("\r"); // kind chooser
+		component.handleInput("\r"); // API keys pool
+		component.handleInput("\r"); // Paste multiple keys
+		component.handleInput(pasted(`${KEY_ONE}\nsk-two-0002\nsk-two-0002\ntiny\n`));
+		component.handleInput("\u0013");
+		await component.flush();
 		check(
 			"creating a keys pool from bulk paste writes the new pool and summarizes",
 			local.calls.addKeysBulk.length === 1 &&
@@ -717,17 +863,28 @@ try {
 			`${JSON.stringify(local.calls.addKeysBulk)} | ${session.view.status?.text}`,
 		);
 
-		const cancelled = createCtx({ select: () => undefined });
 		const before = local.calls.addKeysBulk.length;
-		await session.handleIntent(cancelled, { kind: "create-pool", provider: "river", poolKind: "keys" });
+		component.handleInput("\u001b"); // back to the pool list
+		component.handleInput("a");
+		typed(component, "river");
+		component.handleInput("\r"); // keys-only provider: straight to the import card
+		const riverCard = session.view.dialog;
+		component.handleInput("\u001b"); // close the import card
+		component.handleInput("\u001b"); // leave the provider picker
 		check(
-			"cancelling the bulk step creates no pool and says so",
-			local.calls.addKeysBulk.length === before && session.view.status?.tone !== "success",
-			session.view.status?.text,
+			"cancelling the import card creates no pool and says so",
+			riverCard?.kind === "import-mode" &&
+				riverCard.creating === true &&
+				local.calls.addKeysBulk.length === before &&
+				session.view.dialog === undefined &&
+				session.view.status?.tone === "info",
+			`${JSON.stringify(riverCard)} | ${session.view.status?.text}`,
 		);
 
-		const oauthCtx = createCtx();
-		await session.handleIntent(oauthCtx, { kind: "create-pool", provider: "anthropic", poolKind: "oauth" });
+		component.handleInput("a");
+		typed(component, "anthropic");
+		component.handleInput("\r");
+		await component.flush();
 		check(
 			"creating an accounts pool captures the current /login credential",
 			JSON.stringify(local.calls.captureOAuthAccount) === JSON.stringify([["anthropic", undefined]]) &&
@@ -754,11 +911,11 @@ try {
 				addText.includes("groq") &&
 				addText.includes("river") &&
 				!addText.includes("fireworks") &&
-				addText.includes("openai-codex") &&
+				addText.includes("openai-codex"),
 			addText,
 		);
 
-		for (const ch of "riv") component.handleInput(ch);
+		typed(component, "riv");
 		const filtered = render(session);
 		check(
 			"typing filters the picker and offers a custom provider id",
@@ -767,32 +924,34 @@ try {
 		);
 
 		component.handleInput("\r");
+		const riverCard = session.view.dialog;
 		check(
 			"river defaults to an API-key pool without a kind prompt",
-			JSON.stringify(intents.at(-1)) === JSON.stringify({ kind: "create-pool", provider: "river", poolKind: "keys" }),
-			JSON.stringify(intents.at(-1)),
+			JSON.stringify(riverCard) === JSON.stringify({ kind: "import-mode", provider: "river", creating: true, selected: 0 }),
+			JSON.stringify(riverCard),
 		);
 
-		component.handleInput("\u001b");
+		component.handleInput("\u001b"); // close the import card
+		component.handleInput("\u001b"); // leave the provider picker
 		component.handleInput("a");
-		for (const ch of "groq") component.handleInput(ch);
+		typed(component, "groq");
 		component.handleInput("\r");
 		const kindMode = session.view.poolsMode === "kind";
 		component.handleInput("\r");
-		const keysIntent = intents.at(-1);
+		const keysCard = session.view.dialog;
 		component.handleInput("\u001b");
-		component.handleInput("a");
-		for (const ch of "groq") component.handleInput(ch);
-		component.handleInput("\r");
+		const backToKind = session.view.poolsMode === "kind" && session.view.dialog === undefined;
 		component.handleInput("\u001b[B");
 		component.handleInput("\r");
-		const oauthIntent = intents.at(-1);
+		await component.flush();
 		check(
 			"dual-auth providers prompt for keys vs accounts (keys preselected)",
 			kindMode &&
-				JSON.stringify(keysIntent) === JSON.stringify({ kind: "create-pool", provider: "groq", poolKind: "keys" }) &&
-				JSON.stringify(oauthIntent) === JSON.stringify({ kind: "create-pool", provider: "groq", poolKind: "oauth" }),
-			`${JSON.stringify(keysIntent)} | ${JSON.stringify(oauthIntent)}`,
+				keysCard?.kind === "import-mode" &&
+				keysCard.provider === "groq" &&
+				backToKind &&
+				JSON.stringify(local.calls.captureOAuthAccount) === JSON.stringify([["groq", undefined]]),
+			`${JSON.stringify(keysCard)} | ${JSON.stringify(local.calls.captureOAuthAccount)}`,
 		);
 
 		component.handleInput("\u001b");
@@ -822,21 +981,32 @@ try {
 		);
 
 		component.handleInput("d");
+		const confirmCard = session.view.dialog;
+		const confirmText = render(session);
 		check(
-			"[d] hands removal to a confirm dialog instead of deleting silently",
-			JSON.stringify(intents.at(-1)) === JSON.stringify({ kind: "remove-entry", provider: "fireworks", entry: "key-3" }),
-			JSON.stringify(intents.at(-1)),
+			"[d] asks for confirmation in-shell instead of deleting silently",
+			JSON.stringify(confirmCard) === JSON.stringify({ kind: "confirm-remove", provider: "fireworks", entry: "key-3" }) &&
+				local.calls.removeEntry.length === 0 &&
+				confirmText.includes("key-3") &&
+				confirmText.includes("fireworks") &&
+				confirmText.includes("[Enter] Confirm") &&
+				confirmText.includes("[y] Confirm") &&
+				confirmText.includes("[Esc] Cancel"),
+			confirmText,
 		);
 
-		const declinedCtx = createCtx({ confirm: () => false });
-		await session.handleIntent(declinedCtx, { kind: "remove-entry", provider: "fireworks", entry: "key-2" });
-		const confirmedCtx = createCtx({ confirm: () => true });
-		await session.handleIntent(confirmedCtx, { kind: "remove-entry", provider: "fireworks", entry: "key-3" });
+		component.handleInput("\u001b");
+		const declined = local.calls.removeEntry.length === 0 && session.view.dialog === undefined && session.view.status?.tone === "info";
+		component.handleInput("d");
+		component.handleInput("y");
+		await component.flush();
 		check(
 			"declining removal deletes nothing; confirming removes the entry",
-			JSON.stringify(local.calls.removeEntry) === JSON.stringify([["fireworks", "key-3"]]) &&
+			declined &&
+				JSON.stringify(local.calls.removeEntry) === JSON.stringify([["fireworks", "key-3"]]) &&
 				session.view.status?.tone === "success" &&
-				/removed/i.test(session.view.status.text),
+				/removed/i.test(session.view.status.text) &&
+				popups(ctx) === 0,
 			`${JSON.stringify(local.calls.removeEntry)} | ${session.view.status?.text}`,
 		);
 
@@ -948,30 +1118,37 @@ try {
 
 	{
 		const local = createController();
-		const ctx = createCtx({ select: () => "Paste multiple keys", editor: () => "sk-loop-0001\n" });
+		const ctx = createCtx();
 		const mounts = [];
 		ctx.ui.custom = (factory) =>
 			new Promise((resolve) => {
-				const component = factory({ requestRender() {}, terminal: { rows: 30 } }, plainTheme, {}, resolve);
+				const component = factory({ requestRender() {}, terminal: { rows: 30 } }, plainTheme, {}, (result) => resolve(result));
 				mounts.push({ component, resolve });
 			});
 		const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 		const opened = openKeyGateTui(ctx, local);
 		await tick();
 		const mountedOnce = mounts.length === 1;
-		mounts[0].resolve({ kind: "bulk-add", provider: "fireworks" });
-		await tick();
-		await tick();
-		const remounted = mounts.length === 2 && local.calls.addKeysBulk.length === 1;
-		mounts[1].resolve(undefined);
+		const component = mounts[0].component;
+		component.handleInput("\r"); // open the fireworks pool
+		component.handleInput("b");
+		component.handleInput("\r");
+		component.handleInput(pasted("sk-loop-0001\n"));
+		component.handleInput("\u0013");
+		await component.flush();
+		component.handleInput("d");
+		component.handleInput("\r");
+		await component.flush();
+		const actedInShell = local.calls.addKeysBulk.length === 1 && local.calls.removeEntry.length === 1;
+		const stillMounted = mounts.length === 1;
+		component.handleInput("q");
 		await opened;
 		check(
-			"openKeyGateTui mounts, runs a dialog-backed intent, and re-mounts until closed",
-			mountedOnce && remounted && mounts.length === 2,
-			`${mounts.length} mounts, ${local.calls.addKeysBulk.length} bulk calls`,
+			"openKeyGateTui mounts once and runs import and removal without remounting or a Pi popup",
+			mountedOnce && actedInShell && stillMounted && mounts.length === 1 && popups(ctx) === 0,
+			`${mounts.length} mounts, ${local.calls.addKeysBulk.length} bulk calls, ${local.calls.removeEntry.length} removals, ${popups(ctx)} popups`,
 		);
 	}
-
 	// ------------------------------------------------------------------------
 	// 9. Frame geometry: exact cell widths, aligned rails, height budget
 	// ------------------------------------------------------------------------
@@ -986,6 +1163,37 @@ try {
 			{ tab: "pools", poolsMode: "kind", kindProvider: "groq" },
 			{ tab: "triggers", triggersSelected: 5 },
 			{ tab: "settings", settingsSelected: 1, editing: { rowId: "global.cooldownMs", buffer: "90" } },
+
+			{
+				tab: "pools",
+				poolsMode: "detail",
+				detailProvider: "fireworks",
+				dialog: { kind: "import-mode", provider: "fireworks", creating: true, selected: 1 },
+			},
+			{
+				tab: "pools",
+				poolsMode: "detail",
+				detailProvider: "fireworks",
+				dialog: { kind: "bulk-paste", provider: "fireworks", buffer: "sk-live-AAAA1111\nteam-b=sk-live-BBBB2222" },
+			},
+			{
+				tab: "pools",
+				poolsMode: "detail",
+				detailProvider: "fireworks",
+				dialog: { kind: "import-file", provider: "fireworks", buffer: "~/keys.txt" },
+			},
+			{
+				tab: "pools",
+				poolsMode: "detail",
+				detailProvider: "fireworks",
+				dialog: { kind: "single-key", provider: "fireworks", buffer: "team-c=sk-live-CCCC3333" },
+			},
+			{
+				tab: "pools",
+				poolsMode: "detail",
+				detailProvider: "fireworks",
+				dialog: { kind: "confirm-remove", provider: "fireworks", entry: "key-3" },
+			},
 		];
 		const snapshots = [
 			session.snapshot,
@@ -1054,6 +1262,340 @@ try {
 			`${heightProblems} frames`,
 		);
 		check("plain-theme frames never carry terminal escapes", escapeLeaks === 0, `${escapeLeaks} leaks`);
+	}
+
+	// ------------------------------------------------------------------------
+	// 11. In-shell dialogs: one rounded shell, masked input, exact keycaps
+	// ------------------------------------------------------------------------
+	{
+		const local = createController();
+		const session = new KeyGateTuiSession(local);
+		session.refresh(createCtx());
+		const detail = { tab: "pools", poolsMode: "detail", detailProvider: "fireworks" };
+		const dialogs = {
+			"import-mode": { ...detail, dialog: { kind: "import-mode", provider: "fireworks", creating: true, selected: 0 } },
+			"bulk-paste": {
+				...detail,
+				dialog: { kind: "bulk-paste", provider: "fireworks", buffer: `# spare keys\n# ${KEY_ONE}\n${KEY_ONE}\nteam-b=${KEY_TWO}\nshort\n` },
+			},
+			"import-file": { ...detail, dialog: { kind: "import-file", provider: "fireworks", buffer: "~/keys.txt" } },
+			"single-key": { ...detail, dialog: { kind: "single-key", provider: "fireworks", buffer: `team-c=${KEY_THREE}` } },
+			"confirm-remove": { ...detail, dialog: { kind: "confirm-remove", provider: "fireworks", entry: "key-3" } },
+		};
+		const frame = (view, width = 100, height = 40, theme = plainTheme) =>
+			renderTui(session.snapshot, { ...session.view, ...view }, { width, height, theme });
+		const LEGENDS = {
+			"import-mode": ["[↑↓] Move", "[Enter] Choose", "[Esc] Cancel"],
+			"bulk-paste": ["[Enter] New line", "[Ctrl+S] Import", "[Esc] Cancel"],
+			"import-file": ["[Enter] Import", "[Esc] Cancel"],
+			"single-key": ["[Enter] Add", "[Esc] Cancel"],
+			"confirm-remove": ["[Enter] Confirm", "[y] Confirm", "[Esc] Cancel"],
+		};
+
+		let widthProblems = 0;
+		let railProblems = 0;
+		let heightProblems = 0;
+		let cardProblems = 0;
+		let secretLeaks = 0;
+		let frames = 0;
+		for (const shape of Object.values(dialogs)) {
+			for (const theme of [plainTheme, ansiTheme]) {
+				for (const width of [60, 80, 84, 88, 100]) {
+					for (const height of [12, 23, 40]) {
+						const lines = frame(shape, width, height, theme);
+						frames += 1;
+						const pad = width >= 76 ? 2 : 1;
+						const cell = (line, column) => sliceByColumn(stripTerminalSequences(line), column, 1, true);
+						if (lines.length > height) heightProblems += 1;
+						if (cell(lines[0] ?? "", 0) !== "╭" || cell(lines[lines.length - 1] ?? "", 0) !== "╰") heightProblems += 1;
+						let tops = 0;
+						let bottoms = 0;
+						for (const line of lines) {
+							if (visibleWidth(line) !== width) widthProblems += 1;
+							const close = cell(line, width - 1);
+							if (close !== "│" && close !== "╮" && close !== "╯") railProblems += 1;
+							if (cell(line, 1 + pad) === "╭") tops += 1;
+							if (cell(line, 1 + pad) === "╰") bottoms += 1;
+							if (leaked(line)) secretLeaks += 1;
+						}
+						if (tops !== 1 || bottoms !== 1) cardProblems += 1;
+					}
+				}
+			}
+		}
+		check(
+			"every dialog frame is exactly the terminal width in the shared rounded shell",
+			widthProblems === 0 && railProblems === 0,
+			`${widthProblems} bad widths, ${railProblems} broken rails in ${frames} frames`,
+		);
+		check(
+			"every dialog stays a complete rounded card inside the height budget (60/80/84/88/100 × 12/23/40, plain + ANSI)",
+			cardProblems === 0 && heightProblems === 0,
+			`${cardProblems} card problems, ${heightProblems} height problems`,
+		);
+		check("no dialog frame shows a raw key, even one pasted inside a comment", secretLeaks === 0, `${secretLeaks} leaking lines`);
+
+		const footers = Object.fromEntries(
+			Object.entries(dialogs).map(([kind, shape]) => [kind, stripTerminalSequences(frame(shape).at(-2) ?? "")]),
+		);
+		const missingKeycaps = Object.entries(LEGENDS).flatMap(([kind, chips]) =>
+			chips.filter((chip) => !footers[kind].includes(chip)).map((chip) => `${kind}: ${chip}`),
+		);
+		check("each dialog footer shows its exact keycaps", missingKeycaps.length === 0, JSON.stringify(footers));
+
+		const pasteFrame = text(frame(dialogs["bulk-paste"]));
+		const singleFrame = text(frame(dialogs["single-key"]));
+		const menuFrame = text(frame(dialogs["import-mode"]));
+		check(
+			"pasted lines preview as label=••••last4, while comments and short lines become bullets",
+			pasteFrame.includes("••••1111") &&
+				pasteFrame.includes("team-b=••••2222") &&
+				pasteFrame.includes("# comment") &&
+				!pasteFrame.includes("short") &&
+				singleFrame.includes("team-c=••••3333") &&
+				!leaked(pasteFrame) &&
+				!leaked(singleFrame),
+			pasteFrame,
+		);
+		check(
+			"the import menu, file prompt and confirmation name what they act on",
+			menuFrame.includes("Paste multiple keys") &&
+				menuFrame.includes("Import from .txt file") &&
+				menuFrame.includes("Add a single key") &&
+				text(frame(dialogs["import-file"])).includes("~/keys.txt") &&
+				text(frame(dialogs["confirm-remove"])).includes("key-3") &&
+				text(frame(dialogs["confirm-remove"])).includes("fireworks"),
+			menuFrame,
+		);
+
+		/** A mounted session with the fireworks pool open, exactly as Enter on the pool list leaves it. */
+		const opened = (controller) => {
+			const live = new KeyGateTuiSession(controller);
+			const mounted = mount(live, createCtx());
+			mounted.component.handleInput("\r");
+			return { session: live, ...mounted };
+		};
+		const liveFrame = (live) => text(renderTui(live.snapshot, live.view, { width: 100, height: 40, theme: plainTheme }));
+		const bufferOf = (live) => (live.view.dialog !== undefined && "buffer" in live.view.dialog ? live.view.dialog.buffer : undefined);
+
+		{
+			const ctl = createController();
+			const { session: live, component } = opened(ctl);
+			component.handleInput("b");
+			const bulkMenu = liveFrame(live);
+			component.handleInput("\u001b[B");
+			const second = live.view.dialog?.kind === "import-mode" ? live.view.dialog.selected : -1;
+			component.handleInput("\u001b[B");
+			const wrapped = live.view.dialog?.kind === "import-mode" ? live.view.dialog.selected : -1;
+			component.handleInput("\u001b[B");
+			component.handleInput("\r");
+			const fileOpen = live.view.dialog?.kind === "import-file";
+			component.handleInput("\u001b");
+			const backToMenu = live.view.dialog?.kind === "import-mode";
+			component.handleInput("\u001b");
+			check(
+				"the import menu moves, wraps, opens its choice and cancels back to the pool",
+				bulkMenu.includes("Paste multiple keys") &&
+					bulkMenu.includes("Import from .txt file") &&
+					!bulkMenu.includes("Add a single key") &&
+					second === 1 &&
+					wrapped === 0 &&
+					fileOpen &&
+					backToMenu &&
+					live.view.dialog === undefined &&
+					live.view.status?.tone === "info" &&
+					ctl.calls.addKeysBulk.length === 0,
+				`${second}/${wrapped} ${JSON.stringify(live.view.dialog)}`,
+			);
+		}
+
+		{
+			const ctl = createController();
+			const { session: live, component } = opened(ctl);
+			component.handleInput("b");
+			component.handleInput("\r");
+			typed(component, "sk-typed-0001");
+			component.handleInput("\r");
+			component.handleInput(pasted("team-b=sk-paste-0002\r\n# note\r\n"));
+			component.handleInput("\u007f"); // backspace removes the pasted line break
+			const buffer = bufferOf(live);
+			const whileEditing = liveFrame(live);
+			component.handleInput("\u001b");
+			const backToMenu = live.view.dialog?.kind === "import-mode";
+			component.handleInput("\r");
+			const reopened = live.view.dialog?.kind === "bulk-paste" && bufferOf(live) === "";
+			component.handleInput(pasted("sk-typed-0001\nteam-b=sk-paste-0002\n# note"));
+			component.handleInput("\u0013");
+			await component.flush();
+			component.handleInput("b");
+			component.handleInput("\r");
+			component.handleInput(pasted("sk-second-0003"));
+			component.handleInput("\u0004");
+			await component.flush();
+			check(
+				"the paste card edits lines, imports with Ctrl+S and Ctrl+D, and never shows a raw key",
+				buffer === "sk-typed-0001\nteam-b=sk-paste-0002\n# note" &&
+					backToMenu &&
+					reopened &&
+					JSON.stringify(ctl.calls.addKeysBulk) ===
+						JSON.stringify([
+							["fireworks", [{ name: "key-5", value: "sk-typed-0001" }, { name: "team-b", value: "sk-paste-0002" }]],
+							["fireworks", [{ name: "key-6", value: "sk-second-0003" }]],
+						]) &&
+					!leaked(whileEditing) &&
+					live.view.dialog === undefined &&
+					live.view.status?.tone === "success",
+				`${JSON.stringify(buffer)} | ${JSON.stringify(ctl.calls.addKeysBulk)} | ${live.view.status?.text}`,
+			);
+		}
+
+		{
+			const ctl = createController();
+			const { session: live, component } = opened(ctl);
+			component.handleInput("n");
+			let exposed = false;
+			for (const ch of `label-1=${KEY_FOUR}`) {
+				component.handleInput(ch);
+				const shown = liveFrame(live);
+				if (leaked(shown) || shown.includes("sk-l")) exposed = true;
+			}
+			const masked = liveFrame(live).includes("label-1=••••4444");
+			component.handleInput("\u001b");
+			const cancelled = live.view.dialog === undefined && ctl.calls.addKeysBulk.length === 0 && live.view.status?.text === "No key added.";
+			component.handleInput("n");
+			component.handleInput("\r");
+			await component.flush();
+			const empty = live.view.dialog === undefined && ctl.calls.addKeysBulk.length === 0 && live.view.status?.text === "No key added.";
+			component.handleInput("n");
+			component.handleInput(pasted("solo=sk-single-0009\nignored-second-line"));
+			component.handleInput("\r");
+			await component.flush();
+			check(
+				"the single-key card masks every keystroke, cancels, and adds one key with Enter",
+				!exposed &&
+					masked &&
+					cancelled &&
+					empty &&
+					JSON.stringify(ctl.calls.addKeysBulk) === JSON.stringify([["fireworks", [{ name: "solo", value: "sk-single-0009" }]]]) &&
+					live.view.status?.tone === "success",
+				`${JSON.stringify(ctl.calls.addKeysBulk)} | ${live.view.status?.text}`,
+			);
+		}
+
+		{
+			const ctl = createController();
+			const { session: live, component, intents } = opened(ctl);
+			component.handleInput("b");
+			component.handleInput("\r");
+			component.handleInput("\u001b[200~sk-split-00");
+			const midPaste = bufferOf(live) === "" && live.view.dialog?.kind === "bulk-paste";
+			component.handleInput("01\r\nteam-b=sk-split-0002");
+			component.handleInput("\u001b[201~");
+			typed(component, "é");
+			component.handleInput("\u007f");
+			const buffer = bufferOf(live);
+			component.handleInput("\u0013");
+			await component.flush();
+			component.handleInput("n");
+			component.handleInput("\u0003");
+			check(
+				"a paste split across inputs imports whole, edits by code point, and Ctrl+C still closes",
+				midPaste &&
+					buffer === "sk-split-0001\nteam-b=sk-split-0002" &&
+					JSON.stringify(ctl.calls.addKeysBulk) ===
+						JSON.stringify([["fireworks", [{ name: "key-5", value: "sk-split-0001" }, { name: "team-b", value: "sk-split-0002" }]]]) &&
+					live.view.dialog?.kind === "single-key" &&
+					intents.at(-1) === undefined,
+				`${JSON.stringify(buffer)} | ${JSON.stringify(ctl.calls.addKeysBulk)} | ${JSON.stringify(intents.at(-1))}`,
+			);
+		}
+
+		{
+			const ctl = createController();
+			const { session: live, component } = opened(ctl);
+			component.handleInput("d");
+			component.handleInput(pasted("y\r"));
+			const pasteIgnored = ctl.calls.removeEntry.length === 0 && live.view.dialog?.kind === "confirm-remove";
+			component.handleInput("n");
+			const declined = ctl.calls.removeEntry.length === 0 && live.view.dialog === undefined && live.view.status?.text === "Nothing removed.";
+			component.handleInput("d");
+			component.handleInput("\u001b");
+			const escaped = ctl.calls.removeEntry.length === 0 && live.view.dialog === undefined;
+			component.handleInput("d");
+			component.handleInput("\r");
+			await component.flush();
+			const entered = JSON.stringify(ctl.calls.removeEntry) === JSON.stringify([["fireworks", "key-2"]]);
+			component.handleInput("d");
+			component.handleInput("y");
+			await component.flush();
+			check(
+				"confirmation takes Enter and y, cancels on Esc and n, and ignores pasted text",
+				pasteIgnored && declined && escaped && entered && ctl.calls.removeEntry.length === 2 && live.view.status?.tone === "success",
+				JSON.stringify(ctl.calls.removeEntry),
+			);
+		}
+	}
+
+	// ------------------------------------------------------------------------
+	// 12. Breathing room: padded cards on tall terminals, compact on short ones
+	// ------------------------------------------------------------------------
+	{
+		const local = createController();
+		const session = new KeyGateTuiSession(local);
+		session.refresh(createCtx());
+		const detail = { tab: "pools", poolsMode: "detail", detailProvider: "fireworks" };
+		const shapes = [
+			{ tab: "pools", poolsMode: "list" },
+			detail,
+			{ tab: "triggers" },
+			{ tab: "settings" },
+			{ ...detail, dialog: { kind: "import-mode", provider: "fireworks", creating: true, selected: 0 } },
+			{ ...detail, dialog: { kind: "bulk-paste", provider: "fireworks", buffer: "" } },
+			{ ...detail, dialog: { kind: "import-file", provider: "fireworks", buffer: "" } },
+			{ ...detail, dialog: { kind: "single-key", provider: "fireworks", buffer: "" } },
+			{ ...detail, dialog: { kind: "confirm-remove", provider: "fireworks", entry: "key-3" } },
+		];
+		const padding = (view, width, height) => {
+			const pad = width >= 76 ? 2 : 1;
+			const inner = (line) => sliceByColumn(stripTerminalSequences(line), 1 + pad, 1, true);
+			const blank = (line) => line !== undefined && /^[\s│]*$/.test(stripTerminalSequences(line));
+			const lines = renderTui(session.snapshot, { ...session.view, ...view }, { width, height, theme: plainTheme });
+			let cards = 0;
+			let padded = 0;
+			for (const [index, line] of lines.entries()) {
+				if (inner(line) === "╭") {
+					cards += 1;
+					if (blank(lines[index + 1])) padded += 1;
+				}
+				if (inner(line) === "╰" && blank(lines[index - 1])) padded += 1;
+			}
+			return { cards, padded, lines: lines.length, height };
+		};
+		let tallProblems = 0;
+		let shortProblems = 0;
+		let overflow = 0;
+		let paddedCards = 0;
+		for (const shape of shapes) {
+			for (const width of [60, 80, 84, 88, 100]) {
+				const tall = padding(shape, width, 40);
+				const medium = padding(shape, width, 23);
+				const short = padding(shape, width, 12);
+				paddedCards += tall.cards;
+				if (tall.cards === 0 || tall.padded !== tall.cards * 2) tallProblems += 1;
+				if (medium.padded !== 0 || short.padded !== 0) shortProblems += 1;
+				for (const fit of [tall, medium, short]) if (fit.lines > fit.height) overflow += 1;
+			}
+		}
+		check(
+			"tall terminals pad every card above and below its content",
+			tallProblems === 0 && paddedCards >= shapes.length,
+			`${tallProblems} unpadded frames`,
+		);
+		check(
+			"short terminals (12 and 23 rows) drop the padding and never overflow",
+			shortProblems === 0 && overflow === 0,
+			`${shortProblems} padded frames, ${overflow} overflowing frames`,
+		);
 	}
 } finally {
 	rmSync(root, { recursive: true, force: true });
