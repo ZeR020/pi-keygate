@@ -13,18 +13,13 @@ No custom providers. No `globalThis.fetch` wrappers. Requests stay native to pi.
 ## Install
 
 ```bash
-# From GitHub
 pi install git:github.com/ZeR020/pi-keygate
-
-# Or from a local checkout
-pi install /path/to/pi-keygate
 ```
 
-Reload pi and open the TUI:
+Or from a local checkout:
 
-```text
-/reload
-/keygate
+```bash
+pi install /path/to/pi-keygate
 ```
 
 ## Features

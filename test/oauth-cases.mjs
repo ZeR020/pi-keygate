@@ -22,7 +22,8 @@ export const ACCESS_1 = "oauth:access-1";
 export const ACCESS_2 = "oauth:access-2";
 export const ACCESS_3 = "oauth:access-3";
 
-const FAR_FUTURE = () => Date.now() + 24 * 60 * 60 * 1000;
+const MODULE_NOW = Date.now();
+const FAR_FUTURE = () => MODULE_NOW + 24 * 60 * 60 * 1000;
 
 /**
  * One account entry as keygate's config sees it.
