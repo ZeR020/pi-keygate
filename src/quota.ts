@@ -512,16 +512,18 @@ function readFields(
 	return any ? fields : undefined;
 }
 
-/** Coerce a document value to a printable scalar/array; objects and non-finite numbers are dropped. */
+/**
+ * Coerce a document value to a custom field: finite numbers and booleans only (a list keeps
+ * only its numbers). Text is never kept — a response cannot push an arbitrary string, a
+ * secret included, into a reading, the status line or the shared cache.
+ */
 export function toFieldValue(value: unknown): QuotaFieldValue | undefined {
-	if (typeof value === "string") return value;
 	if (typeof value === "boolean") return value;
 	if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
 	if (Array.isArray(value)) {
-		const items: (string | number)[] = [];
+		const items: number[] = [];
 		for (const item of value) {
-			if (typeof item === "string") items.push(item);
-			else if (typeof item === "number" && Number.isFinite(item)) items.push(item);
+			if (typeof item === "number" && Number.isFinite(item)) items.push(item);
 		}
 		return items.length === 0 && value.length > 0 ? undefined : items;
 	}
@@ -534,13 +536,12 @@ export function formatFieldValue(value: QuotaFieldValue): string {
 	// not narrow a `readonly` array, so testing it first would leave the union
 	// unresolved here and force a cast.
 	if (typeof value === "boolean") return value ? "true" : "false";
-	if (typeof value === "string" || typeof value === "number") return formatScalar(value);
+	if (typeof value === "number") return formatScalar(value);
 	return value.map(formatScalar).join(", ");
 }
 
 /** One scalar of a custom field: integers verbatim, fractions rounded to 2 decimals. */
-function formatScalar(value: string | number): string {
-	if (typeof value === "string") return value;
+function formatScalar(value: number): string {
 	return Number.isInteger(value) ? String(value) : String(Math.round(value * 100) / 100);
 }
 
@@ -879,17 +880,20 @@ export function renderToken(
 			return bucket.unlimited ? "unlimited" : undefined;
 		default: {
 			// Not a built-in: a value this pool declared with `fields`, so a template
-			// can show a provider number no metric uses (a request counter, a model
-			// list) without a new built-in token existing for it. Built-ins are
+			// can show a provider number no metric uses (a request counter, a list of
+			// numbers) without a new built-in token existing for it. Built-ins are
 			// matched first on purpose — config validation refuses to let a custom
 			// name shadow one, so a token always means exactly one thing.
 			// `Object.hasOwn` is not decoration: `fields` is a plain object, so a token
 			// naming an inherited member (`{{primary.constructor}}`) would otherwise
 			// hand `formatFieldValue` a function and throw inside the footer render -
 			// which the caller's blanket catch would then swallow, freezing the line.
+			// `toFieldValue` is the second lock: a snapshot built by hand or read from
+			// an older cache can carry text here, and text is never rendered.
 			const fields = bucket.fields;
 			const custom = fields !== undefined && Object.hasOwn(fields, field) ? fields[field] : undefined;
-			return custom === undefined ? undefined : formatFieldValue(custom);
+			const safe = toFieldValue(custom);
+			return safe === undefined ? undefined : formatFieldValue(safe);
 		}
 	}
 }

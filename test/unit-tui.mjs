@@ -1352,7 +1352,8 @@ try {
 				pasteFrame.includes("team-b=••••2222") &&
 				pasteFrame.includes("# comment") &&
 				!pasteFrame.includes("short") &&
-				singleFrame.includes("team-c=••••3333") &&
+				singleFrame.includes("••••3333") &&
+				!singleFrame.includes("team-c") &&
 				!leaked(pasteFrame) &&
 				!leaked(singleFrame),
 			pasteFrame,
@@ -1386,19 +1387,25 @@ try {
 			component.handleInput("\u001b[B");
 			const second = live.view.dialog?.kind === "import-mode" ? live.view.dialog.selected : -1;
 			component.handleInput("\u001b[B");
+			component.handleInput("\r");
+			const rawOpen = live.view.dialog?.kind === "bulk-raw";
+			component.handleInput("\u001b");
+			const backToMenu = live.view.dialog?.kind === "import-mode";
+			component.handleInput("\u001b[B");
 			const wrapped = live.view.dialog?.kind === "import-mode" ? live.view.dialog.selected : -1;
 			component.handleInput("\u001b[B");
 			component.handleInput("\r");
 			const fileOpen = live.view.dialog?.kind === "import-file";
 			component.handleInput("\u001b");
-			const backToMenu = live.view.dialog?.kind === "import-mode";
 			component.handleInput("\u001b");
 			check(
 				"the import menu moves, wraps, opens its choice and cancels back to the pool",
 				bulkMenu.includes("Paste multiple keys") &&
 					bulkMenu.includes("Import from .txt file") &&
+					bulkMenu.includes("Raw keys (no labels)") &&
 					!bulkMenu.includes("Add a single key") &&
 					second === 1 &&
+					rawOpen &&
 					wrapped === 0 &&
 					fileOpen &&
 					backToMenu &&
@@ -1457,9 +1464,11 @@ try {
 			for (const ch of `label-1=${KEY_FOUR}`) {
 				component.handleInput(ch);
 				const shown = liveFrame(live);
-				if (leaked(shown) || shown.includes("sk-l")) exposed = true;
+				// The preview shows the last four characters as typed, never more: anything
+				// beyond four characters of the key (`sk-live…`) would be a leak.
+				if (leaked(shown) || shown.includes("sk-live")) exposed = true;
 			}
-			const masked = liveFrame(live).includes("label-1=••••4444");
+			const masked = liveFrame(live).includes("••••4444") && !liveFrame(live).includes("label-1");
 			component.handleInput("\u001b");
 			const cancelled = live.view.dialog === undefined && ctl.calls.addKeysBulk.length === 0 && live.view.status?.text === "No key added.";
 			component.handleInput("n");
@@ -1476,9 +1485,10 @@ try {
 					masked &&
 					cancelled &&
 					empty &&
-					JSON.stringify(ctl.calls.addKeysBulk) === JSON.stringify([["fireworks", [{ name: "solo", value: "sk-single-0009" }]]]) &&
+					JSON.stringify(ctl.calls.addKeysBulk) ===
+						JSON.stringify([["fireworks", [{ name: "key-5", value: "solo=sk-single-0009" }]]]) &&
 					live.view.status?.tone === "success",
-				`${JSON.stringify(ctl.calls.addKeysBulk)} | ${live.view.status?.text}`,
+				`exposed=${exposed} masked=${masked} cancelled=${cancelled} empty=${empty} ${JSON.stringify(ctl.calls.addKeysBulk)} | ${live.view.status?.text}`,
 			);
 		}
 
@@ -1596,6 +1606,73 @@ try {
 			shortProblems === 0 && overflow === 0,
 			`${shortProblems} padded frames, ${overflow} overflowing frames`,
 		);
+
+	{
+		// L3: the raw card keeps every line whole — padding and internal '=' included.
+		const padded = "QUJDREVGR0hJSktMTU5PUA==";
+		const internal = "ab=cd=ef=ghijklmnop";
+		const local = createController();
+		const session = new KeyGateTuiSession(local);
+		const { component } = mount(session, createCtx());
+		component.handleInput("\r"); // open the fireworks pool
+		component.handleInput("b"); // bulk add → import-mode card
+		component.handleInput("\u001b[B"); // Import from .txt file
+		component.handleInput("\u001b[B"); // Raw keys
+		component.handleInput("\r");
+		const rawDialog = session.view.dialog?.kind;
+		component.handleInput(pasted(`${padded}\n${internal}\n#not-a-comment\n`));
+		const preview = render(session);
+		component.handleInput("\u0013"); // Ctrl+S imports
+		await component.flush();
+		const bulk = local.calls.addKeysBulk.at(-1);
+		check(
+			"L3: the raw card stores padded and '='-bearing keys whole, under generated names",
+			rawDialog === "bulk-raw" &&
+				bulk?.[0] === "fireworks" &&
+				JSON.stringify(bulk[1].map((entry) => entry.value)) === JSON.stringify([padded, internal, "#not-a-comment"]) &&
+				bulk[1].every((entry) => /^key-\d+$/.test(entry.name)) &&
+				!leaked(session.view.status?.text ?? ""),
+			`${rawDialog} | ${JSON.stringify(bulk)} | ${session.view.status?.text}`,
+		);
+		check(
+			"L3: the raw preview shows only the last four characters of each line",
+			!preview.includes("QUJD") &&
+				!preview.includes("ab=") &&
+				!preview.includes("not-a") &&
+				preview.includes("UA==") &&
+				preview.includes("mnop") &&
+				preview.includes("ment"),
+			preview,
+		);
+	}
+
+	{
+		// L3: the single-key card stores what was pasted whole, never splitting a prefix off.
+		const padded = "QUJDREVGR0hJSktMTU5PUA==";
+		const local = createController();
+		const session = new KeyGateTuiSession(local);
+		const { component } = mount(session, createCtx());
+		component.handleInput("\r");
+		component.handleInput("n");
+		component.handleInput(pasted(`${padded}\nignored-second-line`));
+		const preview = render(session);
+		component.handleInput("\r");
+		await component.flush();
+		const bulk = local.calls.addKeysBulk.at(-1);
+		check(
+			"L3: the single-key card stores a padded key whole",
+			bulk?.[0] === "fireworks" &&
+				bulk[1].length === 1 &&
+				bulk[1][0].value === padded &&
+				/^key-\d+$/.test(bulk[1][0].name),
+			JSON.stringify(bulk),
+		);
+		check(
+			"L3: the single-key card never shows a key prefix as a label",
+			!preview.includes("QUJD") && !preview.includes("ignored") && preview.includes("UA=="),
+			preview,
+		);
+	}
 	}
 } finally {
 	rmSync(root, { recursive: true, force: true });

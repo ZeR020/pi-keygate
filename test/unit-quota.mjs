@@ -1786,7 +1786,11 @@ if (configImportError !== undefined) {
 		});
 		check("config: a bad method is dropped", cfg?.endpoint?.method === undefined);
 		check("config: a bad authFrom is dropped", cfg?.endpoint?.authFrom === undefined);
-		check("config: each bad endpoint enum warns", warnings.length === 2, warnings.join(" | "));
+		check(
+			"config: each bad endpoint enum warns, and a bad authFrom takes the endpoint with it",
+			warnings.length === 4 && warnings.some((w) => w.includes("authFrom")),
+			warnings.join(" | "),
+		);
 	}
 	{
 		const { cfg, warnings } = norm({ from: "sideways", quotas: [{ id: "a", usedPct: "p" }] });
@@ -2048,24 +2052,23 @@ if (configImportError !== undefined) {
 		JSON.stringify(customBucket?.fields),
 	);
 	check(
-		"custom: an array field reads as an array, order preserved",
-		sameShape(customBucket?.fields?.models, ["a", "b"]),
-		JSON.stringify(customBucket?.fields?.models),
+		"custom: a list of TEXT is dropped — custom fields keep numbers and booleans only",
+		customBucket?.fields !== undefined && !("models" in customBucket.fields),
+		JSON.stringify(customBucket?.fields),
 	);
 
 	const stringBucket = readSnapshotFromBody(customCfg.cfg, { ...customBody, req_used: "128" }, NOW)
 		?.buckets[0];
 	check(
-		'custom: a numeric STRING is kept as a string ("128"), not coerced to a number',
-		stringBucket?.fields?.requests === "128" && typeof stringBucket?.fields?.requests === "string",
+		"custom: a numeric STRING is dropped, not coerced to a number",
+		stringBucket?.fields?.requests === undefined,
 		JSON.stringify(stringBucket?.fields?.requests),
 	);
 
 	// A path that resolves nothing is the SAME thing as an undeclared field, so
 	// the name must be absent rather than bound to `undefined`/0/"". A present-
 	// but-empty name is the one answer a template could not tell from a real zero.
-	const missingBucket = readSnapshotFromBody(customCfg.cfg, { used_pct: 42, models: ["a"] }, NOW)
-		?.buckets[0];
+	const missingBucket = readSnapshotFromBody(customCfg.cfg, { used_pct: 42, models: [1] }, NOW)?.buckets[0];
 	check(
 		"custom: a path that resolves nothing leaves the NAME ABSENT",
 		missingBucket?.fields !== undefined && "requests" in missingBucket.fields === false,
@@ -2073,7 +2076,7 @@ if (configImportError !== undefined) {
 	);
 	check(
 		"custom: the sibling field that DID resolve is still there",
-		sameShape(missingBucket?.fields?.models, ["a"]),
+		sameShape(missingBucket?.fields?.models, [1]),
 	);
 
 	// A `pick` and a custom field on the SAME bucket, which is where the array rule
@@ -2112,8 +2115,8 @@ if (configImportError !== undefined) {
 		JSON.stringify(pickedBucket),
 	);
 	check(
-		"custom: ...and a string-array field on the same bucket SURVIVES the pick",
-		sameShape(pickedBucket?.fields?.models, ["m1", "m2"]),
+		"custom: ...and a text field on the same bucket is dropped rather than narrowing the metric",
+		pickedBucket?.fields === undefined,
 		JSON.stringify(pickedBucket?.fields),
 	);
 
@@ -2147,7 +2150,7 @@ if (configImportError !== undefined) {
 		flag: true,
 		frac: 3.14159,
 		int: 7,
-		list: ["a", "b"],
+		list: [1, 2],
 	};
 	const shapeFields = readSnapshotFromBody(shapeCfg, shapeBody, NOW)?.buckets[0]?.fields;
 	check("custom: an object is DROPPED (never '[object Object]')", shapeFields !== undefined && !("obj" in shapeFields));
@@ -2158,8 +2161,8 @@ if (configImportError !== undefined) {
 		JSON.stringify(shapeFields?.arr_obj),
 	);
 	check(
-		"custom: an array mixing scalars and objects keeps ONLY the scalars",
-		sameShape(shapeFields?.mixed, ["x", 7]),
+		"custom: an array mixing scalars and objects keeps ONLY the numbers",
+		sameShape(shapeFields?.mixed, [7]),
 		JSON.stringify(shapeFields?.mixed),
 	);
 	check("custom: a boolean renders 'true'", formatFieldValue(shapeFields.flag) === "true");
@@ -2169,7 +2172,7 @@ if (configImportError !== undefined) {
 		formatFieldValue(shapeFields.frac),
 	);
 	check("custom: an integer prints verbatim", formatFieldValue(shapeFields.int) === "7");
-	check("custom: an array joins with ', '", formatFieldValue(shapeFields.list) === "a, b");
+	check("custom: an array joins with ', '", formatFieldValue(shapeFields.list) === "1, 2");
 
 	// A token has to mean exactly ONE thing, so a name the renderer already
 	// answers is refused — the built-in keeps rendering, the declaration warns.
@@ -2247,7 +2250,7 @@ if (configImportError !== undefined) {
 	// these cases would pass for the wrong reason.
 	check(
 		"custom: the inherited-member cases run against a bucket that HAS fields",
-		customBucket?.fields !== undefined && Object.keys(customBucket.fields).length === 2,
+		customBucket?.fields !== undefined && Object.keys(customBucket.fields).length === 1,
 		JSON.stringify(customBucket?.fields),
 	);
 	let inheritedThrew = false;
@@ -2461,14 +2464,14 @@ const explicitBoth = snapOf({
 	unit: "percent",
 	usedPct: 42,
 	resetAt: NOW + 45 * MINUTE,
-	fields: { requests: 128, models: ["a", "b"] },
+	fields: { requests: 128, models: [1, 2] },
 });
 const explicitTemplate =
 	"{{free.bar}} {{free.usedPct}}% ({{free.requests}}) · {{free.resetIn}} [{{free.models}}]";
 const explicitRendered = formatQuotaFooter(explicitBoth, explicitTemplate, NOW);
 check(
 	"template: an explicit template renders its literals verbatim",
-	typeof explicitRendered === "string" && explicitRendered.includes("(128)") && explicitRendered.includes("[a, b]"),
+	typeof explicitRendered === "string" && explicitRendered.includes("(128)") && explicitRendered.includes("[1, 2]"),
 	explicitRendered,
 );
 const explicitMissing = snapOf({
@@ -3260,6 +3263,215 @@ if (configImportError === undefined) {
 			result.error?.includes("[redacted]") && !result.error.includes(headerSecret) && !result.error.includes(replacementSecret),
 		JSON.stringify({ sent: transport.calls[0]?.init.headers["X-Api-Key"], error: result.error }),
 	);
+}
+
+// H7: a probe that can carry a credential fails closed — on an unknown authentication mode,
+// on plain http, and on any redirect that would leave the origin it was sent to.
+{
+	const opaque = "OpaquePooledSecretValue123456";
+	const opaqueEntry = { name: "primary", value: opaque };
+	const run = async (endpoint, entry = opaqueEntry, responder = () => jsonResponse(tokenharborBody)) => {
+		const transport = fakeFetch(responder);
+		const probes = new QuotaProbes({ fetchImpl: transport.impl, env: {} });
+		const result = await probes.probe(keyCtx({ ...tokenharborCfg, endpoint }, entry), NOW);
+		return { result, calls: transport.calls };
+	};
+	const redirect = (location, status = 302) => ({
+		ok: false,
+		status,
+		headers: { get: (name) => (name.toLowerCase() === "location" ? location : null) },
+		json: async () => ({}),
+		text: async () => "",
+	});
+	const sentSecrets = (calls) => JSON.stringify(calls.map((call) => ({ url: call.url, init: { ...call.init, signal: undefined } })));
+
+	const unknownMode = await run({ url: "https://usage.example/v1", authFrom: "NONE" });
+	check(
+		"H7: an unknown authFrom refuses the probe instead of sending the pooled credential",
+		unknownMode.calls.length === 0 &&
+			unknownMode.result.snapshot === undefined &&
+			/authFrom/.test(unknownMode.result.error ?? "") &&
+			!String(unknownMode.result.error).includes(opaque),
+		JSON.stringify({ calls: unknownMode.calls.length, error: unknownMode.result.error }),
+	);
+
+	const plainHttp = await run({ url: "http://usage.example/v1" });
+	check(
+		"H7: a credential-bearing probe to a plain-http origin is refused before any request",
+		plainHttp.calls.length === 0 && plainHttp.result.snapshot === undefined && /https/i.test(plainHttp.result.error ?? ""),
+		JSON.stringify({ calls: plainHttp.calls.length, error: plainHttp.result.error }),
+	);
+	const insecureHeader = await run({
+		url: "http://usage.example/v1",
+		authFrom: "none",
+		headers: { "X-Api-Key": "{{key}}" },
+	});
+	check(
+		"H7: a credential interpolated into a header makes the probe credential-bearing",
+		insecureHeader.calls.length === 0 && insecureHeader.result.snapshot === undefined && /https/i.test(insecureHeader.result.error ?? ""),
+		JSON.stringify({ calls: insecureHeader.calls.length, error: insecureHeader.result.error }),
+	);
+	const secureHeader = await run({
+		url: "https://usage.example/v1",
+		authFrom: "none",
+		headers: { "X-Api-Key": "{{key}}" },
+	});
+	check(
+		"H7: ...which is still fine over https, as a manual-redirect request",
+		secureHeader.calls.length === 1 &&
+			secureHeader.calls[0].init.headers["X-Api-Key"] === opaque &&
+			secureHeader.calls[0].init.redirect === "manual" &&
+			secureHeader.result.snapshot !== undefined,
+		JSON.stringify({ calls: secureHeader.calls.length, error: secureHeader.result.error }),
+	);
+	const plainHeader = await run({
+		url: "http://usage.example/v1",
+		authFrom: "none",
+		headers: { "X-Trace": "1" },
+	});
+	check(
+		"H7: a header with no credential in it does not make the probe credential-bearing",
+		plainHeader.calls.length === 1 && plainHeader.result.snapshot !== undefined,
+		JSON.stringify({ calls: plainHeader.calls.length, error: plainHeader.result.error }),
+	);
+	for (const [label, url] of [
+		["127.0.0.1", "http://127.0.0.1:9/v1"],
+		["localhost", "http://localhost:9/v1"],
+		["[::1]", "http://[::1]:9/v1"],
+	]) {
+		const loopback = await run({ url });
+		check(
+			`H7: loopback http (${label}) stays allowed for local endpoints`,
+			loopback.calls.length === 1 && loopback.result.snapshot !== undefined,
+			JSON.stringify({ calls: loopback.calls.length, error: loopback.result.error }),
+		);
+	}
+
+	const sameOrigin = await run({ url: "https://usage.example/v1" }, opaqueEntry, (_url, _init, n) =>
+		n === 1 ? redirect("https://usage.example/v2") : jsonResponse(tokenharborBody),
+	);
+	check(
+		"H7: a same-origin redirect is followed, with the credential, and asked for explicitly",
+		sameOrigin.calls.length === 2 &&
+			sameOrigin.calls[0].init.redirect === "manual" &&
+			sameOrigin.calls[1].url === "https://usage.example/v2" &&
+			sameOrigin.calls[1].init.redirect === "manual" &&
+			sameOrigin.result.snapshot !== undefined,
+		JSON.stringify(sameOrigin.calls.map((call) => [call.url, call.init.redirect])),
+	);
+	const relative = await run({ url: "https://usage.example/v1/usage" }, opaqueEntry, (_url, _init, n) =>
+		n === 1 ? redirect("/v2/usage") : jsonResponse(tokenharborBody),
+	);
+	check(
+		"H7: a relative redirect resolves against the same origin",
+		relative.calls.length === 2 && relative.calls[1].url === "https://usage.example/v2/usage" && relative.result.snapshot !== undefined,
+		JSON.stringify(relative.calls.map((call) => call.url)),
+	);
+	const crossOrigin = await run({ url: "https://usage.example/v1" }, opaqueEntry, () =>
+		redirect("https://elsewhere.example/steal"),
+	);
+	check(
+		"H7: a cross-origin redirect is refused and the credential is never forwarded",
+		crossOrigin.calls.length === 1 &&
+			crossOrigin.result.snapshot === undefined &&
+			/redirect/i.test(crossOrigin.result.error ?? "") &&
+			!sentSecrets(crossOrigin.calls).includes("elsewhere.example/steal") &&
+			!String(crossOrigin.result.error).includes(opaque),
+		JSON.stringify({ calls: crossOrigin.calls.map((call) => call.url), error: crossOrigin.result.error }),
+	);
+	const downgrade = await run({ url: "https://usage.example/v1" }, opaqueEntry, () =>
+		redirect("http://usage.example/v1"),
+	);
+	check(
+		"H7: an https-to-http redirect is refused",
+		downgrade.calls.length === 1 && downgrade.result.snapshot === undefined && /redirect/i.test(downgrade.result.error ?? ""),
+		JSON.stringify({ calls: downgrade.calls.length, error: downgrade.result.error }),
+	);
+	const blind = await run({ url: "https://usage.example/v1" }, opaqueEntry, () => redirect(null));
+	check(
+		"H7: a redirect with no readable target is refused, not followed blindly",
+		blind.calls.length === 1 && blind.result.snapshot === undefined && /redirect/i.test(blind.result.error ?? ""),
+		JSON.stringify({ calls: blind.calls.length, error: blind.result.error }),
+	);
+	const chain = await run({ url: "https://usage.example/v1" }, opaqueEntry, () => redirect("https://usage.example/v2"));
+	check(
+		"H7: a redirect loop is bounded",
+		chain.calls.length <= 4 && chain.result.snapshot === undefined && /redirect/i.test(chain.result.error ?? ""),
+		JSON.stringify({ calls: chain.calls.length, error: chain.result.error }),
+	);
+	const anonymous = await run({ url: "https://usage.example/v1", authFrom: "none" }, { name: "primary", value: "" });
+	check(
+		"H7: a probe with no credential anywhere follows redirects normally",
+		anonymous.calls.length === 1 && anonymous.calls[0].init.redirect === "follow" && anonymous.result.snapshot !== undefined,
+		JSON.stringify({ calls: anonymous.calls.length, error: anonymous.result.error }),
+	);
+	const plainHttpAnonymous = await run({ url: "http://usage.example/v1", authFrom: "none" }, { name: "primary", value: "" });
+	check(
+		"H7: an anonymous probe is not restricted to https",
+		plainHttpAnonymous.calls.length === 1 && plainHttpAnonymous.result.snapshot !== undefined,
+		JSON.stringify({ calls: plainHttpAnonymous.calls.length, error: plainHttpAnonymous.result.error }),
+	);
+}
+
+// L4: custom fields carry numbers and booleans only. A response cannot push text — opaque or
+// not — into a reading, the status line, or the shared cache.
+{
+	const opaque = "OpaqueCustomFieldSecret-7f3c9a";
+	const cfg = {
+		from: "endpoint",
+		quotas: [
+			{
+				id: "w",
+				primary: true,
+				usedPct: "used_pct",
+				fields: { note: "note", count: "count", flag: "flag", list: "list", label: "label" },
+			},
+		],
+	};
+	const body = { used_pct: 10, note: opaque, count: 3, flag: true, list: [1, 2, "x"], label: "pro" };
+	const snapshot = readSnapshotFromBody(cfg, body, NOW);
+	const fields = snapshot?.buckets[0]?.fields;
+	check(
+		"L4: an opaque string in a custom field never enters a reading",
+		fields?.note === undefined && fields?.label === undefined && fields?.count === 3 && fields?.flag === true,
+		JSON.stringify(fields),
+	);
+	check(
+		"L4: a list keeps only its numbers",
+		Array.isArray(fields?.list) && fields.list.length === 2 && fields.list[0] === 1 && fields.list[1] === 2,
+		JSON.stringify(fields?.list),
+	);
+	const rendered = [
+		formatQuotaFooter(snapshot, "{{primary.note}} {{primary.label}} {{primary.list}} {{primary.count}}", NOW) ?? "",
+		formatQuotaTable([{ name: "entry", active: true, snapshot }], NOW).join("\n"),
+	].join("\n");
+	check(
+		"L4: the opaque value is not rendered either",
+		!rendered.includes(opaque) && !rendered.includes("pro"),
+		rendered,
+	);
+	check(
+		"L4: a numeric string is not coerced into a custom field",
+		readSnapshotFromBody(cfg, { ...body, count: "128" }, NOW)?.buckets[0]?.fields?.count === undefined,
+		JSON.stringify(readSnapshotFromBody(cfg, { ...body, count: "128" }, NOW)?.buckets[0]?.fields),
+	);
+	const merged = mergeSnapshots(undefined, snapshot ?? { buckets: [], source: "endpoint", fetchedAt: NOW }, NOW);
+	check("L4: merging never reintroduces a custom string", !JSON.stringify(merged).includes(opaque), JSON.stringify(merged));
+	if (configImportError === undefined) {
+		const fsm = await import("node:fs");
+		const osm = await import("node:os");
+		const pathm = await import("node:path");
+		const { QuotaCacheStore } = await import("../src/quota-cache.ts");
+		const dir = fsm.mkdtempSync(pathm.join(osm.tmpdir(), "kg-quota-fields-"));
+		try {
+			const store = new QuotaCacheStore(dir);
+			store.save({ v: 1, providerId: "p", entry: "e", origin: "https://usage.example", snapshot: snapshot ?? undefined, attemptedAt: NOW });
+			const onDisk = fsm.readFileSync(store.recordFile("p", "e"), "utf8");
+			check("L4: nothing string-shaped reaches the shared cache record", !onDisk.includes(opaque) && !onDisk.includes('"pro"'), onDisk);
+		} finally {
+			fsm.rmSync(dir, { recursive: true, force: true });
+		}
+	}
 }
 console.log(
 	`\n${checks - failures}/${checks} quota checks pass` +

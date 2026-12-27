@@ -34,6 +34,7 @@ import type {
 	ProviderConfig,
 	TriggerPolicy,
 } from "./types.ts";
+import { promptMaskedKey } from "./tui.ts";
 
 // ---------------------------------------------------------------------------
 // Subcommands & parsing
@@ -62,7 +63,7 @@ const USAGE: Record<Subcommand | "tui", string> = {
 	status: "status [provider]",
 	account: "account <provider> [name|index]",
 	add: "add <provider> [name]",
-	import: "import <provider> <filePath>",
+	import: "import <provider> <filePath> [--raw]",
 	enable: "enable <provider> [name|--all]",
 	remove: "remove <provider> <name|index>",
 	strategy: "strategy <provider> [strategy]",
@@ -98,7 +99,10 @@ export const COMMAND_HELP = [
 	{ usage: "status [provider]", description: "show live pool state, optionally filtered to one provider" },
 	{ usage: "account <provider> [name|index]", description: "pin a specific key or account" },
 	{ usage: "add <provider> [name]", description: "add or update a key/account interactively" },
-	{ usage: "import <provider> <filePath>", description: "bulk-import API keys from a .txt file" },
+	{
+		usage: "import <provider> <filePath> [--raw]",
+		description: "bulk-import API keys from a .txt file; --raw keeps every line whole (keys containing '=')",
+	},
 	{ usage: "enable <provider> [name|--all]", description: "re-enable exhausted key(s)" },
 	{ usage: "remove <provider> <name|index>", description: "remove a key or account from a pool" },
 	{ usage: "strategy <provider> [strategy]", description: "show or set a pool's rotation strategy" },
@@ -807,15 +811,25 @@ async function handleKeysAdd(
 	isNewPool: boolean,
 ): Promise<void> {
 	const requestedName = parsed.args[1]?.trim() || undefined;
-	const entered = await ctx.ui.input(
-		`API key for ${poolName}${requestedName ? `/${requestedName}` : ""}`,
-		"paste the key — it is stored in keygate.json",
-	);
-	if (entered === undefined) {
+	// Never `ctx.ui.input` for a secret: it renders what is typed, so the key would sit on
+	// screen, in scrollback and in recordings. The masked prompt shows only the last four
+	// characters, and the whole line is the key — one containing `=` is never cut in two.
+	const prompt = await promptMaskedKey(ctx, {
+		title: `API key for ${poolName}${requestedName ? `/${requestedName}` : ""}`,
+	});
+	if (prompt.status === "unavailable") {
+		notify(
+			ctx,
+			`interactive key entry is not available here — nothing was added. Use /keygate import ${poolName} <filePath> to add keys from a file.`,
+			"warning",
+		);
+		return;
+	}
+	if (prompt.status === "cancelled") {
 		notify(ctx, "cancelled — nothing was added.", "info");
 		return;
 	}
-	const value = entered.trim();
+	const value = prompt.value.trim();
 	if (!value) {
 		notify(ctx, "cancelled — the key was empty.", "info");
 		return;
@@ -1051,7 +1065,10 @@ async function handleImport(
 	ctx: ExtensionContext,
 	controller: KeyGateController,
 ): Promise<void> {
-	const [wanted, filePath] = parsed.args;
+	// `--raw` reads every line as one whole key (keeping `=` and `#`); without it the
+	// labeled parser reads `key` or `label=key` and skips `#` comments.
+	const raw = parsed.args.includes("--raw");
+	const [wanted, filePath] = parsed.args.filter((arg) => arg !== "--raw");
 	if (!wanted || !filePath) {
 		usageWarning(ctx, parsed);
 		return;
@@ -1062,7 +1079,7 @@ async function handleImport(
 		return;
 	}
 	const poolName = found?.pool.name ?? wanted;
-	const loaded = loadBulkKeysFromFile(filePath, found?.pool.keys ?? []);
+	const loaded = loadBulkKeysFromFile(filePath, found?.pool.keys ?? [], { raw });
 	if ("error" in loaded) {
 		notify(ctx, `could not import keys — ${loaded.error}.`, "warning");
 		return;

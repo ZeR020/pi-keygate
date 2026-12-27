@@ -22,6 +22,7 @@ const {
 	leaseDir,
 	loadConfig,
 	parseAccountCredential,
+	validateCredential,
 	parseBulkKeys,
 	loadBulkKeysFromFile,
 	ensureProviderPool,
@@ -927,6 +928,149 @@ try {
 			(deduped.warnings ?? []).some((warning) => /duplicate account name "work"/.test(warning)) &&
 				(deduped.warnings ?? []).some((warning) => /duplicate key name "k"/.test(warning)),
 			JSON.stringify(deduped.warnings),
+		);
+	}
+
+	// -----------------------------------------------------------------------
+	// H7: an authentication mode keygate does not understand never becomes a credential
+	// -----------------------------------------------------------------------
+	{
+		const h7File = join(root, "h7-authfrom.json");
+		const secret = "OpaquePooledSecretValue123456";
+		const write = (authFrom, from = "endpoint") =>
+			writeFileSync(
+				h7File,
+				JSON.stringify({
+					providers: [
+						{
+							name: "monitoring",
+							keys: [{ name: "pooled", value: secret }],
+							quota: {
+								from,
+								...(from === "endpoint" ? {} : { headers: { used: "x-used" } }),
+								endpoint: { url: "https://usage.example/v1", authFrom },
+								quotas: [{ id: "used", primary: true, usedPct: "used_pct" }],
+							},
+						},
+					],
+				}),
+				"utf8",
+			);
+		process.env.PI_KEYGATE_CONFIG = h7File;
+
+		write("NONE");
+		const invalid = loadConfig();
+		check(
+			"H7: an invalid authFrom drops the endpoint instead of defaulting to the pooled credential",
+			invalid.providers[0]?.quota === undefined &&
+				(invalid.warnings ?? []).some((warning) => /authFrom/.test(warning)),
+			JSON.stringify({ quota: invalid.providers[0]?.quota, warnings: invalid.warnings }),
+		);
+		check(
+			"H7: the refusal quotes no config value",
+			!JSON.stringify(invalid.warnings ?? []).includes(secret) && !JSON.stringify(invalid.warnings ?? []).includes("NONE"),
+			JSON.stringify(invalid.warnings),
+		);
+
+		write("NONE", ["headers", "endpoint"]);
+		const withHeaders = loadConfig();
+		const kept = withHeaders.providers[0]?.quota;
+		check(
+			"H7: a pool that also reads headers keeps the headers source and loses only the endpoint",
+			kept !== undefined && kept.endpoint === undefined && kept.from.includes("headers") && !kept.from.includes("endpoint"),
+			JSON.stringify(kept),
+		);
+
+		write("none");
+		const valid = loadConfig();
+		check(
+			"H7: a valid authFrom is unchanged",
+			valid.providers[0]?.quota?.endpoint?.authFrom === "none" && (valid.warnings ?? []).length === 0,
+			JSON.stringify(valid.providers[0]?.quota?.endpoint),
+		);
+	}
+
+	// -----------------------------------------------------------------------
+	// L3: raw-key mode — a key containing '=' is never split, rejected or shown as a label
+	// -----------------------------------------------------------------------
+	{
+		const padded = "QUJDREVGR0hJSktMTU5PUA==";
+		const internal = "ab=cd=ef=gh"; // 11 chars
+		const labeled = parseBulkKeys("prod=sk-1234567890\n", []);
+		check(
+			"L3: labeled mode still reads label=key",
+			labeled.added.length === 1 && labeled.added[0].name === "prod" && labeled.added[0].value === "sk-1234567890",
+			JSON.stringify(labeled),
+		);
+		const raw = parseBulkKeys(`${padded}\n${internal}\nshort\n${padded}\n`, [{ name: "existing", value: "sk-existing-1" }], {
+			raw: true,
+		});
+		check(
+			"L3: raw mode keeps every line whole — padding and internal '=' included",
+			raw.added.length === 2 &&
+				raw.added[0].value === padded &&
+				raw.added[1].value === internal &&
+				raw.invalid === 1 &&
+				raw.duplicates.length === 1,
+			JSON.stringify(raw),
+		);
+		check(
+			"L3: raw mode never turns part of a key into a label",
+			raw.added.every((key) => /^key-\d+$/.test(key.name)) && raw.duplicates[0] === "••••UA==",
+			JSON.stringify({ names: raw.added.map((key) => key.name), duplicates: raw.duplicates }),
+		);
+		const stillLabeled = parseBulkKeys(`${padded}\n${internal}\n`, []);
+		check(
+			"L3: labeled mode refuses a padded key rather than splitting it (use raw mode)",
+			stillLabeled.added.length === 1 && stillLabeled.added[0].name === "ab" && stillLabeled.invalid === 1,
+			JSON.stringify(stillLabeled),
+		);
+
+		const rawFile = join(root, "raw-keys.txt");
+		writeFileSync(rawFile, `${padded}\n`, "utf8");
+		const fromFile = loadBulkKeysFromFile(rawFile, [], { raw: true });
+		check(
+			"L3: a .txt import can be raw too",
+			"added" in fromFile && fromFile.added.length === 1 && fromFile.added[0].value === padded,
+			JSON.stringify(fromFile),
+		);
+	}
+
+	// -----------------------------------------------------------------------
+	// L4: a credential value never reaches a warning
+	// -----------------------------------------------------------------------
+	{
+		const secret = "OpaqueTypeValue-SECRET-9f3a2b";
+		const result = validateCredential({ type: secret, access: "a", refresh: "r", expires: 1 });
+		check(
+			"L4: a wrong-type credential error names the expected type, not the value",
+			"error" in result && !result.error.includes(secret) && /"oauth"/.test(result.error),
+			JSON.stringify(result),
+		);
+		const l4File = join(root, "l4-credential.json");
+		writeFileSync(
+			l4File,
+			JSON.stringify({
+				providers: [
+					{
+						name: "openai",
+						accounts: [
+							{ name: "a", credential: { type: secret, access: "x", refresh: "y", expires: 1 } },
+							{ name: "b", credential: { type: "oauth", access: "ok", refresh: "r", expires: 1 } },
+						],
+					},
+				],
+			}),
+			"utf8",
+		);
+		process.env.PI_KEYGATE_CONFIG = l4File;
+		const loaded = loadConfig();
+		check(
+			"L4: load warnings never echo a credential value",
+			!JSON.stringify(loaded.warnings ?? []).includes(secret) &&
+				(loaded.warnings ?? []).some((warning) => /account "a"/.test(warning)) &&
+				loaded.providers[0]?.accounts?.length === 1,
+			JSON.stringify({ warnings: loaded.warnings, accounts: loaded.providers[0]?.accounts?.map((account) => account.name) }),
 		);
 	}
 } finally {

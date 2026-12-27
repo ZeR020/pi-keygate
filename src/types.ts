@@ -165,7 +165,8 @@ export type QuotaKind = "window" | "balance" | "count";
 export type QuotaUnit = "percent" | "ratio" | "requests" | "tokens" | "usd" | "credits" | "count";
 export type QuotaResetFormat = "auto" | "iso" | "epochSec" | "epochMs" | "duration" | "date";
 export type QuotaPath = string | readonly string[];
-export type QuotaFieldValue = string | number | boolean | ReadonlyArray<string | number>;
+/** A custom field's value: numbers and booleans only — provider text is never kept. */
+export type QuotaFieldValue = number | boolean | ReadonlyArray<number>;
 
 export interface QuotaBucketConfig {
 	id: string;

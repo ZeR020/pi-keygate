@@ -135,7 +135,7 @@ does — headers keep arriving while a request is answered, so letting one veto 
 |---|---|---|
 | `url` | — | Full URL, required. Interpolates `{{env.NAME}}`, `{{key}}` and `{{credential.<path>}}`. |
 | `method` | `"GET"` | `GET` or `POST`. |
-| `authFrom` | `"key"` / `"oauth"` | Which credential to send: the entry's key, its OAuth access token, an env var (`"env"`, named by `authEnv`), or nothing (`"none"`). The default follows the pool kind, because sending the wrong one is a guaranteed 401. |
+| `authFrom` | `"key"` / `"oauth"` | Which credential to send: the entry's key, its OAuth access token, an env var (`"env"`, named by `authEnv`), or nothing (`"none"`). The default follows the pool kind, because sending the wrong one is a guaranteed 401. A value that is not one of the four — a typo, `"NONE"`, a number — is **not** normalized to the default: the whole endpoint is ignored with a warning, so nothing is sent to it and no pooled credential leaks. |
 | `authHeader` | `"Authorization"` | Header the credential goes in. |
 | `authPrefix` | `"Bearer "` | Prefix before the credential. `""` for a raw token, `"token "` for GitHub's scheme. |
 | `headers` | — | Static headers, merged over the credential header. Values interpolate; this is where a provider's required version headers belong. |
@@ -148,6 +148,15 @@ does — headers keep arriving while a request is answered, so letting one veto 
 There is no field for *how much* of the pool a pass reads — `ttlMs` is about how often the entry in
 effect is read again, not which entries are. A config that still carries the removed
 `quota.endpoint.scope` loads, ignores it, and gets one warning naming it.
+
+**Where a credential may travel.** A probe is *credential-bearing* when it sends a generated auth
+header, or when any template (the URL, a header value, a `POST` body) interpolates `{{key}}`,
+`{{credential.*}}` or `{{env.*}}`. A credential-bearing probe must use `https` — plain `http` is
+allowed only to loopback (`localhost`, `127.0.0.0/8`, `::1`) for local endpoints — and it asks for
+redirects instead of following them. Every hop is then judged by keygate: a redirect to another
+origin, off secure transport, with no readable target, or past three hops is refused and nothing
+further is sent. The refusal never quotes an address, because an address may carry the credential.
+A probe with no credential anywhere is unrestricted.
 
 Each bucket:
 
@@ -196,17 +205,26 @@ or `{{primary.<name>}}` for the primary bucket. The recognised keys are `id`, `p
 `unit`, `used`, `limit`, `remaining`, `usedPct`, `resetAt`, `resetFormat`, `scale`, `unlimited`,
 `exhausted` and `pick`; every other key is a custom field. That is the whole boundary — there is no
 list of allowed field names, and nothing between the declaration and the token is provider-aware. So a
-bucket that reports a request counter and a model list beside its percentage shows both, without a new
-built-in token existing for either:
+bucket that reports a request counter and a per-model list of numbers beside its percentage shows
+both, without a new built-in token existing for either:
 
 ```jsonc
 { "id": "free", "primary": true, "usedPct": "used_pct", "resetAt": "reset_at", "exhausted": "exhausted",
-  "requests": "req_used", "models": "models" }
+  "requests": "req_used", "modelCounts": "model_counts" }
 ```
 
-Here `{{free.requests}}` and `{{free.models}}` — or `{{primary.requests}}`, since `free` is primary —
-print the request count and the model list from the endpoint's own answer. The loader never learns the
-words `requests` or `models`: it knows only which keys it reads itself, and every other key is a path.
+Here `{{free.requests}}` and `{{free.modelCounts}}` — or `{{primary.requests}}`, since `free` is
+primary — print the request count and the per-model numbers from the endpoint's own answer. The
+loader never learns the words `requests` or `modelCounts`: it knows only which keys it reads
+itself, and every other key is a path.
+
+**A custom field keeps numbers and booleans only.** A finite number or a boolean is carried; a list
+keeps only its numbers; anything else — any string, including a numeric one like `"128"`, any
+object, and a list with no number in it — is dropped as if the path had missed. That is what makes
+the guarantee about cached and rendered readings provable: a response cannot push text of any kind
+(unmasked, unredacted, pattern-matched or not) into a reading, the status line, the `/keygate quota`
+table or the shared cache file. Text that is already in a bucket read from an older cache file is
+dropped when it is read, and a template naming such a field renders nothing rather than the text.
 
 A custom field's path follows the same grammar as a metric's (one string, or a list tried in order),
 and the same rule covers a miss: a path the provider does not report leaves the token absent, not zero.

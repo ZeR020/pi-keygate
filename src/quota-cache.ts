@@ -7,7 +7,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { claimFile, releaseFile, pidAlive, readOwner, safeName, type ClaimResult } from "./lease.ts";
-import { CLOCK_SKEW_MS, endpointTimeout, retryPolicy, sanitizeErrorText } from "./quota.ts";
+import { CLOCK_SKEW_MS, endpointTimeout, retryPolicy, sanitizeErrorText, toFieldValue } from "./quota.ts";
 import type { QuotaConfig, QuotaSnapshot } from "./types.ts";
 
 /** One entry's shared state. */
@@ -86,11 +86,29 @@ function readSnapshot(value: unknown, now: number): QuotaSnapshot | undefined {
 	if (typeof fetchedAt !== "number" || !Number.isFinite(fetchedAt)) return undefined;
 	if (fetchedAt > now + CLOCK_SKEW_MS) return undefined;
 	if (!Array.isArray(raw.buckets) || raw.buckets.length === 0) return undefined;
+	const buckets: QuotaSnapshot["buckets"] = [];
 	for (const bucket of raw.buckets as unknown[]) {
 		if (typeof bucket !== "object" || bucket === null) return undefined;
-		if (typeof (bucket as { id?: unknown }).id !== "string") return undefined;
+		const entry = bucket as Record<string, unknown>;
+		if (typeof entry.id !== "string") return undefined;
+		// A record written before custom fields were numbers-only can carry text. Text is
+		// dropped here as well as at read time, so an older cache file can never put it back.
+		const rawFields = entry.fields;
+		let fields: Record<string, number | boolean | ReadonlyArray<number>> | undefined;
+		if (typeof rawFields === "object" && rawFields !== null && !Array.isArray(rawFields)) {
+			const kept: Record<string, number | boolean | ReadonlyArray<number>> = {};
+			for (const [name, value] of Object.entries(rawFields)) {
+				const safe = toFieldValue(value);
+				if (safe !== undefined) kept[name] = safe;
+			}
+			if (Object.keys(kept).length > 0) fields = kept;
+		}
+		const copy = { ...entry } as Record<string, unknown>;
+		if (fields === undefined) delete copy.fields;
+		else copy.fields = fields;
+		buckets.push(copy as unknown as QuotaSnapshot["buckets"][number]);
 	}
-	return value as QuotaSnapshot;
+	return { ...(value as QuotaSnapshot), buckets };
 }
 
 /** The shared quota state of one leases directory. One instance per extension activation. */

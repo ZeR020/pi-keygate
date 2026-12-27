@@ -29,7 +29,14 @@ import type {
 /** Minimal fetch shape, so tests can inject a fake without a server. */
 export type FetchLike = (
 	url: string,
-	init: { method: string; headers: Record<string, string>; body?: string; signal?: AbortSignal },
+	init: {
+		method: string;
+		headers: Record<string, string>;
+		body?: string;
+		signal?: AbortSignal;
+		/** "manual" for credential-bearing probes: keygate reads every redirect itself. */
+		redirect?: "manual" | "follow";
+	},
 ) => Promise<{
 	ok: boolean;
 	status: number;
@@ -39,6 +46,8 @@ export type FetchLike = (
 	text(): Promise<string>;
 }>;
 
+/** The authentication modes an endpoint may name; anything else sends no credential. */
+const AUTH_MODES: ReadonlySet<string> = new Set(["key", "oauth", "env", "none"]);
 /** One pool entry, reduced to what a probe needs. */
 export interface ProbeEntry {
 	name: string;
@@ -62,7 +71,11 @@ export function resolveCredential(
 	entry: ProbeEntry,
 	env: Record<string, string | undefined>,
 ): string | undefined {
-	const from = cfg.endpoint?.authFrom ?? (poolKind === "oauth" ? "oauth" : "key");
+	const configured = cfg.endpoint?.authFrom;
+	// An explicit mode keygate does not understand supplies no credential (fail closed)
+	// rather than falling through to the pool's own key or token.
+	if (configured !== undefined && !AUTH_MODES.has(configured)) return undefined;
+	const from = configured ?? (poolKind === "oauth" ? "oauth" : "key");
 	if (from === "none") return undefined;
 	let candidate: string | undefined;
 	if (from === "env") {
@@ -76,19 +89,55 @@ export function resolveCredential(
 	return candidate !== undefined && candidate.trim().length > 0 ? candidate : undefined;
 }
 
-/** Build a probe request; undefined when URL or required credential is missing. */
-export function buildRequest(
+/** One request to send, plus whether it carries anything that must not be leaked. */
+export interface ProbeRequest {
+	url: string;
+	init: { method: string; headers: Record<string, string>; body?: string; redirect: "manual" | "follow" };
+	/** A credential is attached or interpolated anywhere (auth header, url, header, body). */
+	credentialBearing: boolean;
+}
+
+/** Tokens that put a credential into a request wherever they are interpolated. */
+const SECRET_TOKEN = /\{\{\s*(?:key\s*\}\}|credential\.|env\.)/;
+
+/** Whether `url` may carry a credential: https, or plain http to loopback only. */
+function credentialSafe(url: URL): boolean {
+	if (url.protocol === "https:") return true;
+	if (url.protocol !== "http:") return false;
+	const host = url.hostname.toLowerCase();
+	return host === "localhost" || host === "::1" || host === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+}
+
+/** Whether any string in a template document interpolates a credential. */
+function mentionsSecret(value: unknown): boolean {
+	if (typeof value === "string") return SECRET_TOKEN.test(value);
+	if (Array.isArray(value)) return value.some((element) => mentionsSecret(element));
+	if (value !== null && typeof value === "object") return Object.values(value).some((inner) => mentionsSecret(inner));
+	return false;
+}
+
+/**
+ * Decide what one probe sends, or why it sends nothing. Every refusal here is closed:
+ * an unknown authentication mode, a missing credential, an unusable url, or a
+ * credential-bearing request that would leave secure transport.
+ */
+export function planRequest(
 	ctx: ProbeContext,
 	env: Record<string, string | undefined>,
-): { url: string; init: { method: string; headers: Record<string, string>; body?: string } } | undefined {
+): { ok: true; request: ProbeRequest } | { ok: false; error: string } {
 	const endpoint = ctx.cfg.endpoint;
-	if (!endpoint?.url) return undefined;
+	if (!endpoint?.url) return { ok: false, error: "quota endpoint is not usable (missing url or credential)" };
+	if (endpoint.authFrom !== undefined && !AUTH_MODES.has(endpoint.authFrom)) {
+		return { ok: false, error: "quota endpoint authFrom is not a mode keygate understands — nothing was sent" };
+	}
 	const credential = resolveCredential(ctx.cfg, ctx.poolKind, ctx.entry, env);
 	// `authFrom: "none"` is the only config that may probe without one; for every
 	// other value a missing credential means the pool cannot supply what the
 	// config asked for, so the request is refused instead of sent anonymous — an
 	// anonymous call comes back a 401 and reads as a provider failure.
-	if (credential === undefined && endpoint.authFrom !== "none") return undefined;
+	if (credential === undefined && endpoint.authFrom !== "none") {
+		return { ok: false, error: "quota endpoint is not usable (missing url or credential)" };
+	}
 
 	const scope: QuotaInterpolation = {
 		key: ctx.entry.value,
@@ -98,8 +147,7 @@ export function buildRequest(
 	const headers: Record<string, string> = {};
 	// Generated auth comes first so explicit endpoint.headers can override it.
 	if (credential !== undefined) {
-		headers[endpoint.authHeader ?? "Authorization"] =
-			`${endpoint.authPrefix ?? "Bearer "}${credential}`;
+		headers[endpoint.authHeader ?? "Authorization"] = `${endpoint.authPrefix ?? "Bearer "}${credential}`;
 	}
 	for (const [name, value] of Object.entries(endpoint.headers ?? {})) {
 		const lower = name.toLowerCase();
@@ -116,7 +164,39 @@ export function buildRequest(
 		if (!hasContentType) headers["Content-Type"] = "application/json";
 	}
 	const url = interpolate(endpoint.url, scope);
-	return { url, init: { method, headers, ...(body !== undefined ? { body } : {}) } };
+
+	const credentialBearing =
+		credential !== undefined ||
+		mentionsSecret(endpoint.url) ||
+		Object.values(endpoint.headers ?? {}).some((value) => mentionsSecret(value)) ||
+		(method === "POST" && mentionsSecret(endpoint.body));
+
+	let target: URL;
+	try {
+		target = new URL(url);
+	} catch {
+		return { ok: false, error: "quota endpoint url is not an absolute http(s) address — nothing was sent" };
+	}
+	if (credentialBearing && !credentialSafe(target)) {
+		return {
+			ok: false,
+			error: "quota endpoint carries a credential and must use https (plain http is allowed for loopback only) — nothing was sent",
+		};
+	}
+	return {
+		ok: true,
+		request: {
+			url,
+			init: { method, headers, ...(body !== undefined ? { body } : {}), redirect: credentialBearing ? "manual" : "follow" },
+			credentialBearing,
+		},
+	};
+}
+
+/** Build a probe request; undefined when URL or required credential is missing. */
+export function buildRequest(ctx: ProbeContext, env: Record<string, string | undefined>): ProbeRequest | undefined {
+	const plan = planRequest(ctx, env);
+	return plan.ok ? plan.request : undefined;
 }
 
 /** `interpolate` over a JSON document's strings. Non-strings pass through. */
@@ -135,6 +215,13 @@ export function interpolateDeep(value: unknown, ctx: QuotaInterpolation): unknow
 
 /** Grace after abort for transports that ignore their signal. */
 const TIMEOUT_GRACE_MS = 250;
+
+/** How many credential-bearing hops one attempt may follow before it stops. */
+const MAX_REDIRECTS = 3;
+
+function isRedirect(status: number): boolean {
+	return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+}
 
 /** Cap on remembered last results (diagnostics + failure throttle). */
 const LAST_RESULT_CAP = 64;
@@ -255,18 +342,19 @@ export class QuotaProbes {
 		const requestSecrets: (string | undefined)[] = [
 			endpoint?.authFrom === "env" && endpoint.authEnv ? this.#env[endpoint.authEnv] : undefined,
 		];
-		let request: ReturnType<typeof buildRequest>;
+		let plan: ReturnType<typeof planRequest>;
 		try {
 			// Env values interpolated into endpoint headers are credentials too (authFrom: "none"
 			// probes still send them), so they are resolved with the request and redacted with it.
 			requestSecrets.push(...headerEnvSecrets(endpoint?.headers, this.#env));
-			request = buildRequest(ctx, this.#env);
+			plan = planRequest(ctx, this.#env);
 		} catch (error) {
 			return { error: errorText(error, ctx, requestSecrets), at: now };
 		}
-		if (!request) {
-			return { error: "quota endpoint is not usable (missing url or credential)", at: now };
+		if (!plan.ok) {
+			return { error: plan.error, at: now };
 		}
+		const request = plan.request;
 		// The provider said to stop: answer from memory. This is what a forced pass
 		// (which skips `shouldProbe`) gets instead of a request that would only be
 		// refused again.
@@ -295,7 +383,7 @@ export class QuotaProbes {
 /** One request, bounded twice (abort timer + race guard), classified final or retryable. */
 	async #attempt(
 		ctx: ProbeContext,
-		request: NonNullable<ReturnType<typeof buildRequest>>,
+		request: ProbeRequest,
 		now: number,
 		requestSecrets: readonly (string | undefined)[],
 	): Promise<QuotaProbeResult | Retryable> {
@@ -311,10 +399,56 @@ export class QuotaProbes {
 			const guard = new Promise<never>((_resolve, reject) => {
 				guardTimer = setTimeout(() => reject(new Error("timed out")), timeoutMs + TIMEOUT_GRACE_MS);
 			});
-			const response = await Promise.race([
-				this.#fetch(request.url, { ...request.init, signal: controller.signal }),
+			let current = request;
+			let response = await Promise.race([
+				this.#fetch(current.url, { ...current.init, signal: controller.signal }),
 				guard,
 			]);
+			// A credential-bearing probe was asked for redirects instead of followed, so every
+			// hop is judged here: same origin and still safe for a credential, or nothing more
+			// is sent. The refusal never quotes an address — it may carry a credential.
+			for (let hops = 0; current.init.redirect === "manual" && isRedirect(response.status); hops += 1) {
+				if (hops >= MAX_REDIRECTS) {
+					return { error: "quota endpoint redirected too many times — nothing further was sent", at: now };
+				}
+				const location = response.headers?.get("location");
+				if (!location) {
+					return { error: "quota endpoint redirected without a readable target — nothing was forwarded", at: now };
+				}
+				let next: URL;
+				try {
+					next = new URL(location, current.url);
+				} catch {
+					return { error: "quota endpoint redirected to an address keygate cannot read — nothing was forwarded", at: now };
+				}
+				if (next.origin !== new URL(current.url).origin) {
+					return { error: "quota endpoint redirected to another origin — the credential was not forwarded", at: now };
+				}
+				if (!credentialSafe(next)) {
+					return { error: "quota endpoint redirected off secure transport — the credential was not forwarded", at: now };
+				}
+				// 303, and 301/302 on a POST, become a plain GET like any client would; 307/308 repeat.
+				const becomesGet =
+					response.status === 303 || ((response.status === 301 || response.status === 302) && current.init.method === "POST");
+				const headers = { ...current.init.headers };
+				for (const name of Object.keys(headers)) {
+					if (becomesGet && name.toLowerCase() === "content-type") delete headers[name];
+				}
+				current = {
+					...current,
+					url: next.toString(),
+					init: {
+						method: becomesGet ? "GET" : current.init.method,
+						headers,
+						...(becomesGet || current.init.body === undefined ? {} : { body: current.init.body }),
+						redirect: "manual",
+					},
+				};
+				response = await Promise.race([
+					this.#fetch(current.url, { ...current.init, signal: controller.signal }),
+					guard,
+				]);
+			}
 			if (response.status === 429) {
 				// The delay is often only in the body, so it is read; failing to read it
 				// costs the delay, never the classification.

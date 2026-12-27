@@ -7,7 +7,7 @@ _See the [README](../README.md) for what pi-keygate is and how to install it._
 /keygate status [provider]      live pool state per provider (kind, active, install, usage, triggers)
 /keygate account <provider> [name|index]    pin/switch a specific key or account
 /keygate add <provider> [name]  add or update a key, or capture the current OAuth login
-/keygate import <provider> <filePath>   bulk-import API keys from a .txt file
+/keygate import <provider> <filePath> [--raw]   bulk-import API keys from a .txt file
 /keygate enable <provider> [name|--all] re-enable persistently exhausted keys
 /keygate remove <provider> <name|index> remove a key or account from a pool
 /keygate strategy <provider> [strategy] show or set a pool's rotation strategy
@@ -38,9 +38,21 @@ Bare `/keygate` opens the polished 3-tab TUI with `Tab` / `Shift+Tab` switching:
 Every action persists atomically to `~/.pi/agent/pi-keygate.json` (creating it with mode `0600` if
 missing) and applies live without `/reload`. Raw keys never leak in the rendered frame or notices.
 
-**Bulk key input** accepts `key` or `label=key` per line, trims blank lines and `#` comments, rejects
-keys shorter than 8 characters, deduplicates existing pool keys and duplicate input keys, and reports
-counts for added/duplicate/invalid rows. `.txt` file import uses the same parser.
+**Bulk key input** has two readings of a line, and the card says which one it uses:
+
+- **Labeled** (paste box, `.txt` import) accepts `key` or `label=key` per line, trims blank lines
+  and `#` comments, rejects keys shorter than 8 characters, deduplicates existing pool keys and
+  duplicate input keys, and reports counts for added/duplicate/invalid rows.
+- **Raw** (the TUI's "Raw keys (no labels)" card, and `import --raw`) reads every non-empty line as
+  one whole key: nothing is split at `=` and nothing is a comment. Use it for any credential that
+  contains `=` — base64 padding at the end, or `=` inside the key. Labeled reading rejects a padded
+  key and cuts a key with an internal `=` into a label and the wrong value, so it never
+  silently stores half a secret.
+
+Single-key entry — the TUI's "Add a single key" card and `/keygate add <provider> [name]` — is
+always whole-line (raw): whatever you type or paste is the key. Both ask through a masked prompt
+that shows only the last four characters, so a key never appears on screen, in scrollback or in a
+recording.
 
 ## Commands reference
 
@@ -84,8 +96,13 @@ installing, and a login that lands in pi's store during the switch is kept (try 
 /keygate add cline                 → captures the account pi is holding (run /login first)
 ```
 
-For a `keys` pool `add` asks for the API key and writes it atomically. `import <provider> <filePath>`
-reads a `.txt` file with one `key` or `label=key` per line using the same bulk parser as the TUI.
+For a `keys` pool `add` asks for the API key through the masked prompt (only the last four
+characters are ever shown; the whole line is the key, `=` included) and writes it atomically. Esc
+cancels. Where no interactive terminal can host the prompt — a headless session — `add` does not
+fall back to a plain input: it adds nothing and points at `/keygate import` instead.
+`import <provider> <filePath>` reads a `.txt` file with one `key` or `label=key` per line using the
+same bulk parser as the TUI; `import <provider> <filePath> --raw` reads every line as one whole key,
+which is how a file of padded or `=`-containing credentials is imported.
 For an `accounts` pool, `add` captures the credential pi currently holds via its credential store;
 `/login <provider>` remains pi's flow. If pi is already holding one of the pool's accounts, keygate
 matches by identity (`identityPath` or token/credential claims), not raw credential bytes, and

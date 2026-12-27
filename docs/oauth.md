@@ -62,7 +62,8 @@ per provider id, so accounts 2..N have nowhere to live. `pi-keygate` stores them
 - `credential` accepts an inline object, `$ENV` holding a **JSON string**, or `@file` (JSON object;
   `~` expanded). Prefer `$ENV`/`@file` with mode `0600` to keep tokens out of the config.
 - A credential is used only if it has `type: "oauth"`, non-empty `access`, a `refresh`, and a numeric
-  `expires`. Anything else is dropped with a warning **naming the account only**, never its value.
+  `expires`. Anything else is dropped with a warning that names the account and the field that was
+  wrong — never any value from the credential object, whatever field it sat in.
 - `keys` and `accounts` are mutually exclusive for one provider.
 - OAuth pools default to `triggers.quota: true`, `authError: true`, `refreshFailed: true`, and
   `rateLimit: false`. Enable `triggers.rateLimit: true` (globally or per provider) to rotate on 429s.

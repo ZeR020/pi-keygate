@@ -231,12 +231,13 @@ export interface TuiSnapshot {
 
 export type PoolsMode = "list" | "detail" | "add" | "kind";
 
-export type ImportMode = "paste" | "file" | "single";
+export type ImportMode = "paste" | "file" | "single" | "raw";
 
 /** An in-shell dialog card; nothing leaves the `/keygate` frame while one is open. */
 export type TuiDialog =
 	| { kind: "import-mode"; provider: string; creating: boolean; selected: number }
 	| { kind: "bulk-paste"; provider: string; buffer: string; back?: TuiDialog }
+	| { kind: "bulk-raw"; provider: string; buffer: string; back?: TuiDialog }
 	| { kind: "import-file"; provider: string; buffer: string; back?: TuiDialog }
 	| { kind: "single-key"; provider: string; buffer: string; back?: TuiDialog }
 	| { kind: "confirm-remove"; provider: string; entry: string };
@@ -2046,11 +2047,13 @@ function formBoard(surface: "triggers" | "settings", snapshot: TuiSnapshot, view
 const OPTION_PASTE = "Paste multiple keys";
 const OPTION_FILE = "Import from .txt file";
 const OPTION_SINGLE = "Add a single key";
+const OPTION_RAW = "Raw keys (no labels)";
 
 const IMPORT_OPTIONS: readonly { mode: ImportMode; label: string; hint: string; short: string }[] = [
 	{ mode: "paste", label: OPTION_PASTE, hint: "One key per line, or label=key", short: "One key per line" },
 	{ mode: "file", label: OPTION_FILE, hint: "Read keys from a .txt file", short: "Read a .txt file" },
-	{ mode: "single", label: OPTION_SINGLE, hint: "Type one key, or label=key", short: "Type one key" },
+	{ mode: "single", label: OPTION_SINGLE, hint: "Type or paste one whole key", short: "Type one key" },
+	{ mode: "raw", label: OPTION_RAW, hint: "Whole lines are keys — '=' kept", short: "Whole lines are keys" },
 ];
 
 /** Ways to bring keys in; an existing pool leaves out the single-key card. */
@@ -2061,6 +2064,7 @@ function importModes(creating: boolean): readonly ImportMode[] {
 const DIALOG_LABELS: Record<TuiDialog["kind"], string> = {
 	"import-mode": "Add keys",
 	"bulk-paste": "Paste keys",
+	"bulk-raw": "Raw keys",
 	"import-file": "Import file",
 	"single-key": "Single key",
 	"confirm-remove": "Remove entry",
@@ -2070,14 +2074,16 @@ const CARET: Piece = { text: "▏", color: "accent" };
 
 /**
  * Masked preview of one raw line, judged by the parser that would save it: a line the parser
- * accepts shows its label and `••••last4`; comments, short keys and empty keys become bullets.
+ * accepts shows `••••last4` (with its label in labeled mode); in raw mode nothing is ever
+ * read as a label, comments are keys, and short lines become bullets.
  */
-function previewLine(raw: string): Piece[] {
+function previewLine(raw: string, rawMode = false): Piece[] {
 	const line = raw.trim();
 	if (line === "") return [];
-	if (line.startsWith("#")) return [{ text: "# comment", color: "dim" }];
-	const saved = parseBulkKeys(line, []).added[0];
+	if (!rawMode && line.startsWith("#")) return [{ text: "# comment", color: "dim" }];
+	const saved = parseBulkKeys(line, [], { raw: rawMode }).added[0];
 	if (saved === undefined) return [{ text: "••••", color: "muted" }];
+	if (rawMode) return [{ text: maskKey(saved.value), color: "muted" }];
 	const eq = line.indexOf("=");
 	const label = eq >= 0 ? cleanText(line.slice(0, eq).trim()) : "";
 	return label === ""
@@ -2086,9 +2092,13 @@ function previewLine(raw: string): Piece[] {
 }
 
 /** Rail note for the paste card: what the lines would add. Counts only, never key material. */
-function pasteNote(buffer: string, existing: ReadonlyArray<{ name: string; value: string }>): RailNote | undefined {
+function pasteNote(
+	buffer: string,
+	existing: ReadonlyArray<{ name: string; value: string }>,
+	rawMode = false,
+): RailNote | undefined {
 	if (buffer.trim() === "") return undefined;
-	const parsed = parseBulkKeys(buffer, existing);
+	const parsed = parseBulkKeys(buffer, existing, { raw: rawMode });
 	const ready = parsed.added.length;
 	const parts = [
 		ready === 0 ? "No valid keys" : `${ready} key${ready === 1 ? "" : "s"} ready`,
@@ -2142,24 +2152,34 @@ function importModeBoard(dialog: Extract<TuiDialog, { kind: "import-mode" }>, ge
 	};
 }
 
-function pasteBoard(snapshot: TuiSnapshot, dialog: Extract<TuiDialog, { kind: "bulk-paste" }>, geo: Geometry): Board {
+function pasteBoard(
+	snapshot: TuiSnapshot,
+	dialog: Extract<TuiDialog, { kind: "bulk-paste" | "bulk-raw" }>,
+	geo: Geometry,
+): Board {
 	const provider = cleanText(dialog.provider);
+	const rawMode = dialog.kind === "bulk-raw";
 	const pool = poolFor(snapshot, dialog.provider);
 	const existing = pool === undefined || pool.kind === "oauth" ? [] : (pool.keys ?? []);
-	const note = pasteNote(dialog.buffer, existing);
+	const note = pasteNote(dialog.buffer, existing, rawMode);
 	const placeholder: Piece[] = dialog.buffer === "" ? [{ text: " Paste or type keys here…", color: "dim" }] : [];
 	const lines = dialog.buffer.split("\n");
 	const rows: Row[] = lines.map((line, index) => ({
 		selected: false,
-		pieces: index === lines.length - 1 ? [...placeholder, ...previewLine(line), CARET] : previewLine(line),
+		pieces: index === lines.length - 1 ? [...placeholder, ...previewLine(line, rawMode), CARET] : previewLine(line, rawMode),
 	}));
 	return {
-		context: { left: breadcrumb("Pools", provider, "Paste keys") },
+		context: { left: breadcrumb("Pools", provider, rawMode ? "Raw keys" : "Paste keys") },
 		groups: [
 			{
-				title: `Paste API keys to ${provider}`,
+				title: `Paste ${rawMode ? "raw " : ""}API keys to ${provider}`,
 				...(note === undefined ? {} : { note }),
-				lead: leadNote("One key per line · label=key names a key · # starts a comment", geo),
+				lead: leadNote(
+					rawMode
+						? "One whole key per line · nothing is split · no comments"
+						: "One key per line · label=key names a key · # starts a comment",
+					geo,
+				),
 				rows,
 				focus: rows.length - 1,
 				focused: true,
@@ -2192,14 +2212,14 @@ function singleKeyBoard(dialog: Extract<TuiDialog, { kind: "single-key" }>, geo:
 	const provider = cleanText(dialog.provider);
 	const row: Row =
 		dialog.buffer.trim() === ""
-			? { selected: false, pieces: [CARET, { text: " key, or label=key", color: "dim" }] }
-			: { selected: false, pieces: [...previewLine(dialog.buffer), CARET] };
+			? { selected: false, pieces: [CARET, { text: " key", color: "dim" }] }
+			: { selected: false, pieces: [...previewLine(dialog.buffer, true), CARET] };
 	return {
 		context: { left: breadcrumb("Pools", provider, "Single key") },
 		groups: [
 			{
 				title: `Add an API key to ${provider}`,
-				lead: leadNote("Type or paste one key. It stays masked.", geo),
+				lead: leadNote("Type or paste one key — the whole line is the key. It stays masked.", geo),
 				rows: [row],
 				focus: 0,
 				focused: true,
@@ -2233,6 +2253,7 @@ function dialogBoard(dialog: TuiDialog, snapshot: TuiSnapshot, geo: Geometry): B
 		case "import-mode":
 			return importModeBoard(dialog, geo);
 		case "bulk-paste":
+		case "bulk-raw":
 			return pasteBoard(snapshot, dialog, geo);
 		case "import-file":
 			return fileBoard(dialog, geo);
@@ -2253,6 +2274,7 @@ function dialogLegend(dialog: TuiDialog): LegendEntry[] {
 				{ keys: "Esc", label: "Cancel" },
 			];
 		case "bulk-paste":
+		case "bulk-raw":
 			return [
 				{ keys: "Enter", label: "New line" },
 				{ keys: "Ctrl+S", label: "Import", primary: true },
@@ -2832,7 +2854,9 @@ export class KeyGateTuiSession {
 				this.view.status = { tone: "info", text: "No key added." };
 				return false;
 			}
-			parsed = parseBulkKeys(input, existing);
+			// A single key is stored whole: a credential that contains `=` is never cut into a
+			// label here. Raw paste goes through the same whole-line reading.
+			parsed = parseBulkKeys(input, existing, { raw: true });
 		}
 		if ("error" in parsed) {
 			this.view.status = { tone: "error", text: `Import failed: ${sanitizeErrorText(parsed.error)}` };
@@ -3245,7 +3269,8 @@ export class KeyGateTuiComponent implements Component {
 		const dialog = this.session.view.dialog;
 		if (dialog === undefined || !("buffer" in dialog)) return;
 		const text = pasteText(raw);
-		dialog.buffer += dialog.kind === "bulk-paste" ? text : firstLine(text);
+		const multi = dialog.kind === "bulk-paste" || dialog.kind === "bulk-raw";
+		dialog.buffer += multi ? text : firstLine(text);
 	}
 
 	private handleDialogKey(data: string): void {
@@ -3268,15 +3293,16 @@ export class KeyGateTuiComponent implements Component {
 			return;
 		}
 		const text = typedText(data);
+		const multi = dialog.kind === "bulk-paste" || dialog.kind === "bulk-raw";
 		if (matchesKey(data, "enter")) {
-			if (dialog.kind === "bulk-paste") dialog.buffer += "\n";
+			if (multi) dialog.buffer += "\n";
 			else this.submitDialog(dialog);
-		} else if (dialog.kind === "bulk-paste" && (matchesKey(data, "ctrl+s") || matchesKey(data, "ctrl+d"))) {
+		} else if (multi && (matchesKey(data, "ctrl+s") || matchesKey(data, "ctrl+d"))) {
 			this.submitDialog(dialog);
 		} else if (matchesKey(data, "backspace")) {
 			dialog.buffer = [...dialog.buffer].slice(0, -1).join("");
 		} else if (text !== undefined) {
-			dialog.buffer += dialog.kind === "bulk-paste" ? text : firstLine(text);
+			dialog.buffer += multi ? text : firstLine(text);
 		}
 	}
 
@@ -3289,7 +3315,8 @@ export class KeyGateTuiComponent implements Component {
 		else if (matchesKey(data, "enter") || matchesKey(data, "space")) {
 			const mode = modes[clamp(dialog.selected, 0, Math.max(0, modes.length - 1))];
 			if (mode === undefined) return;
-			const kind = mode === "paste" ? "bulk-paste" : mode === "file" ? "import-file" : "single-key";
+			const kind =
+				mode === "paste" ? "bulk-paste" : mode === "raw" ? "bulk-raw" : mode === "file" ? "import-file" : "single-key";
 			this.openDialog({ kind, provider: dialog.provider, buffer: "", back: { ...dialog } });
 		}
 	}
@@ -3310,8 +3337,9 @@ export class KeyGateTuiComponent implements Component {
 		}
 	}
 
-	private submitDialog(dialog: Extract<TuiDialog, { kind: "bulk-paste" | "import-file" | "single-key" }>): void {
-		const mode: ImportMode = dialog.kind === "bulk-paste" ? "paste" : dialog.kind === "import-file" ? "file" : "single";
+	private submitDialog(dialog: Extract<TuiDialog, { kind: "bulk-paste" | "bulk-raw" | "import-file" | "single-key" }>): void {
+		const mode: ImportMode =
+			dialog.kind === "bulk-paste" ? "paste" : dialog.kind === "bulk-raw" ? "raw" : dialog.kind === "import-file" ? "file" : "single";
 		const { provider, buffer } = dialog;
 		this.session.view.dialog = undefined;
 		this.run(async () => {
@@ -3519,4 +3547,150 @@ export async function openKeyGateTui(ctx: ExtensionContext, controller: KeyGateC
 		return;
 	}
 	await new KeyGateTuiSession(controller).open(ctx);
+}
+
+// ---------------------------------------------------------------------------
+// Masked key entry (shared by the TUI's own cards and `/keygate add`)
+// ---------------------------------------------------------------------------
+
+export interface MaskedKeyPromptOptions {
+	/** What the key is for, e.g. `API key for fireworks/key-1`. */
+	title: string;
+	/** One line under the title; the default says what "masked" means. */
+	hint?: string;
+}
+
+/** How a masked prompt ended. `unavailable` means no interactive terminal took the prompt. */
+export type MaskedKeyResult = { status: "entered"; value: string } | { status: "cancelled" } | { status: "unavailable" };
+
+/**
+ * One-line key entry that never shows more than the last four characters of what was
+ * entered. Pasted text — bracketed paste, even split across several inputs — is inserted as
+ * text and never read as key presses. Deliberately NOT `ctx.ui.input`: that renders its
+ * value as typed, so a key would sit on screen, in scrollback and in recordings.
+ */
+export class MaskedKeyInput implements Component {
+	#value = "";
+	#pasteTail: string | undefined;
+	readonly #host: TuiHost | undefined;
+	readonly #theme: TuiTheme;
+	readonly #options: MaskedKeyPromptOptions;
+	readonly #done: (value: string | undefined) => void;
+
+	constructor(
+		host: TuiHost | undefined,
+		theme: TuiTheme,
+		options: MaskedKeyPromptOptions,
+		done: (value: string | undefined) => void,
+	) {
+		this.#host = host;
+		this.#theme = theme;
+		this.#options = options;
+		this.#done = done;
+	}
+
+	handleInput(data: string): void {
+		if (this.#pasteTail !== undefined) {
+			const end = data.indexOf(PASTE_END);
+			const text = this.#pasteTail + (end === -1 ? data : data.slice(0, end));
+			this.#pasteTail = end === -1 ? text : undefined;
+			if (end === -1) return;
+			this.#insert(text);
+			const rest = data.slice(end + PASTE_END.length);
+			if (rest !== "") this.handleInput(rest);
+			return;
+		}
+		const start = data.indexOf(PASTE_START);
+		if (start === -1) {
+			this.#key(data);
+			return;
+		}
+		const before = data.slice(0, start);
+		const after = data.slice(start + PASTE_START.length);
+		const end = after.indexOf(PASTE_END);
+		if (before !== "") this.#key(before);
+		if (end === -1) {
+			this.#pasteTail = after;
+			return;
+		}
+		this.#insert(after.slice(0, end));
+		const rest = after.slice(end + PASTE_END.length);
+		if (rest !== "") this.handleInput(rest);
+	}
+
+	/** Nothing is cached, so an invalidated frame is simply redrawn. */
+	invalidate(): void {
+		this.#host?.requestRender();
+	}
+
+	render(width: number): string[] {
+		const fit = (line: string): string => truncateToWidth(line, Math.max(1, width));
+		const shown = this.#value === "" ? "" : maskKey(this.#value);
+		return [
+			this.#theme.fg("text", this.#options.title),
+			this.#theme.fg(
+				"muted",
+				this.#options.hint ?? "The key stays masked — only its last four characters are shown.",
+			),
+			`${this.#theme.fg("text", shown)}${this.#theme.fg("accent", "▏")}`,
+			this.#theme.fg("dim", "[Enter] Add   [Esc] Cancel"),
+		].map(fit);
+	}
+
+	/** The raw value entered so far — for tests; the UI only ever renders it masked. */
+	get value(): string {
+		return this.#value;
+	}
+
+	#insert(raw: string): void {
+		this.#value += firstLine(pasteText(raw));
+	}
+
+	#key(data: string): void {
+		if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
+			this.#done(undefined);
+			return;
+		}
+		if (matchesKey(data, "enter")) {
+			this.#done(this.#value.trim());
+			return;
+		}
+		if (matchesKey(data, "backspace")) {
+			this.#value = [...this.#value].slice(0, -1).join("");
+			return;
+		}
+		if (matchesKey(data, "ctrl+u")) {
+			this.#value = "";
+			return;
+		}
+		const text = typedText(data);
+		if (text !== undefined) this.#value += text;
+	}
+}
+
+/**
+ * Ask for one key through the masked prompt. Never falls back to `ctx.ui.input`: when no
+ * interactive terminal can host the prompt the result is `unavailable`, and the caller
+ * says so instead of asking for the secret in the clear.
+ */
+export async function promptMaskedKey(ctx: ExtensionContext, options: MaskedKeyPromptOptions): Promise<MaskedKeyResult> {
+	if (typeof ctx.ui?.custom !== "function") return { status: "unavailable" };
+	let answered = false;
+	try {
+		const value = await ctx.ui.custom<string | undefined>((host, theme, _keybindings, done) =>
+			new MaskedKeyInput(
+				host,
+				theme,
+				options,
+				(result) => {
+					answered = true;
+					done(result);
+				},
+			),
+		);
+		if (!answered) return { status: "unavailable" };
+		return value === undefined ? { status: "cancelled" } : { status: "entered", value };
+	} catch {
+		return { status: "unavailable" };
+	}
 }

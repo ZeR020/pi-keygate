@@ -69,7 +69,9 @@ export function validateCredential(
 ): { credential: OAuthCredential } | { error: string } {
 	if (!isRecord(value)) return { error: "not a JSON object" };
 	if (value.type !== "oauth") {
-		return { error: `type is ${JSON.stringify(value.type)}, expected "oauth"` };
+		// Never serialize the value: a credential object with an opaque secret in the wrong
+		// field would put that secret into a warning, and a warning reaches the user.
+		return { error: `type must be the string "oauth"` };
 	}
 	if (typeof value.access !== "string" || value.access.length === 0) {
 		return { error: "missing or empty `access`" };
@@ -1270,14 +1272,19 @@ function normalizeQuotaEndpoint(
 		warnings,
 	);
 	if (method !== undefined) endpoint.method = method;
-	const authFrom = quotaEnum<"key" | "oauth" | "env" | "none">(
-		value.authFrom,
-		"quota.endpoint.authFrom",
-		QUOTA_AUTH_FROM,
-		poolName,
-		warnings,
-	);
-	if (authFrom !== undefined) endpoint.authFrom = authFrom;
+	if (value.authFrom !== undefined) {
+		// Fail closed: this field decides whether a pooled credential is sent, so a mode
+		// keygate does not understand must drop the endpoint instead of defaulting to
+		// "the pool's credential". The value itself is never quoted — it may be a secret.
+		const authFrom = value.authFrom;
+		if (typeof authFrom !== "string" || !QUOTA_AUTH_FROM.has(authFrom)) {
+			warnings.push(
+				`"${poolName}": "quota.endpoint.authFrom" is not one of "key", "oauth", "env" or "none" — the quota endpoint is ignored, so nothing is sent to it.`,
+			);
+			return undefined;
+		}
+		endpoint.authFrom = authFrom as "key" | "oauth" | "env" | "none";
+	}
 	if (value.scope !== undefined) {
 		warnings.push(
 			`"${poolName}": "quota.endpoint.scope" was removed and is ignored — every entry of the pool is now read once, and only the entry in effect is refreshed after that.`,
@@ -1883,10 +1890,18 @@ function maskedKey(value: string): string {
 	return value.length <= 4 ? "••••" : `••••${value.slice(-4)}`;
 }
 
-/** Parse pasted `.txt` keys (`key` or `label=key` per line), skipping comments/duplicates. */
+/**
+ * Parse pasted `.txt` keys, skipping duplicates.
+ *
+ * Labeled mode (the default) reads `key` or `label=key` per line and skips `#` comments.
+ * Raw mode (`options.raw`) reads every non-empty line as one whole key: no label is ever
+ * split off, nothing is a comment. Use it for credentials that contain `=` — base64 padding
+ * at the end, or `=` inside the key — which labeled mode would reject or cut in two.
+ */
 export function parseBulkKeys(
 	rawText: string,
 	existing: ReadonlyArray<{ name: string; value: string }>,
+	options: { raw?: boolean } = {},
 ): BulkKeyParseResult {
 	const added: ApiKey[] = [];
 	const duplicates: string[] = [];
@@ -1899,11 +1914,11 @@ export function parseBulkKeys(
 
 	for (const rawLine of String(rawText).split(/\r?\n|\r/)) {
 		const line = rawLine.trim();
-		if (!line || line.startsWith("#")) continue;
+		if (!line || (!options.raw && line.startsWith("#"))) continue;
 
 		let label: string | undefined;
 		let keyText = line;
-		const eq = line.indexOf("=");
+		const eq = options.raw ? -1 : line.indexOf("=");
 		if (eq >= 0) {
 			const labelPart = line.slice(0, eq).trim();
 			const keyPart = line.slice(eq + 1).trim();
@@ -1950,6 +1965,7 @@ export function parseBulkKeys(
 export function loadBulkKeysFromFile(
 	filePath: string,
 	existing: ReadonlyArray<{ name: string; value: string }>,
+	options: { raw?: boolean } = {},
 ): BulkKeyParseResult | { error: string } {
 	const target = expandHome(String(filePath ?? "").trim());
 	if (!target) return { error: "empty file path" };
@@ -1960,5 +1976,5 @@ export function loadBulkKeysFromFile(
 		const code = (error as NodeJS.ErrnoException)?.code ?? "read error";
 		return { error: `cannot read ${target} (${code})` };
 	}
-	return parseBulkKeys(text, existing);
+	return parseBulkKeys(text, existing, options);
 }

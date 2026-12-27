@@ -49,7 +49,7 @@ const parseCases = [
 	["status fireworks", "status", ["fireworks"], "status [provider]"],
 	["account fireworks 2", "account", ["fireworks", "2"], "account <provider> [name|index]"],
 	["ADD fireworks key-2", "add", ["fireworks", "key-2"], "add <provider> [name]"],
-	["import fireworks ./keys.txt", "import", ["fireworks", "./keys.txt"], "import <provider> <filePath>"],
+	["import fireworks ./keys.txt --raw", "import", ["fireworks", "./keys.txt", "--raw"], "import <provider> <filePath> [--raw]"],
 	["enable fireworks --all", "enable", ["fireworks", "--all"], "enable <provider> [name|--all]"],
 	["enable fireworks key-1", "enable", ["fireworks", "key-1"], "enable <provider> [name|--all]"],
 	["remove fireworks key-1", "remove", ["fireworks", "key-1"], "remove <provider> <name|index>"],
@@ -306,6 +306,7 @@ const setupScenario = (config) => {
 };
 const makeCtx = (opts = {}) => {
 	const notifications = [];
+	const inputCalls = [];
 	const stored = new Map(Object.entries(opts.stored ?? {}));
 	const providers = opts.providers ?? {};
 	const setCalls = [];
@@ -350,6 +351,7 @@ const makeCtx = (opts = {}) => {
 				notifications.push({ message: String(message), kind: kind ?? "info" });
 			},
 			async input(title, placeholder) {
+				inputCalls.push({ title, placeholder });
 				return typeof opts.input === "function" ? opts.input(title, placeholder) : opts.input;
 			},
 			async select(title, options) {
@@ -361,8 +363,8 @@ const makeCtx = (opts = {}) => {
 			async editor() {
 				return undefined;
 			},
-			async custom() {
-				return undefined;
+			async custom(factory) {
+				return typeof opts.custom === "function" ? opts.custom(factory) : undefined;
 			},
 			setStatus() {},
 			theme: { fg: (_color, text) => text },
@@ -373,8 +375,35 @@ const makeCtx = (opts = {}) => {
 		modelRegistry: registry,
 		model: { provider: opts.activeProvider ?? "fireworks", id: "m1" },
 	};
-	return { ctx, notifications, stored, registry, setCalls, removeCalls };
+	return { ctx, notifications, inputCalls, stored, registry, setCalls, removeCalls };
 };
+
+/**
+ * Drive a component mounted through `ctx.ui.custom`: feed it `sequence`, keep every frame it
+ * renders, and resolve with whatever its `done` callback is given (undefined = cancelled).
+ */
+const drive = (frames, sequence) => async (factory) =>
+	new Promise((resolve) => {
+		let finished = false;
+		let result;
+		const component = factory(
+			{ requestRender() {}, terminal: { rows: 24, columns: 80 } },
+			{ fg: (_color, text) => text, bold: (text) => text },
+			{},
+			(value) => {
+				finished = true;
+				result = value;
+				resolve(value);
+			},
+		);
+		frames.push(component.render(80).join("\n"));
+		for (const data of sequence) {
+			if (finished) break;
+			component.handleInput(data);
+			frames.push(component.render(80).join("\n"));
+		}
+		if (!finished) resolve(undefined);
+	});
 const makeController = (opts = {}) => {
 	let config = opts.config ? structuredClone(opts.config) : undefined;
 	const runtimes = opts.runtimes ?? new Map();
@@ -733,8 +762,8 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 		},
 	]);
 	setupScenario(config);
-	const inputs = ["sk-new-2222", "sk-fresh-3333"];
-	const { ctx, notifications } = makeCtx({ input: () => inputs.shift() });
+	const sequences = [[..."sk-new-2222", "\r"], [..."sk-fresh-3333", "\r"]];
+	const { ctx, notifications } = makeCtx({ custom: (factory) => drive([], sequences.shift() ?? [])(factory) });
 	const { controller, calls } = makeController({ config });
 	await handleKeyGateCommand("add fireworks key-1", ctx, controller);
 	const afterUpdate = JSON.parse(readFileSync(process.env.PI_KEYGATE_CONFIG, "utf8"));
@@ -1030,6 +1059,123 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 		"#3 quota CLI output sanitizes credential-bearing probe errors",
 		!rendered.includes("sk-secret-1234") && !rendered.includes("?key=") && rendered.includes("api.example"),
 		rendered,
+	);
+}
+
+// ---------------------------------------------------------------------------
+// M3: /keygate add enters a key through a masked prompt, never an unmasked input
+// ---------------------------------------------------------------------------
+
+{
+	const config = makeConfig([{ name: "fireworks", kind: "keys", keys: [{ name: "key-1", value: "sk-old-1111" }] }]);
+	const scenario = setupScenario(config);
+	const opaque = "OpaqueValue=With=Equals1234";
+	const frames = [];
+	const { ctx, notifications, inputCalls } = makeCtx({ custom: drive(frames, [...opaque, "\r"]) });
+	const { controller, calls } = makeController({ config });
+	await handleKeyGateCommand("add fireworks key-1", ctx, controller);
+	const after = scenario.read();
+	check(
+		"M3: the masked prompt stores exactly what was entered",
+		after.providers[0].keys[0].value === opaque && calls.reloadAll === 1,
+		JSON.stringify(after.providers[0].keys),
+	);
+	check("M3: a key is never requested through ctx.ui.input", inputCalls.length === 0, JSON.stringify(inputCalls));
+	check(
+		"M3: no rendered frame shows more than the last four characters",
+		frames.length > 2 && frames.every((frame) => !frame.includes(opaque) && !frame.includes(opaque.slice(0, -4))),
+		JSON.stringify(frames),
+	);
+	check(
+		"M3: the prompt says so and the result is still reported",
+		frames.length > 0 && frames[0].includes("masked") && notifications.some((entry) => /updated key-1 in fireworks/.test(entry.message)),
+		JSON.stringify({ first: frames[0], notifications }),
+	);
+}
+
+{
+	// A pasted key (bracketed paste, arriving in two chunks) goes in whole; Esc cancels.
+	const config = makeConfig([{ name: "fireworks", kind: "keys", keys: [] }]);
+	const scenario = setupScenario(config);
+	const padded = "QUJDREVGR0hJSktMTU5PUA==";
+	const frames = [];
+	const paste = ["\u001b[200~QUJDREVGR0h", "JSktMTU5PUA==\u001b[201~", "\r"];
+	const { ctx, inputCalls } = makeCtx({ custom: drive(frames, paste) });
+	const { controller, calls } = makeController({ config });
+	await handleKeyGateCommand("add fireworks", ctx, controller);
+	const after = scenario.read();
+	check(
+		"M3: a pasted padded key is stored whole, never split into a label",
+		after.providers[0].keys.length === 1 &&
+			after.providers[0].keys[0].value === padded &&
+			/^key-\d+$/.test(after.providers[0].keys[0].name) &&
+			calls.reloadAll === 1,
+		JSON.stringify(after.providers[0].keys),
+	);
+	check(
+		"M3: a split paste is never read as key presses and stays masked",
+		inputCalls.length === 0 && frames.every((frame) => !frame.includes("QUJD")),
+		JSON.stringify(frames),
+	);
+
+	const cancelFrames = [];
+	const cancelCtx = makeCtx({ custom: drive(cancelFrames, [..."sk-cancelled-0001", "\u001b"]) });
+	await handleKeyGateCommand("add fireworks", cancelCtx.ctx, controller);
+	check(
+		"M3: Esc cancels and adds nothing",
+		JSON.parse(readFileSync(process.env.PI_KEYGATE_CONFIG, "utf8")).providers[0].keys.length === 1 &&
+			cancelCtx.notifications.some((entry) => /cancelled/.test(entry.message)),
+		JSON.stringify(cancelCtx.notifications),
+	);
+}
+
+{
+	// Without an interactive terminal there is no safe way to ask for a secret.
+	const config = makeConfig([{ name: "fireworks", kind: "keys", keys: [] }]);
+	const scenario = setupScenario(config);
+	const { ctx, notifications, inputCalls } = makeCtx();
+	const { controller } = makeController({ config });
+	await handleKeyGateCommand("add fireworks", ctx, controller);
+	check(
+		"M3: headless key entry is refused instead of falling back to an unmasked input",
+		scenario.read().providers[0].keys.length === 0 &&
+			inputCalls.length === 0 &&
+			notifications.some((entry) => /keygate import/.test(entry.message)),
+		JSON.stringify(notifications),
+	);
+}
+
+
+// ---------------------------------------------------------------------------
+// L3: /keygate import --raw reads every line as one whole key
+// ---------------------------------------------------------------------------
+{
+	const padded = "QUJDREVGR0hJSktMTU5PUA==";
+	const internal = "ab=cd=ef=ghijklmnop";
+	const config = makeConfig([{ name: "fireworks", kind: "keys", keys: [{ name: "existing", value: "sk-existing-1" }] }]);
+	const scenario = setupScenario(config);
+	const file = join(scenario.dir, "padded.txt");
+	writeFileSync(file, [padded, internal].join("\n"));
+	const { ctx, notifications } = makeCtx();
+	const { controller, calls } = makeController({ config });
+	await handleKeyGateCommand(`import fireworks ${file}`, ctx, controller);
+	const labeled = calls.addKeysBulk[0];
+	check(
+		"L3: labeled import keeps its label=key reading (which rejects or splits '=' keys)",
+		calls.addKeysBulk.length === 1 &&
+			same(labeled.keys.map((entry) => entry.value), ["cd=ef=ghijklmnop"]) &&
+			notifications.some((entry) => /1 invalid/.test(entry.message)),
+		JSON.stringify({ labeled, notifications }),
+	);
+	await handleKeyGateCommand(`import fireworks ${file} --raw`, ctx, controller);
+	const bulk = calls.addKeysBulk.at(-1);
+	check(
+		"L3: import --raw forwards padded and '='-bearing keys whole",
+		calls.addKeysBulk.length === 2 &&
+			bulk.provider === "fireworks" &&
+			same(bulk.keys.map((entry) => entry.value), [padded, internal]) &&
+			bulk.keys.every((entry) => /^key-\d+$/.test(entry.name)),
+		JSON.stringify(bulk),
 	);
 }
 
