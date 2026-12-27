@@ -1,6 +1,6 @@
 <div align="center">
 
-# pi-keygate
+# Pi-keygate
 
 Manage multiple API keys and OAuth accounts per provider in [pi](https://pi.dev), with automatic failover when a credential runs out of credits or stops working.
 
