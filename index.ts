@@ -1833,6 +1833,13 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			customTriggers: rt.rotationTriggers,
 		});
 		const now = Date.now();
+
+		// A failure that cannot be helped by rotating retires an earlier rotation's retry
+		// continuation, so a stale continue never fires on an oversized request or an overload.
+		if (classification.action === "overloaded" || classification.action === "ignore") {
+			rt.pendingContinue = false;
+		}
+
 		if (classification.action === "overloaded") {
 			for (const key of rt.keys) markOverloaded(key, config.overloadedCooldownMs, now);
 			trace(

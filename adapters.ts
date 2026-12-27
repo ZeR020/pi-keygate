@@ -18,8 +18,14 @@ interface ClassifiedError {
 
 const OVERLOADED_RE = /\boverloaded\b/i;
 const REFRESH_FAILED_RE = /OAuth refresh failed|token refresh failed|OAuth token request failed|re-?authenticate|invalid_grant|token has been revoked|refresh token/i;
-const BILLING_DEPLETED_RE = /insufficient_quota|insufficient[_\s]+credits?|credit_balance_exhausted|(?:credit|available)\s+balance\s+(?:is\s+)?(?:too\s+low|exhausted|zero|depleted|empty|\$?0+(?:\.0+)?(?![\d.]))|insufficient\s+available\s+balance|no\s+available\s+balance|out\s+of\s+credits?|out of budget|insufficient budget|payment required|billing\s+(?:account\s+)?(?:depleted|exhausted|disabled|hard limit)|billing hard limit|account\s+(?:is\s+)?(?:depleted|in arrears)|no credits/i;
+const BILLING_DEPLETED_RE = /insufficient_quota|insufficient[_\s]+credits?|credit_balance_exhausted|(?:credit|available)\s+balance\s+(?:is\s+)?(?:too\s+low|exhausted|zero|depleted|empty|\$?0+(?:\.0+)?(?![\d.]))|insufficient\s+available\s+balance|no\s+available\s+balance|out\s+of\s+credits?|out of budget|insufficient budget|billing\s+(?:account\s+)?(?:depleted|exhausted|disabled|hard limit)|billing hard limit|account\s+(?:is\s+)?(?:depleted|in arrears)|no credits/i;
 const TRANSIENT_LIMIT_RE = /(?:requests?|tokens?|queries|calls?)\s*(?:\/|per\s+)(?:min|minute|sec|second|hour|day)|\b(?:rpm|tpm|rpd|tpd)\b|too many requests|rate.?limit/i;
+
+const BILLING_PAYMENT_REQUIRED_RE = /\bpayment required\b/i;
+// Informational wording ("no credits were charged", "no payment required") says nothing
+// was billed, so it is removed before depletion is read; real wording ("no credits
+// remaining", "payment required") has no such verb and stays.
+const BILLING_NEGATED_RE = /\bno\s+(?:credits?|payments?|charges?|fees?)\b(?:\s+(?:were|was|are|is|will|be|been|have|has|had|to|of|for|on|this|that|your|the|request))*\s+(?:charged|required|applied|deducted|billed|incurred|debited|used)\b/gi;
 const OAUTH_USAGE_LIMIT_RE = /quota exceeded|usage limit/i;
 const RATE_LIMITED_RE = /rate.?limit|too many requests/i;
 const UNAUTHORIZED_RE = /unauthorized|forbidden|invalid_api_key/i;
@@ -45,6 +51,16 @@ const parseStatus = (msg: string): number => {
 		if (match) return Number(match[1]);
 	}
 	return 0;
+};
+
+/**
+ * Explicit depletion evidence. Informational wording is removed first, and inside a 429
+ * "payment required" is only the 402 reason phrase quoted by a rate-limit message, never
+ * proof of a spent balance.
+ */
+const billingDepleted = (msg: string, status: number): boolean => {
+	const text = msg.replace(BILLING_NEGATED_RE, " ");
+	return BILLING_DEPLETED_RE.test(text) || (status !== 429 && BILLING_PAYMENT_REQUIRED_RE.test(text));
 };
 
 const makeResult = (
@@ -127,7 +143,8 @@ const NEURALWATT: ProviderAdapter = {
 			return makeResult("quota", 402, "402 credit balance exhausted", poolKind);
 		}
 		if (NW_IGNORE_RE.test(msg)) return makeResult("ignore", status, "temporary hold or scoped allowance", poolKind);
-		if (NW_QUOTA_RE.test(msg)) return makeResult("quota", status || 402, "credit balance exhausted", poolKind);
+		// Negated/informational wording ("no payment required") is not depletion evidence.
+		if (NW_QUOTA_RE.test(msg.replace(BILLING_NEGATED_RE, " "))) return makeResult("quota", status || 402, "credit balance exhausted", poolKind);
 		return undefined;
 	},
 };
@@ -278,10 +295,11 @@ export function classifyProviderError(args: {
 	}
 	// Generic split: explicit billing depletion is persistent; transient RPM/TPM
 	// and rate-limit wording wins over generic "plan and billing details" advice.
-	if (status === 429 && TRANSIENT_LIMIT_RE.test(msg) && !BILLING_DEPLETED_RE.test(msg)) {
+	const depleted = billingDepleted(msg, status);
+	if (status === 429 && TRANSIENT_LIMIT_RE.test(msg) && !depleted) {
 		return gate(makeResult("rate-limited", 429, "rate limited", poolKind), triggers);
 	}
-	if (BILLING_DEPLETED_RE.test(msg) || status === 402) {
+	if (depleted || status === 402) {
 		return gate(makeResult("quota", status || 402, "billing depleted", poolKind), triggers);
 	}
 	if (OAUTH_USAGE_LIMIT_RE.test(msg)) {

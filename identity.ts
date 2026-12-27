@@ -233,9 +233,10 @@ const SENSITIVE_IDENTITY_SEGMENTS: ReadonlySet<string> = new Set([
 function hasSensitiveIdentitySegment(path: string): boolean {
 	return path.split(/[^a-zA-Z0-9]+/).filter(Boolean).some((part) => {
 		// Case-folding catches arbitrary capitalization (ReFrEsH); camel splitting
-		// catches normal camelCase (refreshToken) without substring matching.
+		// catches camelCase (refreshToken) and acronym prefixes (IDToken, APIToken) exactly.
 		if (SENSITIVE_IDENTITY_SEGMENTS.has(part.toLowerCase())) return true;
 		return part
+			.replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
 			.replace(/([a-z0-9])([A-Z])/g, "$1.$2")
 			.toLowerCase()
 			.split(/[^a-z0-9]+/)

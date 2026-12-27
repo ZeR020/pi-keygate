@@ -252,12 +252,17 @@ export class QuotaProbes {
 			// should name the mistake rather than the 401 it causes.
 			return { error: "quota endpoint sends no body on GET; use POST", at: now };
 		}
-		const authSecret = endpoint?.authFrom === "env" && endpoint.authEnv ? this.#env[endpoint.authEnv] : undefined;
+		const requestSecrets: (string | undefined)[] = [
+			endpoint?.authFrom === "env" && endpoint.authEnv ? this.#env[endpoint.authEnv] : undefined,
+		];
 		let request: ReturnType<typeof buildRequest>;
 		try {
+			// Env values interpolated into endpoint headers are credentials too (authFrom: "none"
+			// probes still send them), so they are resolved with the request and redacted with it.
+			requestSecrets.push(...headerEnvSecrets(endpoint?.headers, this.#env));
 			request = buildRequest(ctx, this.#env);
 		} catch (error) {
-			return { error: errorText(error, ctx, authSecret), at: now };
+			return { error: errorText(error, ctx, requestSecrets), at: now };
 		}
 		if (!request) {
 			return { error: "quota endpoint is not usable (missing url or credential)", at: now };
@@ -271,7 +276,7 @@ export class QuotaProbes {
 		const policy = retryPolicy(ctx.cfg);
 		let waited = 0;
 		let retries = 0;
-		let outcome: QuotaProbeResult | Retryable = await this.#attempt(ctx, request, now, authSecret);
+		let outcome: QuotaProbeResult | Retryable = await this.#attempt(ctx, request, now, requestSecrets);
 		while (isRetryable(outcome) && policy && retries < policy.maxRetries) {
 			const step = policy.steps[retries % policy.steps.length];
 			if (!step) break;
@@ -282,7 +287,7 @@ export class QuotaProbes {
 				if (ms > 0) await sleep(ms);
 			}
 			retries += 1;
-			outcome = await this.#attempt(ctx, request, now, authSecret);
+			outcome = await this.#attempt(ctx, request, now, requestSecrets);
 		}
 		return isRetryable(outcome) ? { error: outcome.error, at: now } : outcome;
 	}
@@ -292,7 +297,7 @@ export class QuotaProbes {
 		ctx: ProbeContext,
 		request: NonNullable<ReturnType<typeof buildRequest>>,
 		now: number,
-		authSecret: string | undefined,
+		requestSecrets: readonly (string | undefined)[],
 	): Promise<QuotaProbeResult | Retryable> {
 		let abortTimer: ReturnType<typeof setTimeout> | undefined;
 		let guardTimer: ReturnType<typeof setTimeout> | undefined;
@@ -338,7 +343,7 @@ export class QuotaProbes {
 		} catch (error) {
 			// An abort here is ours by construction (nothing else holds the controller),
 			// so a transport's own abort wording is normalized to the same phrase.
-			return { retry: true, error: controller.signal.aborted ? "timed out" : errorText(error, ctx, authSecret) };
+			return { retry: true, error: controller.signal.aborted ? "timed out" : errorText(error, ctx, requestSecrets) };
 		} finally {
 			clearTimeout(abortTimer);
 			clearTimeout(guardTimer);
@@ -358,7 +363,7 @@ export class QuotaProbes {
 			if (!snapshot) return { error: "endpoint returned no recognisable quota fields", at: now };
 			return { snapshot, at: now };
 		} catch (error) {
-			return { error: errorText(error, ctx, authSecret), at: now };
+			return { error: errorText(error, ctx, requestSecrets), at: now };
 		}
 	}
 
@@ -388,7 +393,23 @@ function isRetryable(outcome: QuotaProbeResult | Retryable): outcome is Retryabl
 	return "retry" in outcome;
 }
 
-function errorText(error: unknown, ctx: ProbeContext | undefined, authSecret: string | undefined): string {
+/** Env values an endpoint's header templates interpolate; credentials the error text must not echo. */
+function headerEnvSecrets(
+	headers: Record<string, string> | undefined,
+	env: Record<string, string | undefined>,
+): string[] {
+	const secrets: string[] = [];
+	for (const template of Object.values(headers ?? {})) {
+		if (typeof template !== "string") continue;
+		for (const match of template.matchAll(/\{\{\s*env\.([A-Za-z0-9_.-]+)\s*\}\}/g)) {
+			const value = env[match[1] ?? ""];
+			if (typeof value === "string" && value) secrets.push(value);
+		}
+	}
+	return secrets;
+}
+
+function errorText(error: unknown, ctx: ProbeContext | undefined, requestSecrets: readonly (string | undefined)[]): string {
 	const secrets: string[] = [];
 	if (ctx) {
 		if (ctx.entry.value) secrets.push(ctx.entry.value);
@@ -396,7 +417,9 @@ function errorText(error: unknown, ctx: ProbeContext | undefined, authSecret: st
 		if (typeof access === "string" && access) secrets.push(access);
 		const refresh = ctx.entry.credential?.refresh;
 		if (typeof refresh === "string" && refresh) secrets.push(refresh);
-		if (typeof authSecret === "string" && authSecret) secrets.push(authSecret);
+	}
+	for (const secret of requestSecrets) {
+		if (typeof secret === "string" && secret) secrets.push(secret);
 	}
 	return sanitizeErrorText(error, secrets);
 }

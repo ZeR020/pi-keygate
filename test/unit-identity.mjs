@@ -499,6 +499,24 @@ check(
 	accountNameLabel(colonCredential, "session.credential:value") === undefined,
 	String(accountNameLabel(colonCredential, "session.credential:value")),
 );
+
+// Wave 10 #2: acronym-prefixed camelCase segments (IDToken, APIToken) are sensitive too.
+check(
+	"#10 acronym-prefixed camelCase sensitive segments are recognized",
+	["session.IDToken", "session.APIToken", "session.APIKey", "access:session.IDToken", "id_token:session.APIToken"]
+		.every((path) => isSensitiveIdentityVia(path)),
+);
+check(
+	"#10 safe acronym-prefixed identity fields remain usable",
+	["userID", "accountID", "email", "profile.displayName", "access:email", "id_token:preferred_username"]
+		.every((path) => !isSensitiveIdentityVia(path)),
+);
+const acronymToken = cred({ access: "opaque", session: { IDToken: "ACRONYM_ID_TOKEN_SECRET" } });
+check(
+	"#10 accountNameLabel refuses acronym-prefixed session.IDToken",
+	accountNameLabel(acronymToken, "session.IDToken") === undefined,
+	String(accountNameLabel(acronymToken, "session.IDToken")),
+);
 const opaqueWithRefresh = cred({ access: "opaque", refresh: "REFRESH_SECRET_NAME_XYZ" });
 check(
 	"#1 accountNameLabel refuses a sensitive identityPath value",

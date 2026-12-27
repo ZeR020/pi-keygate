@@ -657,5 +657,56 @@ is(
 	);
 }
 
+// --- Wave 10 #3: negated/informational billing wording, and "payment required" inside a 429
+{
+	for (const message of [
+		"429 RPM exceeded; no credits were charged",
+		"429 requests per minute exceeded; no payment required",
+		"429 requests per minute exceeded; no payment is required",
+		"429 requests per minute exceeded; no charges have been applied",
+	]) {
+		is(`generic: informational billing wording never exhausts a key: ${message}`, classify("gemini", "keys", message), {
+			action: "rate-limited",
+			status: 429,
+			persistentExhaust: false,
+		});
+	}
+	is("generic: 429 quoting the payment-required phrase is rate-limited", classify("gemini", "keys", "429 Payment Required"), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+	});
+	is("generic: real 402 payment required still exhausts keys", classify("gemini", "keys", "402 Payment Required"), {
+		action: "quota",
+		status: 402,
+		persistentExhaust: true,
+	});
+	is("generic: insufficient credits inside a 429 still exhausts keys", classify("gemini", "keys", "429 requests per minute exceeded; insufficient credits"), {
+		action: "quota",
+		status: 429,
+		persistentExhaust: true,
+	});
+	is("generic: no credits remaining inside a 429 still exhausts keys", classify("gemini", "keys", "429 requests per minute exceeded; no credits remaining"), {
+		action: "quota",
+		status: 429,
+		persistentExhaust: true,
+	});
+	is("generic: payment required outside a 429 still exhausts keys", classify("gemini", "keys", "payment required"), {
+		action: "quota",
+		status: 402,
+		persistentExhaust: true,
+	});
+
+	is("neuralwatt: negated payment-required wording never exhausts a key", classify("neuralwatt", "keys", "no payment required"), {
+		action: "ignore",
+		persistentExhaust: false,
+	});
+	is("neuralwatt: affirmative payment required still exhausts keys", classify("neuralwatt", "keys", "payment required"), {
+		action: "quota",
+		status: 402,
+		persistentExhaust: true,
+	});
+}
+
 console.log(`\n${checks - failures}/${checks} adapter checks pass`);
 if (failures > 0) process.exit(1);

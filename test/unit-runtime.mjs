@@ -778,6 +778,50 @@ try {
 		);
 	}
 
+	// Wave 10 #1: a later non-rotating failure cancels an earlier rotation's continuation.
+	{
+		const runStaleContinuation = async (name, secondError) => {
+			scenario(`stale-continuation-${name}`, {
+				leases: false,
+				providers: [{
+					name: "neuralwatt",
+					keys: [
+						{ name: "A", value: "sk-aaaaaaaa" },
+						{ name: "B", value: "sk-bbbbbbbb" },
+					],
+				}],
+			});
+			const mock = makeMock({ providers: { neuralwatt: defaultProvider("neuralwatt") }, activeProvider: "neuralwatt" });
+			await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+			await mock.call("message_end", errorMessage("neuralwatt", "401 Unauthorized"), mock.ctx);
+			const runtime = mock.controller.getRuntimes().get("neuralwatt");
+			const rotations = mock.setCalls.length;
+			await mock.call("message_end", errorMessage("neuralwatt", secondError), mock.ctx);
+			const settle = await mock.call(
+				"agent_before_settle",
+				settleEvent([userMessageIn(), assistantErrorIn("e-error", "neuralwatt")], false, []),
+				mock.ctx,
+			);
+			return { mock, runtime, rotations, settle };
+		};
+
+		for (const [name, secondError] of [
+			["ignore", "429 tpm_uncached_request_too_large"],
+			["overloaded", "503 fleet_capacity"],
+		]) {
+			const stale = await runStaleContinuation(name, secondError);
+			check(
+				`stale continuation: a later ${name} failure cancels the earlier rotation's retry continuation`,
+				stale.runtime?.pendingContinue === false && stale.settle === undefined && stale.mock.setCalls.length === stale.rotations,
+				JSON.stringify({
+					pendingContinue: stale.runtime?.pendingContinue,
+					settle: stale.settle,
+					calls: stale.mock.setCalls.map((entry) => entry.apiKey),
+				}),
+			);
+		}
+	}
+
 	// -----------------------------------------------------------------------
 	// 6. agent_before_settle clean context_edit path + fallback
 	// -----------------------------------------------------------------------

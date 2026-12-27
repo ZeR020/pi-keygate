@@ -3235,6 +3235,32 @@ if (configImportError === undefined) {
 		JSON.stringify({ sent: transport.calls[0]?.init.headers.Authorization, error: result.error }),
 	);
 }
+
+// Wave 10 #4: env values interpolated into endpoint headers are secrets too.
+{
+	const headerSecret = "headerEnvSecret1234";
+	const replacementSecret = "replacementHeaderSecret";
+	const env = { QUOTA_HEADER_TOKEN: headerSecret };
+	const cfg = {
+		...tokenharborCfg,
+		endpoint: {
+			...tokenharborCfg.endpoint,
+			authFrom: "none",
+			headers: { "X-Api-Key": "{{env.QUOTA_HEADER_TOKEN}}" },
+		},
+	};
+	const transport = fakeFetch(() => {
+		env.QUOTA_HEADER_TOKEN = replacementSecret;
+		throw new Error(`upstream rejected header key ${headerSecret}`);
+	});
+	const result = await new QuotaProbes({ fetchImpl: transport.impl, env }).probe(keyCtx(cfg), NOW);
+	check(
+		"#10 interpolated env header value is redacted even with authFrom none",
+		transport.calls[0]?.init.headers["X-Api-Key"] === headerSecret &&
+			result.error?.includes("[redacted]") && !result.error.includes(headerSecret) && !result.error.includes(replacementSecret),
+		JSON.stringify({ sent: transport.calls[0]?.init.headers["X-Api-Key"], error: result.error }),
+	);
+}
 console.log(
 	`\n${checks - failures}/${checks} quota checks pass` +
 		(configImportError === undefined ? "" : " (sections 9 and 10, config.ts, were SKIPPED — see above)"),
