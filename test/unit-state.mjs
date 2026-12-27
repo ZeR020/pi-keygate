@@ -15,7 +15,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 
 const {
@@ -526,6 +526,71 @@ try {
 			"state partial-write failure removes the owned temp and preserves the original",
 			injected && result.ok === false && /ENOSPC/.test(result.error) && readFileSync(partialState, "utf8") === partialSeed && leftovers.length === 0,
 			JSON.stringify({ injected, result, leftovers }),
+		);
+	}
+
+	// ------------------------------------------------------------------------
+	// M7: a relative state path must not strand its own lock, and a release whose
+	// guard cannot be taken must not strand the lock either
+	// ------------------------------------------------------------------------
+	{
+		const rel = `./${join(relative(process.cwd(), baseDir), "m7-relative.json")}`;
+		const first = saveActive("fireworks", "key-1", rel);
+		const second = saveActive("fireworks", "key-2", rel);
+		check(
+			"M7: a relative state path can be written twice in a row",
+			first.ok === true && second.ok === true && loadState(rel).state.providers.fireworks?.active === "key-2",
+			JSON.stringify({ rel, first, second, state: loadState(rel).state }),
+		);
+		const leftovers = readdirSync(baseDir).filter((name) => name.startsWith("m7-relative.json.lock"));
+		check("M7: ...and neither the lock nor a reclaim guard is left behind", leftovers.length === 0, JSON.stringify(leftovers));
+
+		// A live foreign guard next to the lock makes the release guard unobtainable.
+		const guarded = join(baseDir, "m7-guarded.json");
+		writeFileSync(guarded, JSON.stringify(emptyState(), null, 2) + "\n", { mode: 0o600 });
+		const guardFile = `${guarded}.lock.reclaim.${process.pid}.foreign`;
+		writeFileSync(guardFile, `${process.pid}:foreign\n`, { mode: 0o600 });
+		const g1 = saveActive("fireworks", "key-1", guarded);
+		const g2 = saveActive("fireworks", "key-2", guarded);
+		check(
+			"M7: a release whose reclaim guard cannot be taken still frees its own lock",
+			g1.ok === true && g2.ok === true && loadState(guarded).state.providers.fireworks?.active === "key-2" && !existsSync(`${guarded}.lock`) && existsSync(guardFile),
+			JSON.stringify({ g1, g2, lock: existsSync(`${guarded}.lock`) }),
+		);
+		rmSync(guardFile, { force: true });
+	}
+
+	// ------------------------------------------------------------------------
+	// M8: only a state file keygate recognizes is ever modified
+	// ------------------------------------------------------------------------
+	{
+		const unrelated = [
+			["an unrelated object", JSON.stringify({ tokens: { openai: { type: "oauth", access: "a", refresh: "r", expires: 1 } }, note: "keep me" }, null, 2)],
+			["a newer version", JSON.stringify({ version: 2, providers: { fireworks: { active: "key-1" } } }, null, 2)],
+			["an empty object", "{}"],
+		];
+		for (const [label, content] of unrelated) {
+			const file = join(baseDir, `m8-${label.replace(/\s+/g, "-")}.json`);
+			writeFileSync(file, content, { mode: 0o600 });
+			const loaded = loadState(file);
+			const saved = saveActive("fireworks", "key-1", file);
+			check(
+				`M8: ${label} is not keygate state — refused, bytes untouched`,
+				loaded.corrupt === true &&
+					deepEqual(loaded.state, emptyState()) &&
+					saved.ok === false &&
+					typeof saved.error === "string" &&
+					readFileSync(file, "utf-8") === content,
+				JSON.stringify({ loaded, saved }),
+			);
+		}
+		const current = join(baseDir, "m8-v1.json");
+		writeFileSync(current, JSON.stringify({ version: 1, providers: {} }) + "\n", { mode: 0o600 });
+		const written = saveActive("fireworks", "key-1", current);
+		check(
+			"M8: a version-1 state file is still writable",
+			written.ok === true && loadState(current).state.providers.fireworks?.active === "key-1",
+			JSON.stringify(written),
 		);
 	}
 } finally {

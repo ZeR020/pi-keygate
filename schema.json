@@ -195,6 +195,7 @@
       "additionalProperties": true
     },
     "accountCredential": {
+      "description": "An OAuth credential object, or a string holding one: @file, $VAR, or inline JSON. A credential held in a string is read once and never rewritten by automatic refresh write-back — use an object (or $ENV / @file) for an entry that should be kept current.",
       "oneOf": [
         { "$ref": "#/$defs/oauthCredential" },
         {
@@ -265,7 +266,7 @@
         "authPrefix": { "type": "string", "default": "Bearer " },
         "headers": { "type": "object", "additionalProperties": { "type": "string" } },
         "body": {},
-        "timeoutMs": { "type": "integer", "minimum": 1, "default": 10000 },
+        "timeoutMs": { "type": "integer", "minimum": 1, "maximum": 60000, "default": 10000 },
         "onerror": {
           "type": "object",
           "properties": {
@@ -300,6 +301,12 @@
         "pick": { "type": "object", "additionalProperties": { "type": ["string", "number"] } }
       },
       "required": ["id"],
+      "anyOf": [
+        { "required": ["used"] },
+        { "required": ["limit"] },
+        { "required": ["remaining"] },
+        { "required": ["usedPct"] }
+      ],
       "additionalProperties": { "$ref": "#/$defs/quotaPath" }
     },
     "quotaPath": {

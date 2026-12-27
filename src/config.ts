@@ -29,26 +29,40 @@ import type {
 	TriggerPolicy,
 } from "./types.ts";
 import { detectIdentity, resolveUserPath, validateIdentityPath } from "./identity.ts";
-import { acquireReclaimGuard, isLiveOwnerPayload, releaseReclaimGuard } from "./guard.ts";
+import { acquireReclaimGuard, isLiveOwnerPayload, releaseReclaimGuard, removeOwnedFile } from "./guard.ts";
 import { isOAuthCredential } from "./oauth.ts";
 
 export type ConfigUpdateResult = { updated: number } | { error: string };
 
-/** Expand `$NAME` / `${NAME}`; `$$` is a literal `$` and unresolved names stay verbatim. */
-export function expandEnv(value: string): string {
-	if (!value.includes("$")) return value;
-	return value.replace(
+/**
+ * Expand `$NAME` / `${NAME}`; `$$` is a literal `$` and unresolved names stay verbatim.
+ *
+ * `unresolved` reports what THIS pass could not resolve. The expanded result is never
+ * scanned again: a legitimate secret that happens to contain `$word`, and the `$` an
+ * escaped `$$` leaves behind, are both values — not references.
+ */
+function expandEnvTracked(value: string): { value: string; unresolved: boolean } {
+	if (!value.includes("$")) return { value, unresolved: false };
+	let unresolved = false;
+	const expanded = value.replace(
 		/\$\$|\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g,
 		(match, braced, bare) => {
 			if (match === "$$") return "$";
 			const name: string = braced ?? bare;
-			return process.env[name] ?? `$${name}`;
+			const resolved = process.env[name];
+			if (resolved === undefined) {
+				unresolved = true;
+				return `$${name}`;
+			}
+			return resolved;
 		},
 	);
+	return { value: expanded, unresolved };
 }
 
-function hasUnresolvedRef(value: string): boolean {
-	return /\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/.test(value);
+/** Expand `$NAME` / `${NAME}`; `$$` is a literal `$` and unresolved names stay verbatim. */
+export function expandEnv(value: string): string {
+	return expandEnvTracked(value).value;
 }
 
 function expandHome(value: string): string {
@@ -115,11 +129,11 @@ export function parseAccountCredential(
 		}
 	}
 
-	const expanded = expandEnv(raw);
-	if (hasUnresolvedRef(expanded)) {
+	const expanded = expandEnvTracked(raw);
+	if (expanded.unresolved) {
 		return { error: "references an environment variable that is not set" };
 	}
-	const trimmed = expanded.trim();
+	const trimmed = expanded.value.trim();
 	if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
 		return { error: "environment value is not a JSON object" };
 	}
@@ -211,15 +225,21 @@ function acquireWriteLock(lock: string): LockOwnership | undefined {
 }
 
 function releaseWriteLock(lock: string, ownership: LockOwnership): void {
-	const guard = acquireReclaimGuard(lock);
-	if (!guard) return;
-	try {
-		const current = snapshotFile(lock);
-		if (current && current.payload === ownership.payload && current.stat.dev === ownership.dev && current.stat.ino === ownership.ino) {
-			fs.rmSync(lock, { force: true });
+	let guard = acquireReclaimGuard(lock);
+	if (!guard) {
+		// Same rule as the state file: retry briefly, then free OUR OWN lock (verified by
+		// payload and inode) rather than leaving it behind for the rest of the TTL.
+		for (let attempt = 0; attempt < 3 && !guard; attempt += 1) {
+			sleepSync(CONFIG_LOCK_WAIT_MS);
+			guard = acquireReclaimGuard(lock);
 		}
-	} catch {
-		// Best effort; a leftover lock is reclaimed once past the TTL.
+		if (!guard) {
+			removeOwnedFile(lock, ownership);
+			return;
+		}
+	}
+	try {
+		removeOwnedFile(lock, ownership);
 	} finally {
 		releaseReclaimGuard(lock, guard);
 	}
@@ -565,16 +585,22 @@ export function writeBackTriggers(
 		if (typeof providerName !== "string") return false;
 		const provider = findProvider(parsed, providerName);
 		if (!provider) return false;
-		const before = JSON.stringify(provider.triggers);
+		const before = JSON.stringify([provider.triggers, provider.rotateOnQuota]);
 		const next = sanitizeTriggerMap(provider.triggers);
+		let touchedQuota = false;
 		for (const [key, value] of Object.entries(patch)) {
 			if (!TRIGGER_KEYS.includes(key as keyof TriggerPolicy)) continue;
 			if (typeof value === "boolean") next[key] = value;
 			else if (value === undefined) delete next[key];
+			if (key === "quota") touchedQuota = true;
 		}
 		if (Object.keys(next).length === 0) delete provider.triggers;
 		else provider.triggers = next;
-		changed = JSON.stringify(provider.triggers) !== before;
+		// The legacy alias is not a second setting: left in place it would take effect again
+		// on the next load and undo the choice just written. So an explicit edit (set OR
+		// inherit) of the modern quota trigger retires it. Other triggers leave it alone.
+		if (touchedQuota && provider.rotateOnQuota !== undefined) delete provider.rotateOnQuota;
+		changed = JSON.stringify([provider.triggers, provider.rotateOnQuota]) !== before;
 		return changed;
 	}, withCreateIfMissing(opts));
 	if ("error" in result) return result;
@@ -584,6 +610,10 @@ export function writeBackTriggers(
 const SETTING_KEYS = ["maxRetries", "cooldownMs", "overloadedCooldownMs", "notifications", "leases"] as const;
 type SettingKey = (typeof SETTING_KEYS)[number];
 
+/** A top-level numeric setting: a non-negative whole number, exactly what the schema allows. */
+export function isValidSettingNumber(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
 /** Persist validated top-level settings. */
 export function writeBackSettings(
 	patch: Partial<Record<SettingKey, unknown>>,
@@ -600,7 +630,7 @@ export function writeBackSettings(
 				if (value === "all" || value === "quiet" || value === "silent") parsed[key] = value;
 			} else if (key === "leases") {
 				if (typeof value === "boolean") parsed[key] = value;
-			} else if (typeof value === "number" && Number.isFinite(value)) {
+			} else if (isValidSettingNumber(value)) {
 				parsed[key] = value;
 			}
 		}
@@ -1754,8 +1784,11 @@ function normalize(input: unknown): KeyGateConfig {
 				if (providerTriggers?.quota === undefined) {
 					if (!providerTriggers) providerTriggers = { quota: raw.rotateOnQuota };
 					else providerTriggers.quota = raw.rotateOnQuota;
+				} else {
+					warnings.push(
+						`"${raw.name}": "rotateOnQuota" is ignored because "triggers.quota" decides — remove the legacy property.`,
+					);
 				}
-			} else {
 				warnings.push(`"${raw.name}": "rotateOnQuota" must be true or false — ignored.`);
 			}
 		}
@@ -1771,9 +1804,9 @@ function normalize(input: unknown): KeyGateConfig {
 				.map((entry): ApiKey | undefined => {
 					if (!isRecord(entry)) return undefined;
 					if (typeof entry.name !== "string" || typeof entry.value !== "string") return undefined;
-					const value = expandEnv(entry.value);
-					if (!value || hasUnresolvedRef(value)) return undefined;
-					return { name: entry.name, value };
+					const expanded = expandEnvTracked(entry.value);
+					if (!expanded.value || expanded.unresolved) return undefined;
+					return { name: entry.name, value: expanded.value };
 				})
 				.filter((entry): entry is ApiKey => entry !== undefined);
 			const uniqueKeys = withoutDuplicateNames(keys, "key", raw.name, warnings);
@@ -1824,11 +1857,15 @@ function normalize(input: unknown): KeyGateConfig {
 			if (raw.identityPath !== undefined && !identityPath.ok) {
 				warnings.push(`"${raw.name}": "identityPath" ${identityPath.reason} — ignored.`);
 			}
+			// The schema forbids it in this branch, the runtime never reads it here, and the
+			// TUI never offers it — so a config that carries it is told, and it is not kept.
+			if (raw.takeoverOAuth !== undefined) {
+				warnings.push(`"${raw.name}": "takeoverOAuth" applies only to "keys" pools — ignored.`);
+			}
 			const pool: ProviderConfig = {
 				name: raw.name,
 				accounts: uniqueAccounts,
 				kind: "oauth" satisfies PoolKind,
-				takeoverOAuth: raw.takeoverOAuth === true,
 				strategy: normalizeStrategy(raw.strategy, "oauth" satisfies PoolKind, raw.name, warnings, {
 					hasQuota: quota !== undefined,
 					quota,
@@ -1846,6 +1883,24 @@ function normalize(input: unknown): KeyGateConfig {
 		warnings.push(`"${raw.name}": needs either "keys" or "accounts" — skipped.`);
 	}
 
+
+	/** Top-level timings: a non-negative whole number each, or the default with a warning. */
+	const numericSettings = (
+		raw: Record<string, unknown>,
+		collector: string[],
+	): { maxRetries: number; cooldownMs: number; overloadedCooldownMs: number } => {
+		const defaults = { maxRetries: 3, cooldownMs: 60_000, overloadedCooldownMs: 30_000 };
+		const out = { ...defaults };
+		for (const key of Object.keys(defaults) as Array<keyof typeof defaults>) {
+			if (raw[key] === undefined) continue;
+			if (!isValidSettingNumber(raw[key])) {
+				collector.push(`"${key}" must be a non-negative whole number — using ${defaults[key]}.`);
+				continue;
+			}
+			out[key] = raw[key] as number;
+		}
+		return out;
+	};
 	let notifications: NotificationLevel = "all";
 	if (source.notifications !== undefined) {
 		if (
@@ -1864,10 +1919,7 @@ function normalize(input: unknown): KeyGateConfig {
 	return {
 		providers,
 		triggers: globalTriggers,
-		maxRetries: typeof source.maxRetries === "number" ? source.maxRetries : 3,
-		cooldownMs: typeof source.cooldownMs === "number" ? source.cooldownMs : 60_000,
-		overloadedCooldownMs:
-			typeof source.overloadedCooldownMs === "number" ? source.overloadedCooldownMs : 30_000,
+		...numericSettings(source, warnings),
 		leases: topLeases,
 		notifications,
 		warnings,

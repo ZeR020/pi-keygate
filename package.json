@@ -84,7 +84,7 @@
   "scripts": {
     "test": "node test/unit-state.mjs && node test/unit-config.mjs && node test/unit-adapters.mjs && node test/unit-rotation-lease.mjs && node test/unit-runtime.mjs && node test/unit-commands.mjs && node test/unit-tui.mjs && node test/unit-oauth.mjs && node test/unit-identity.mjs && node test/unit-quota.mjs && node test/unit-regressions.mjs && node test/fake-openai-server.mjs --selftest && node test/run.mjs",
     "test:e2e": "node test/run.mjs",
-    "test:unit": "node test/unit-oauth.mjs",
+    "test:unit": "node test/unit-state.mjs && node test/unit-config.mjs && node test/unit-adapters.mjs && node test/unit-rotation-lease.mjs && node test/unit-runtime.mjs && node test/unit-commands.mjs && node test/unit-tui.mjs && node test/unit-oauth.mjs && node test/unit-identity.mjs && node test/unit-quota.mjs && node test/unit-regressions.mjs",
     "test:identity": "node test/unit-identity.mjs",
     "test:quota": "node test/unit-quota.mjs",
     "test:probe": "node test/verify-runtime-credentials.mjs",
@@ -97,10 +97,10 @@
     "typescript": "^6.0.3"
   },
   "peerDependencies": {
-    "@earendil-works/pi-agent-core": "*",
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*",
+    "@earendil-works/pi-agent-core": ">=1.0.0 <2",
+    "@earendil-works/pi-ai": ">=1.0.0 <2",
+    "@earendil-works/pi-coding-agent": ">=1.0.0 <2",
+    "@earendil-works/pi-tui": ">=1.0.0 <2",
     "@sinclair/typebox": "*"
   },
   "publishConfig": {

@@ -15,6 +15,7 @@ import {
 	ensureProviderPool,
 	leaseDir,
 	loadConfig,
+	isValidSettingNumber,
 	normalizeStrategy,
 	resolveTriggers,
 	uniquePoolEntryName,
@@ -93,7 +94,7 @@ import {
 	saveActive,
 	keyFingerprint,
 } from "./state.ts";
-import type { QuotaCacheRecord } from "./quota-cache.ts";
+import type { QuotaCacheIdentity, QuotaCacheRecord } from "./quota-cache.ts";
 import type { QuotaProbes } from "./quota-probe.ts";
 import type {
 	AccountEntry,
@@ -1876,7 +1877,15 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 					}),
 				);
 				if (!origin) continue;
-				const shared = cache.store.load(rt.providerId, entry.name, origin, now)?.snapshot;
+				// A shared reading belongs to one credential and one endpoint configuration;
+				// anything else (a replaced key, a changed config) is not this entry's reading.
+				const shared = cache.store.load(
+					rt.providerId,
+					entry.name,
+					origin,
+					cache.mod.probeIdentity(cfg, entry, rt.kind),
+					now,
+				)?.snapshot;
 				if (!shared || shared.fetchedAt <= (entry.quota?.fetchedAt ?? 0)) continue;
 				entry.quota = mergeSnapshots(entry.quota, shared, shared.fetchedAt);
 				entry.quotaExhaustedUntil = exhaustionDeadline(entry.quota, now, EXHAUSTION_CAP_MS);
@@ -1967,6 +1976,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 					const label = `quota ${rt.providerId} ${entry.name}`;
 					const dispatchedAt = Date.now();
 					let origin: string | undefined;
+					let identity: QuotaCacheIdentity | undefined;
 					let record: QuotaCacheRecord | null = null;
 					if (cache) {
 						origin = cache.mod.endpointOrigin(
@@ -1976,7 +1986,10 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 								env: process.env,
 							}),
 						);
-						if (origin) record = cache.store.load(rt.providerId, entry.name, origin, dispatchedAt);
+						if (origin) {
+							identity = cache.mod.probeIdentity(cfg, entry, rt.kind);
+							record = cache.store.load(rt.providerId, entry.name, origin, identity, dispatchedAt);
+						}
 					}
 					const shared = record?.snapshot;
 					if (shared && shared.fetchedAt > (entry.quota?.fetchedAt ?? 0)) {
@@ -2034,13 +2047,15 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 							{ providerId: rt.providerId, poolKind: rt.kind, entry, cfg },
 							dispatchedAt,
 						);
-						if (claimed && cache && origin) {
+						if (claimed && cache && origin && identity) {
 							const until = engine.cooldownUntil(rt.providerId);
 							const next: QuotaCacheRecord = {
-								v: 1,
+								v: 2,
 								providerId: rt.providerId,
 								entry: entry.name,
 								origin,
+								credential: identity.credential,
+								config: identity.config,
 								attemptedAt: Date.now(),
 							};
 							if (result.snapshot) {
@@ -2656,16 +2671,11 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		const result = writeBackSettings(patch);
 		if ("error" in result) return { ok: false, error: result.error };
 		if (config && isRecord(patch)) {
-			if (typeof patch.maxRetries === "number" && Number.isFinite(patch.maxRetries)) {
-				config.maxRetries = patch.maxRetries;
-			}
-			if (typeof patch.cooldownMs === "number" && Number.isFinite(patch.cooldownMs)) {
-				config.cooldownMs = patch.cooldownMs;
-			}
-			if (
-				typeof patch.overloadedCooldownMs === "number" &&
-				Number.isFinite(patch.overloadedCooldownMs)
-			) {
+			// The same rule the writer and the schema apply: a setting that was not written
+			// must not be mirrored into the live config either.
+			if (isValidSettingNumber(patch.maxRetries)) config.maxRetries = patch.maxRetries;
+			if (isValidSettingNumber(patch.cooldownMs)) config.cooldownMs = patch.cooldownMs;
+			if (isValidSettingNumber(patch.overloadedCooldownMs)) {
 				config.overloadedCooldownMs = patch.overloadedCooldownMs;
 			}
 			if (
@@ -2722,6 +2732,13 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			if ("takeoverOAuth" in patch) {
 				if (typeof patch.takeoverOAuth !== "boolean") {
 					failure = "takeoverOAuth must be true or false";
+					return false;
+				}
+				// Keys pools only. An accounts pool has nothing to take over, the runtime
+				// never reads this there, and the schema forbids it in that branch — so it is
+				// refused, not persisted into a config the schema rejects.
+				if (found.pool.kind === "oauth") {
+					failure = "takeoverOAuth applies to keys pools only";
 					return false;
 				}
 				if (target.takeoverOAuth !== patch.takeoverOAuth) {

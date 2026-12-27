@@ -1068,8 +1068,21 @@ const advanceLines = (events, strategy) =>
 // helpers write what ANOTHER session would have left there, before pi starts.
 const quotaCacheDir = () => join(AGENT_DIR, "extensions", ".pi-keygate-leases");
 const quotaCacheFile = (entry, suffix, providerId = "krtest") => join(quotaCacheDir(), `${providerId}.${entry}${suffix}`);
-const seedQuotaCache = async (entry, usedPct, resetInMs, providerId = "krtest") => {
+/** The pool object a fixture config declares for one provider id. */
+const quotaPool = (configName, providerId) =>
+	CONFIGS[configName].providers.find((pool) => pool.name === providerId);
+
+/**
+ * Write a v2 cache record for one entry, as ANOTHER session would have left it.
+ *
+ * A record belongs to one credential and one endpoint/bucket configuration, so the
+ * fingerprints are computed the same way keygate computes them — from the normalized
+ * quota block of the very config this case runs — instead of being copied by hand.
+ */
+const seedQuotaCache = async (pool, entry, usedPct, resetInMs) => {
 	const { mkdirSync } = await import("node:fs");
+	const { normalizeQuota } = await import("../src/config.ts");
+	const { probeIdentity } = await import("../src/quota-cache.ts");
 	mkdirSync(quotaCacheDir(), { recursive: true });
 	const now = Date.now();
 	const snapshot = {
@@ -1078,9 +1091,11 @@ const seedQuotaCache = async (entry, usedPct, resetInMs, providerId = "krtest") 
 		source: "endpoint",
 		fetchedAt: now,
 	};
+	const key = (pool.keys ?? []).find((candidate) => candidate.name === entry);
+	const identity = probeIdentity(normalizeQuota(pool.quota, pool.name, []), { name: entry, value: key?.value ?? "" }, "keys");
 	writeFileSync(
-		quotaCacheFile(entry, ".quota-cache.json", providerId),
-		JSON.stringify({ v: 1, providerId, entry, origin: new URL(BASE).origin, snapshot, attemptedAt: now }),
+		quotaCacheFile(entry, ".quota-cache.json", pool.name),
+		JSON.stringify({ v: 2, providerId: pool.name, entry, origin: new URL(BASE).origin, ...identity, snapshot, attemptedAt: now }),
 		"utf8",
 	);
 };
@@ -1943,8 +1958,9 @@ const cases = [
 		config: "quota-sort-quota-first",
 		rpc: true,
 		before: async () => {
-			await seedQuotaCache("later", 10, 2 * 3600_000);
-			await seedQuotaCache("sooner", 90, 3600_000);
+			const pool = quotaPool("quota-sort-quota-first", "krtest");
+			await seedQuotaCache(pool, "later", 10, 2 * 3600_000);
+			await seedQuotaCache(pool, "sooner", 90, 3600_000);
 		},
 		prompts: ["Reply with exactly: PONG", "/keygate quota"],
 		plan: QUOTA_SORT_PLAN,
@@ -1966,8 +1982,9 @@ const cases = [
 		config: "quota-sort-quota-first-no-leases",
 		rpc: true,
 		before: async () => {
-			await seedQuotaCache("later", 10, 2 * 3600_000);
-			await seedQuotaCache("sooner", 90, 3600_000);
+			const pool = quotaPool("quota-sort-quota-first-no-leases", "krtest");
+			await seedQuotaCache(pool, "later", 10, 2 * 3600_000);
+			await seedQuotaCache(pool, "sooner", 90, 3600_000);
 		},
 		prompts: ["Reply with exactly: PONG", "/keygate quota"],
 		plan: QUOTA_SORT_PLAN,
@@ -1988,8 +2005,9 @@ const cases = [
 		config: "quota-two-pools",
 		rpc: true,
 		before: async () => {
-			await seedQuotaCache("X", 10, 2 * 3600_000, "kralt");
-			await seedQuotaCache("Y", 90, 3600_000, "kralt");
+			const pool = quotaPool("quota-two-pools", "kralt");
+			await seedQuotaCache(pool, "X", 10, 2 * 3600_000);
+			await seedQuotaCache(pool, "Y", 90, 3600_000);
 		},
 		prompts: ["/keygate quota kralt"],
 		plan: QUOTA_SORT_PLAN,
@@ -2032,8 +2050,9 @@ const cases = [
 			if (!claimsObserved) {
 				throw new Error("session_start pass did not record both held claims before afterBoot");
 			}
-			await seedQuotaCache("later", 10, 2 * 3600_000);
-			await seedQuotaCache("sooner", 90, 3600_000);
+			const pool = quotaPool("quota-cache-seed-before-pick", "krtest");
+			await seedQuotaCache(pool, "later", 10, 2 * 3600_000);
+			await seedQuotaCache(pool, "sooner", 90, 3600_000);
 			rmSync(quotaCacheFile("later", ".quota-claim"), { force: true });
 			rmSync(quotaCacheFile("sooner", ".quota-claim"), { force: true });
 		},
@@ -2055,8 +2074,9 @@ const cases = [
 		state: { version: 1, providers: { kralt: { active: "sooner" } } },
 		rpc: true,
 		before: async () => {
-			await seedQuotaCache("later", 10, 2 * 3600_000, "kralt");
-			await seedQuotaCache("sooner", 90, 3600_000, "kralt");
+			const pool = quotaPool("quota-switch-cache", "kralt");
+			await seedQuotaCache(pool, "later", 10, 2 * 3600_000);
+			await seedQuotaCache(pool, "sooner", 90, 3600_000);
 		},
 		prompts: [{ type: "set_model", provider: "kralt", modelId: "fake-gpt" }],
 		plan: QUOTA_SORT_PLAN,
@@ -2111,7 +2131,7 @@ const cases = [
 			const sooner = parsed(texts.sooner);
 			return [
 				["a record exists for each entry the pass read", texts.later !== "" && texts.sooner !== "", JSON.stringify(Object.keys(texts).filter((name) => texts[name] === ""))],
-				["it holds the endpoint's origin and the entry's reading", sooner?.v === 1 && sooner?.origin === new URL(BASE).origin && sooner?.snapshot?.source === "endpoint" && sooner?.snapshot?.buckets?.[0]?.usedPct === 90 && typeof sooner?.attemptedAt === "number", texts.sooner],
+				["it holds the endpoint's origin, the entry's reading and its two identity fingerprints", sooner?.v === 2 && sooner?.origin === new URL(BASE).origin && sooner?.snapshot?.source === "endpoint" && sooner?.snapshot?.buckets?.[0]?.usedPct === 90 && typeof sooner?.attemptedAt === "number" && /^[0-9a-f]{32}$/.test(sooner?.credential ?? "") && /^[0-9a-f]{32}$/.test(sooner?.config ?? ""), texts.sooner],
 				["...and no key and no URL path", !/sk-|__quota/.test(texts.later + texts.sooner), texts.sooner],
 				["the claims were released", !existsSync(quotaCacheFile("later", ".quota-claim")) && !existsSync(quotaCacheFile("sooner", ".quota-claim"))],
 			];

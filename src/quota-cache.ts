@@ -5,18 +5,30 @@
 //   <provider>.<entry>.quota-claim        exclusive probe claim
 // IO only and best-effort; records hold the endpoint origin (never resolved URL).
 import * as fs from "node:fs";
+import { createHash } from "node:crypto";
 import * as path from "node:path";
 import { claimFile, releaseFile, pidAlive, readOwner, safeName, type ClaimResult } from "./lease.ts";
 import { CLOCK_SKEW_MS, endpointTimeout, retryPolicy, sanitizeErrorText, toFieldValue } from "./quota.ts";
-import type { QuotaConfig, QuotaSnapshot } from "./types.ts";
+import type { OAuthCredential, PoolKind, QuotaConfig, QuotaEndpointConfig, QuotaSnapshot } from "./types.ts";
+
+/** What a record belongs to besides its pool and entry: one credential, one configuration. */
+export interface QuotaCacheIdentity {
+	/** One-way fingerprint of the credential a probe sends — never the credential. */
+	credential: string;
+	/** One-way fingerprint of the endpoint and bucket configuration that shape a reading. */
+	config: string;
+}
 
 /** One entry's shared state. */
 export interface QuotaCacheRecord {
-	v: 1;
+	v: 2;
 	providerId: string;
 	entry: string;
 	/** Scheme + host + port of the endpoint — never the resolved URL. */
 	origin: string;
+	/** Identity the reading belongs to; a record written for another one is ignored. */
+	credential: string;
+	config: string;
 	/** What the last SUCCESSFUL endpoint probe read. Header readings are not shared. */
 	snapshot?: QuotaSnapshot;
 	/** Epoch ms of the last attempt, success or failure. */
@@ -29,8 +41,40 @@ export interface QuotaCacheRecord {
 
 export type { ClaimResult };
 
-const RECORD_VERSION = 1;
+const RECORD_VERSION = 2;
 const RECORD_SUFFIX = ".quota-cache.json";
+
+const fingerprint = (value: string): string => createHash("sha256").update(value).digest("hex").slice(0, 32);
+
+/**
+ * The non-secret identity a cache record is valid for. Provider id, entry name and origin
+ * cannot tell a replaced key under the same name from the old one, or two configurations
+ * that happen to use the same names — so a record also names the credential its probe would
+ * send and the configuration that shapes the reading. Both are one-way fingerprints.
+ */
+export function probeIdentity(
+	cfg: QuotaConfig,
+	entry: { value: string; credential?: OAuthCredential | undefined },
+	poolKind: PoolKind,
+): QuotaCacheIdentity {
+	// A keys pool sends the key; an accounts pool sends an access token that Pi rotates in
+	// place, so the refresh token — which changes only when the login does — is the stable
+	// half to fingerprint.
+	const secret = poolKind === "keys" ? entry.value : (entry.credential?.refresh ?? entry.credential?.access ?? "");
+	const endpoint: Partial<QuotaEndpointConfig> = cfg.endpoint ?? {};
+	const shape = JSON.stringify({
+		url: endpoint.url,
+		method: endpoint.method,
+		authFrom: endpoint.authFrom,
+		authEnv: endpoint.authEnv,
+		authHeader: endpoint.authHeader,
+		authPrefix: endpoint.authPrefix,
+		headers: endpoint.headers,
+		body: endpoint.body,
+		quotas: cfg.quotas,
+	});
+	return { credential: fingerprint(secret), config: fingerprint(shape) };
+}
 const CLAIM_SUFFIX = ".quota-claim";
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
@@ -132,12 +176,18 @@ export class QuotaCacheStore {
 	}
 
 	/**
-	 * The record for an entry, or null: missing, unreadable, an unknown version, or
-	 * written for a different provider, entry or endpoint origin. A snapshot that is
-	 * not usable is dropped from an otherwise good record (the attempt time still is
+	 * The record for an entry, or null: missing, unreadable, an unknown version, written for
+	 * a different provider, entry, endpoint origin, credential or configuration. A snapshot
+	 * that is not usable is dropped from an otherwise good record (the attempt time still is
 	 * evidence); a record that claims an attempt from the future is not believed.
 	 */
-	load(providerId: string, entry: string, origin: string, now: number = Date.now()): QuotaCacheRecord | null {
+	load(
+		providerId: string,
+		entry: string,
+		origin: string,
+		identity: QuotaCacheIdentity,
+		now: number = Date.now(),
+	): QuotaCacheRecord | null {
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(fs.readFileSync(this.recordFile(providerId, entry), "utf-8"));
@@ -148,10 +198,19 @@ export class QuotaCacheStore {
 		const raw = parsed as Record<string, unknown>;
 		if (raw.v !== RECORD_VERSION) return null;
 		if (raw.providerId !== providerId || raw.entry !== entry || raw.origin !== origin) return null;
+		if (raw.credential !== identity.credential || raw.config !== identity.config) return null;
 		const attemptedAt = raw.attemptedAt;
 		if (typeof attemptedAt !== "number" || !Number.isFinite(attemptedAt)) return null;
 		if (attemptedAt > now + CLOCK_SKEW_MS) return null;
-		const record: QuotaCacheRecord = { v: 1, providerId, entry, origin, attemptedAt };
+		const record: QuotaCacheRecord = {
+			v: RECORD_VERSION,
+			providerId,
+			entry,
+			origin,
+			credential: identity.credential,
+			config: identity.config,
+			attemptedAt,
+		};
 		const snapshot = readSnapshot(raw.snapshot, now);
 		if (snapshot) record.snapshot = snapshot;
 		if (typeof raw.error === "string") record.error = raw.error;

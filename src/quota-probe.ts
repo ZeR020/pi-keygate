@@ -230,7 +230,13 @@ const LAST_RESULT_CAP = 64;
 export class QuotaProbes {
 	#fetch: FetchLike;
 	#env: Record<string, string | undefined>;
-	#inFlight = new Map<string, Promise<QuotaProbeResult>>();
+	#inFlight = new Map<string, { promise: Promise<QuotaProbeResult>; generation: number }>();
+	/**
+	 * Bumped by `clear()`. A probe belongs to the configuration that started it: once
+	 * that configuration is replaced, its in-flight probe is neither joined by nor
+	 * remembered for the new one.
+	 */
+	#generation = 0;
 	#last = new Map<string, QuotaProbeResult>();
 	/**
 	 * Per provider: the instant until which the provider itself said to stop asking
@@ -254,7 +260,7 @@ export class QuotaProbes {
 		now: number,
 	): boolean {
 		const key = probeKey(providerId, entryName);
-		if (this.#inFlight.has(key)) return false;
+		if (this.#inFlight.get(key)?.generation === this.#generation) return false;
 		// A delay the provider stated binds before any TTL does, including TTL 0.
 		if (this.cooldownBlocks(providerId, cfg, now) > 0) return false;
 		const ttl = endpointTtl(cfg);
@@ -287,7 +293,7 @@ export class QuotaProbes {
 
 	/** Whether a probe for this entry is currently running. */
 	isInFlight(providerId: string, entryName: string): boolean {
-		return this.#inFlight.has(probeKey(providerId, entryName));
+		return this.#inFlight.get(probeKey(providerId, entryName))?.generation === this.#generation;
 	}
 
 	/** The previous result for an entry, for diagnostics. */
@@ -299,21 +305,28 @@ export class QuotaProbes {
 	probe(ctx: ProbeContext, now: number): Promise<QuotaProbeResult> {
 		const key = probeKey(ctx.providerId, ctx.entry.name);
 		const existing = this.#inFlight.get(key);
-		if (existing) return existing;
+		// Join only a probe of the CURRENT configuration. After `clear()` the slot may
+		// hold a probe started with the credential, endpoint or buckets that were just
+		// replaced, and handing its result to the new configuration would answer a
+		// question the new one never asked.
+		if (existing && existing.generation === this.#generation) return existing.promise;
+		const generation = this.#generation;
 
 		// The stored promise IS what a joining caller receives, so a burst of turns
 		// shares one request and one result. `finally` releases the slot even if a
 		// future edit lets an exception escape `#run`: a key stuck in flight would
 		// silently disable that entry's probes for the rest of the session.
-		const run = this.#run(ctx, now)
+		const run = this.#run(ctx, now, generation)
 			.then((result) => {
-				this.#remember(key, result);
+				// A run that outlived its configuration is answered to its own caller and
+				// dropped: nothing it learned is remembered for the configuration that replaced it.
+				if (generation === this.#generation) this.#remember(key, result);
 				return result;
 			})
 			.finally(() => {
-				this.#inFlight.delete(key);
+				if (this.#inFlight.get(key)?.promise === run) this.#inFlight.delete(key);
 			});
-		this.#inFlight.set(key, run);
+		this.#inFlight.set(key, { promise: run, generation });
 		return run;
 	}
 
@@ -331,7 +344,7 @@ export class QuotaProbes {
 	}
 
 /** One probe: first attempt, then retries allowed by the pool's onerror policy. */
-	async #run(ctx: ProbeContext, now: number): Promise<QuotaProbeResult> {
+	async #run(ctx: ProbeContext, now: number, generation: number): Promise<QuotaProbeResult> {
 		const endpoint = ctx.cfg.endpoint;
 		if (endpoint && (endpoint.method ?? "GET") === "GET" && endpoint.body !== undefined) {
 			// Flattened into the result instead of dropped: silently ignoring the body
@@ -364,8 +377,11 @@ export class QuotaProbes {
 		const policy = retryPolicy(ctx.cfg);
 		let waited = 0;
 		let retries = 0;
-		let outcome: QuotaProbeResult | Retryable = await this.#attempt(ctx, request, now, requestSecrets);
+		let outcome: QuotaProbeResult | Retryable = await this.#attempt(ctx, request, now, requestSecrets, generation);
 		while (isRetryable(outcome) && policy && retries < policy.maxRetries) {
+			// The configuration this run belongs to was replaced while it slept or failed:
+			// it must not spend another request, or be remembered, on its behalf.
+			if (generation !== this.#generation) return { error: outcome.error, at: now };
 			const step = policy.steps[retries % policy.steps.length];
 			if (!step) break;
 			if (step.kind === "wait") {
@@ -375,7 +391,7 @@ export class QuotaProbes {
 				if (ms > 0) await sleep(ms);
 			}
 			retries += 1;
-			outcome = await this.#attempt(ctx, request, now, requestSecrets);
+			outcome = await this.#attempt(ctx, request, now, requestSecrets, generation);
 		}
 		return isRetryable(outcome) ? { error: outcome.error, at: now } : outcome;
 	}
@@ -386,6 +402,7 @@ export class QuotaProbes {
 		request: ProbeRequest,
 		now: number,
 		requestSecrets: readonly (string | undefined)[],
+		generation: number,
 	): Promise<QuotaProbeResult | Retryable> {
 		let abortTimer: ReturnType<typeof setTimeout> | undefined;
 		let guardTimer: ReturnType<typeof setTimeout> | undefined;
@@ -463,7 +480,8 @@ export class QuotaProbes {
 					text,
 					Date.now(),
 				);
-				if (retryAfterMs !== undefined) this.#coolDown(ctx.providerId, retryAfterMs);
+				// A delay learned by a probe whose configuration was replaced is not adopted.
+				if (retryAfterMs !== undefined && generation === this.#generation) this.#coolDown(ctx.providerId, retryAfterMs);
 				return {
 					retry: true,
 					error: rateLimitedText(retryAfterMs),
@@ -507,12 +525,18 @@ export class QuotaProbes {
 		if (until > (this.#cooldown.get(providerId) ?? 0)) this.#cooldown.set(providerId, until);
 	}
 
-/** Drop cached results/cooldowns on config reload; in-flight probes clean themselves up. */
-	clear(): void {
-		this.#last.clear();
-		// The delay belongs to the config being replaced too (it may point elsewhere).
-		this.#cooldown.clear();
-	}
+/**
+ * Drop cached results/cooldowns on config reload, and retire every probe still in flight:
+ * from here on they belong to a configuration that no longer exists, so a new probe never
+ * joins one and nothing an old one learned (result, stated delay) is kept.
+ */
+clear(): void {
+	this.#generation += 1;
+	this.#inFlight.clear();
+	this.#last.clear();
+	// The delay belongs to the config being replaced too (it may point elsewhere).
+	this.#cooldown.clear();
+}
 }
 
 /** A failed attempt worth another try: a 429, or a transport error / timeout. */

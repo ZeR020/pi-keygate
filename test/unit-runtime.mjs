@@ -1836,6 +1836,36 @@ try {
 	// -----------------------------------------------------------------------
 	check("index.ts: startupSweepEnabled removed", !("startupSweepEnabled" in mod));
 	check("index.ts: no storedCredentialIsOAuth duplicate export", !("storedCredentialIsOAuth" in mod));
+
+
+	// L5: a provider setting that only exists for one pool kind is refused for the other.
+	{
+		const files = scenario("l5-takeover-oauth", {
+			leases: false,
+			providers: [
+				{ name: "fireworks", keys: [{ name: "A", value: "sk-aaaaaaaa" }] },
+				{
+					name: "openai",
+					accounts: [{ name: "a1", credential: { type: "oauth", access: "x", refresh: "y", expires: Date.now() + 3_600_000 } }],
+				},
+			],
+		});
+		const mock = makeMock({ providers: { fireworks: defaultProvider("fireworks"), openai: defaultProvider("openai") } });
+		const rejected = await mock.controller.setProviderSetting(mock.ctx, "openai", { takeoverOAuth: true });
+		check(
+			"L5: takeoverOAuth is refused on an accounts pool and never written",
+			rejected.ok === false &&
+				/takeoverOAuth/.test(rejected.error ?? "") &&
+				readConfig(files.configFile).providers[1].takeoverOAuth === undefined,
+			JSON.stringify({ rejected, pool: readConfig(files.configFile).providers[1] }),
+		);
+		const accepted = await mock.controller.setProviderSetting(mock.ctx, "fireworks", { takeoverOAuth: true });
+		check(
+			"L5: ...and still saved on a keys pool",
+			accepted.ok === true && readConfig(files.configFile).providers[0].takeoverOAuth === true,
+			JSON.stringify({ accepted, pool: readConfig(files.configFile).providers[0] }),
+		);
+	}
 } finally {
 	restoreEnv();
 	try {

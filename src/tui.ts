@@ -505,8 +505,18 @@ export interface SettingsRow {
 	action: SettingsAction;
 }
 
-export function strategyOptions(): RotationStrategy[] {
-	return STRATEGY_ORDER.filter((strategy): strategy is RotationStrategy => STRATEGIES.has(strategy));
+/**
+ * The strategies a pool can actually run. `stalest-first` orders accounts by token expiry
+ * (a keys pool has none) and `quota-first` needs a quota block; a pool that could not run
+ * them is never offered them, instead of being handed a setting that silently degrades.
+ */
+export function strategyOptions(pool?: { kind?: PoolKind; quota?: unknown }): RotationStrategy[] {
+	return STRATEGY_ORDER.filter((strategy): strategy is RotationStrategy => {
+		if (!STRATEGIES.has(strategy)) return false;
+		if (pool?.kind === "keys" && strategy === "stalest-first") return false;
+		if (pool !== undefined && pool.quota === undefined && strategy === "quota-first") return false;
+		return true;
+	});
 }
 
 export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): SettingsRow[] {
@@ -573,7 +583,7 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 		hint: STRATEGY_HINTS[strategy] ?? "",
 		value: strategy,
 		tone: "text",
-		action: { type: "cycle-strategy", options: strategyOptions() },
+		action: { type: "cycle-strategy", options: strategyOptions(pool) },
 	});
 	const leases = pool.leases;
 	rows.push({
@@ -585,16 +595,20 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 		tone: leases === undefined ? "dim" : leases ? "success" : "muted",
 		action: { type: "cycle-provider-leases" },
 	});
-	const takeover = pool.takeoverOAuth === true;
-	rows.push({
-		section: "provider",
-		id: "takeoverOAuth",
-		label: "Takeover OAuth",
-		hint: "Keys override saved OAuth",
-		value: takeover ? "ON" : "OFF",
-		tone: takeover ? "success" : "muted",
-		action: { type: "toggle-takeover-oauth" },
-	});
+	// Takeover OAuth exists for keys pools only: an accounts pool has nothing to take over,
+	// the runtime never reads it there, and the schema forbids it in that branch.
+	if (pool.kind !== "oauth") {
+		const takeover = pool.takeoverOAuth === true;
+		rows.push({
+			section: "provider",
+			id: "takeoverOAuth",
+			label: "Takeover OAuth",
+			hint: "Keys override saved OAuth",
+			value: takeover ? "ON" : "OFF",
+			tone: takeover ? "success" : "muted",
+			action: { type: "toggle-takeover-oauth" },
+		});
+	}
 	const quota = pool.quota;
 	rows.push({
 		section: "provider",

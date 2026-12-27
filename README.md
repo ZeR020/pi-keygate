@@ -114,7 +114,9 @@ Environment variable references (`$VAR` / `${VAR}`) are expanded when the config
 | [Provider Recipes](docs/provider-recipes.md) | Example provider configs and adapter notes |
 | [Development](docs/development.md) | Project structure, tests, and publishing |
 
-Compatible with **pi 1.11.0** and **pi 1.0.0** credential APIs. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md) for contributor notes and release history.
+Compatible with **pi 1.11.0** and **pi 1.0.0** credential APIs; the package's peer dependencies ask for that
+1.x line (`>=1.0.0 <2`). See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md) for
+contributor notes and release history.
 
 ## Credits & License
 

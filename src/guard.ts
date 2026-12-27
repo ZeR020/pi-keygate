@@ -77,7 +77,11 @@ function createGuard(base: string, pid: number): ReclaimGuardOwnership | undefin
  * simultaneous newcomers can both defer, which is safe for a lease preference.
  */
 export function acquireReclaimGuard(file: string, pid = process.pid): ReclaimGuardOwnership | undefined {
-	const base = `${file}.reclaim`;
+	// Canonicalize first. A relative path such as `./state.json` keeps its leading `./` in
+	// the unique file this guard creates, while `path.join()` rebuilds the same name
+	// WITHOUT it — and the guard would then see its own live pid as a competitor, refuse
+	// itself, and leave the lock it was meant to release in place.
+	const base = `${path.resolve(file)}.reclaim`;
 	const ownership = createGuard(base, pid);
 	if (!ownership) return undefined;
 	const directory = path.dirname(base);
@@ -114,7 +118,7 @@ export function acquireReclaimGuard(file: string, pid = process.pid): ReclaimGua
 
 /** Remove only the unique file whose full token and inode still match ours. */
 export function releaseReclaimGuard(file: string, ownership: ReclaimGuardOwnership): void {
-	const base = `${file}.reclaim`;
+	const base = `${path.resolve(file)}.reclaim`;
 	if (path.dirname(ownership.file) !== path.dirname(base) ||
 		!path.basename(ownership.file).startsWith(`${path.basename(base)}.`)) return;
 	const current = snapshotFile(ownership.file);
@@ -125,5 +129,24 @@ export function releaseReclaimGuard(file: string, ownership: ReclaimGuardOwnersh
 		fs.rmSync(ownership.file, { force: true });
 	} catch {
 		// Best effort: a dead owner's unique file is ignored by later contenders.
+	}
+}
+
+
+/**
+ * Remove a file only when its payload and inode are still exactly the ones `ownership`
+ * recorded. True when it was removed. Used to free a lock its own owner created when no
+ * reclaim guard could be taken: a file nobody else owns cannot be stranded by removing it.
+ */
+export function removeOwnedFile(file: string, ownership: { payload: string; dev: number; ino: number }): boolean {
+	const current = snapshotFile(file);
+	if (!current || current.payload !== ownership.payload || current.stat.dev !== ownership.dev || current.stat.ino !== ownership.ino) {
+		return false;
+	}
+	try {
+		fs.rmSync(file, { force: true });
+		return true;
+	} catch {
+		return false;
 	}
 }

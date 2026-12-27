@@ -48,6 +48,7 @@ const {
 	endpointTtl,
 	interpolate,
 	exhaustionDeadline,
+	enforcementBucket,
 	formatFieldValue,
 	formatQuotaFooter,
 	formatQuotaTable,
@@ -384,7 +385,7 @@ const declaredNotExhausted = readOne(
 );
 check(
 	'an explicit exhausted:false overrides a derived "100% used"',
-	declaredNotExhausted?.exhausted === undefined,
+	declaredNotExhausted?.exhausted === false && isBucketSpent(declaredNotExhausted) === false,
 	JSON.stringify(declaredNotExhausted),
 );
 
@@ -441,8 +442,7 @@ check(
 );
 check(
 	'the string flag "false" also wins over a derived true',
-	readOne({ id: "a", used: "u", limit: "l", exhausted: "e" }, { u: 100, l: 100, e: "false" })?.exhausted ===
-		undefined,
+	readOne({ id: "a", used: "u", limit: "l", exhausted: "e" }, { u: 100, l: 100, e: "false" })?.exhausted === false,
 );
 check(
 	"a numeric flag of 1 counts as unlimited",
@@ -3033,43 +3033,44 @@ if (configImportError === undefined) {
 	const dead = spawnSync(process.execPath, ["-e", ""]).pid;
 	try {
 		const ORIGIN = "https://tokenharbor.example";
+		const IDENTITY = { credential: "c".repeat(32), config: "f".repeat(32) };
 		const rec = (over = {}) => ({
-			v: 1,
+			v: 2,
 			providerId: "tokenharbor",
 			entry: "k 1",
 			origin: ORIGIN,
+			...IDENTITY,
 			snapshot: { buckets: [{ id: "free", kind: "window", unit: "percent", usedPct: 42 }], primary: "free", source: "endpoint", fetchedAt: NOW },
 			attemptedAt: NOW,
 			...over,
 		});
 		const store = new QuotaCacheStore(dir);
 		check("cache: save succeeds", store.save(rec()) === true);
-		check("cache: the record round-trips", sameShape(store.load("tokenharbor", "k 1", ORIGIN, NOW + 1000), rec()));
+		check("cache: the record round-trips", sameShape(store.load("tokenharbor", "k 1", ORIGIN, IDENTITY, NOW + 1000), rec()));
 		const names = fsm.readdirSync(dir);
 		check("cache: named like a lease (percent-encoded), no temp file left behind", names.includes("tokenharbor.k%201.quota-cache.json") && !names.some((n) => n.endsWith(".tmp")), JSON.stringify(names));
-		check("cache: the file holds the origin and numbers only", sameShape(Object.keys(JSON.parse(fsm.readFileSync(store.recordFile("tokenharbor", "k 1"), "utf8"))).sort(), ["attemptedAt", "entry", "origin", "providerId", "snapshot", "v"]));
-		check("cache: a different origin ignores the record (endpoint reconfigured)", store.load("tokenharbor", "k 1", "https://elsewhere.example", NOW) === null);
+		check("cache: the file holds the origin, the identity fingerprints and numbers only", sameShape(Object.keys(JSON.parse(fsm.readFileSync(store.recordFile("tokenharbor", "k 1"), "utf8"))).sort(), ["attemptedAt", "config", "credential", "entry", "origin", "providerId", "snapshot", "v"]));
+		check("cache: a different origin ignores the record (endpoint reconfigured)", store.load("tokenharbor", "k 1", "https://elsewhere.example", IDENTITY, NOW) === null);
 		fsm.copyFileSync(store.recordFile("tokenharbor", "k 1"), store.recordFile("tokenharbor", "k 2"));
-		check("cache: a record that names another entry is ignored", store.load("tokenharbor", "k 2", ORIGIN, NOW) === null);
-		check("cache: so is one that names another provider", store.load("other", "k 1", ORIGIN, NOW) === null);
-		check("cache: a missing record is null", store.load("tokenharbor", "nobody", ORIGIN, NOW) === null);
+		check("cache: a record that names another entry is ignored", store.load("tokenharbor", "k 2", ORIGIN, IDENTITY, NOW) === null);
+		check("cache: so is one that names another provider", store.load("other", "k 1", ORIGIN, IDENTITY, NOW) === null);
+		check("cache: a missing record is null", store.load("tokenharbor", "nobody", ORIGIN, IDENTITY, NOW) === null);
 		fsm.writeFileSync(store.recordFile("tokenharbor", "bad"), "{nope");
-		check("cache: corrupt JSON is null", store.load("tokenharbor", "bad", ORIGIN, NOW) === null);
+		check("cache: corrupt JSON is null", store.load("tokenharbor", "bad", ORIGIN, IDENTITY, NOW) === null);
 		fsm.writeFileSync(store.recordFile("tokenharbor", "bad"), JSON.stringify([1, 2]));
-		check("cache: a JSON array is null", store.load("tokenharbor", "bad", ORIGIN, NOW) === null);
-		store.save(rec({ entry: "v2", v: 2 }));
-		check("cache: an unknown version is ignored", store.load("tokenharbor", "v2", ORIGIN, NOW) === null);
+		check("cache: a JSON array is null", store.load("tokenharbor", "bad", ORIGIN, IDENTITY, NOW) === null);
+		store.save(rec({ entry: "v2", v: 3 }));
+		check("cache: an unknown version is ignored", store.load("tokenharbor", "v2", ORIGIN, IDENTITY, NOW) === null);
 		store.save(rec({ entry: "fut", snapshot: { ...rec().snapshot, fetchedAt: NOW + HOUR } }));
-		const future = store.load("tokenharbor", "fut", ORIGIN, NOW);
+		const future = store.load("tokenharbor", "fut", ORIGIN, IDENTITY, NOW);
 		check("cache: a snapshot from the future is dropped, the attempt time is kept", future !== null && future.snapshot === undefined && future.attemptedAt === NOW);
 		store.save(rec({ entry: "empty", snapshot: { buckets: [], source: "endpoint", fetchedAt: NOW } }));
-		check("cache: a snapshot with no buckets is dropped", store.load("tokenharbor", "empty", ORIGIN, NOW)?.snapshot === undefined);
+		check("cache: a snapshot with no buckets is dropped", store.load("tokenharbor", "empty", ORIGIN, IDENTITY, NOW)?.snapshot === undefined);
 		store.save(rec({ entry: "fa", attemptedAt: NOW + HOUR }));
-		check("cache: an attempt from the future is not believed at all", store.load("tokenharbor", "fa", ORIGIN, NOW) === null);
+		check("cache: an attempt from the future is not believed at all", store.load("tokenharbor", "fa", ORIGIN, IDENTITY, NOW) === null);
 		store.save(rec({ entry: "rl", snapshot: undefined, error: "HTTP 429 rate limited (retry in 30s)", retryAfterUntil: NOW + 30_000 }));
-		const limited = store.load("tokenharbor", "rl", ORIGIN, NOW);
+		const limited = store.load("tokenharbor", "rl", ORIGIN, IDENTITY, NOW);
 		check("cache: a rate-limit record keeps its error and the pause", limited?.retryAfterUntil === NOW + 30_000 && /429/.test(limited.error ?? "") && limited.snapshot === undefined);
-
 		check("origin: userinfo, path and query are dropped, the host is lowercased", endpointOrigin("https://u:p@Tokenharbor.example:8443/api/x?key=SECRET") === "https://tokenharbor.example:8443");
 		check("origin: an unusable URL turns the cache off for that entry", endpointOrigin("not a url") === undefined && endpointOrigin("file:///x") === undefined && endpointOrigin("") === undefined);
 		check("error text: kept short, and dropped if it looks like it carries a URL", cleanError("socket hang up") === "socket hang up" && cleanError("GET https://x.example/?k=1 failed") === undefined && cleanError("x".repeat(500))?.length === 160 && cleanError(undefined) === undefined);
@@ -3098,7 +3099,7 @@ if (configImportError === undefined) {
 		a.release("p", "e");
 		const broken = new QuotaCacheStore(pathm.join(dir, "tokenharbor.k%201.quota-cache.json", "under-a-file"));
 		check("claim: no usable directory means unavailable (the caller proceeds)", broken.claim("p", "e", 1000) === "unavailable");
-		check("cache: no usable directory means save false, load null, prune silent", broken.save(rec()) === false && broken.load("tokenharbor", "k 1", ORIGIN, NOW) === null && (broken.prune(Date.now()), true));
+		check("cache: no usable directory means save false, load null, prune silent", broken.save(rec()) === false && broken.load("tokenharbor", "k 1", ORIGIN, IDENTITY, NOW) === null && (broken.prune(Date.now()), true));
 
 		// --- prune
 		const DAY = 24 * HOUR;
@@ -3473,6 +3474,189 @@ if (configImportError === undefined) {
 		}
 	}
 }
+// M4: an in-flight probe is never adopted by the configuration that replaced it
+// ---------------------------------------------------------------------------
+{
+	const deferred = () => {
+		let resolve;
+		const promise = new Promise((r) => {
+			resolve = r;
+		});
+		return { promise, resolve };
+	};
+	const gates = [deferred(), deferred()];
+	const calls = [];
+	const transport = {
+		impl: async (url, init) => {
+			calls.push({ url, init });
+			const index = calls.length;
+			const gate = gates[index - 1];
+			await gate.promise;
+			return jsonResponse({ ...tokenharborBody, used_pct: index === 1 ? 10 : 90 });
+		},
+	};
+	const probes = new QuotaProbes({ fetchImpl: transport.impl, env: {} });
+	const before = probes.probe(keyCtx(tokenharborCfg, { name: "primary", value: "OpaqueOldCredential-111" }), NOW);
+	probes.clear();
+	const after = probes.probe(keyCtx(tokenharborCfg, { name: "primary", value: "OpaqueNewCredential-222" }), NOW);
+	check("M4: a probe issued after clear() does not join the one already in flight", before !== after);
+	gates[0].resolve();
+	gates[1].resolve();
+	const [oldResult, newResult] = await Promise.all([before, after]);
+	check(
+		"M4: each configuration gets its own request and its own reading",
+		calls.length === 2 &&
+			oldResult.snapshot?.buckets[0]?.usedPct === 10 &&
+			newResult.snapshot?.buckets[0]?.usedPct === 90,
+		JSON.stringify({ calls: calls.length, old: oldResult.snapshot?.buckets[0]?.usedPct, fresh: newResult.snapshot?.buckets[0]?.usedPct }),
+	);
+	check(
+		"M4: the stale result is not remembered",
+		probes.lastResult("tokenharbor", "primary")?.snapshot?.buckets[0]?.usedPct === 90,
+		JSON.stringify(probes.lastResult("tokenharbor", "primary")?.snapshot),
+	);
+}
+
+// M4: a shared cache record belongs to one credential and one endpoint configuration
+// ---------------------------------------------------------------------------
+if (configImportError === undefined) {
+	const fsm = await import("node:fs");
+	const osm = await import("node:os");
+	const pathm = await import("node:path");
+	const { QuotaCacheStore, probeIdentity } = await import("../src/quota-cache.ts");
+	const dir = fsm.mkdtempSync(pathm.join(osm.tmpdir(), "kg-quota-m4-"));
+	try {
+		const cfg = { from: "endpoint", endpoint: { url: "https://usage.example/v1" }, quotas: [{ id: "a", primary: true, usedPct: "p" }] };
+		const oldKey = { name: "e", value: "OpaqueOldCredential-111" };
+		const newKey = { name: "e", value: "OpaqueNewCredential-222" };
+		const oldId = probeIdentity(cfg, oldKey, "keys");
+		const newId = probeIdentity(cfg, newKey, "keys");
+		const otherCfg = { ...cfg, endpoint: { ...cfg.endpoint, url: "https://usage.example/v2" } };
+		check(
+			"M4: an identity is non-secret and follows the credential and the endpoint",
+			oldId.credential !== newId.credential &&
+				oldId.config !== probeIdentity(otherCfg, oldKey, "keys").config &&
+				!/Opaque/.test(JSON.stringify(oldId)) &&
+				oldId.credential.length >= 16,
+			JSON.stringify({ oldId, newId, other: probeIdentity(otherCfg, oldKey, "keys") }),
+		);
+		const store = new QuotaCacheStore(dir);
+		const record = {
+			v: 2,
+			providerId: "p",
+			entry: "e",
+			origin: "https://usage.example",
+			credential: oldId.credential,
+			config: oldId.config,
+			snapshot: { buckets: [{ id: "a", kind: "window", unit: "percent", usedPct: 50 }], primary: "a", source: "endpoint", fetchedAt: NOW },
+			attemptedAt: NOW,
+		};
+		store.save(record);
+		check(
+			"M4: the record round-trips for the credential that wrote it",
+			store.load("p", "e", "https://usage.example", oldId, NOW)?.snapshot?.buckets[0]?.usedPct === 50,
+		);
+		check("M4: a replacement key under the same name does not inherit the old reading", store.load("p", "e", "https://usage.example", newId, NOW) === null);
+		check(
+			"M4: a changed endpoint configuration does not inherit it either",
+			store.load("p", "e", "https://usage.example", probeIdentity(otherCfg, oldKey, "keys"), NOW) === null,
+		);
+		const legacy = { ...record, v: 1, credential: undefined, config: undefined };
+		store.save(legacy);
+		check("M4: a record written before identities existed is ignored", store.load("p", "e", "https://usage.example", oldId, NOW) === null);
+	} finally {
+		fsm.rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+// M5: the bench cap counts from the observation that established exhaustion
+// ---------------------------------------------------------------------------
+{
+	const CAP = EXHAUSTION_CAP_MS;
+	const t0 = NOW;
+	const cfg = {
+		from: "endpoint",
+		quotas: [
+			{ id: "weekly", primary: true, usedPct: "weekly_pct", exhausted: "weekly_ex", resetAt: "weekly_reset" },
+			{ id: "daily", usedPct: "daily_pct", resetAt: "daily_reset" },
+		],
+	};
+	const first = readSnapshotFromBody(cfg, { weekly_pct: 100, weekly_ex: true, weekly_reset: t0 + 7 * 24 * HOUR }, t0);
+	const later = t0 + 16 * MINUTE;
+	const second = readSnapshotFromBody(cfg, { daily_pct: 10, daily_reset: later + HOUR }, later);
+	const merged = mergeSnapshots(first, second, later);
+	const weekly = merged?.buckets.find((bucket) => bucket.id === "weekly");
+	check(
+		"M5: a bucket the newer reading did not report keeps its own observation time",
+		first?.buckets[0]?.observedAt === t0 && weekly?.observedAt === t0 && merged?.buckets.find((bucket) => bucket.id === "daily")?.observedAt === later,
+		JSON.stringify(merged?.buckets.map((bucket) => [bucket.id, bucket.observedAt])),
+	);
+	check(
+		"M5: an unrelated later reading cannot extend the cap",
+		exhaustionDeadline(merged, later, CAP) === 0,
+		String(exhaustionDeadline(merged, later, CAP)),
+	);
+	check(
+		"M5: ...but while the capped bench is still running it holds",
+		exhaustionDeadline(merged, t0 + MINUTE, CAP) === t0 + CAP,
+		`${exhaustionDeadline(merged, t0 + MINUTE, CAP)} vs ${t0 + CAP}`,
+	);
+	const reread = readSnapshotFromBody(cfg, { weekly_pct: 100, weekly_ex: true, weekly_reset: later + HOUR }, later);
+	check(
+		"M5: a bucket read again is capped from its new reading",
+		exhaustionDeadline(reread, later, CAP) === later + CAP,
+		String(exhaustionDeadline(reread, later, CAP)),
+	);
+}
+
+// M6: one authoritative "spent" answer, and enforcement never borrows a secondary bucket
+// ---------------------------------------------------------------------------
+{
+	const cfg = {
+		from: "endpoint",
+		quotas: [{ id: "weekly", primary: true, usedPct: "pct", exhausted: "ex", resetAt: "reset" }],
+	};
+	const readOneBucket = (body, config = cfg) => readSnapshotFromBody(config, body, NOW);
+	const unlimitedCfg = { from: "endpoint", quotas: [{ ...cfg.quotas[0], unlimited: "unl" }] };
+	const explicitNo = readOneBucket({ pct: 100, ex: false, reset: NOW + HOUR });
+	const derived = readOneBucket({ pct: 100, reset: NOW + HOUR });
+	const unlimited = readOneBucket({ pct: 100, ex: true, unl: true, reset: NOW + HOUR }, unlimitedCfg);
+	const bucket = explicitNo?.buckets[0];
+	check(
+		"M6: an explicit exhausted:false is recorded and outranks the numbers everywhere",
+		bucket?.exhausted === false &&
+			isBucketSpent(bucket) === false &&
+			isRankableBucket(bucket, NOW) === true &&
+			exhaustionDeadline(explicitNo, NOW, EXHAUSTION_CAP_MS) === 0,
+		JSON.stringify(bucket),
+	);
+	check(
+		"M6: a derived verdict stays authoritative too",
+		derived?.buckets[0]?.exhausted === true && isBucketSpent(derived?.buckets[0]) === true,
+		JSON.stringify(derived?.buckets[0]),
+	);
+	check(
+		"M6: an unlimited bucket carries no verdict at all",
+		unlimited?.buckets[0]?.exhausted === undefined && isBucketSpent(unlimited?.buckets[0]) === false,
+		JSON.stringify(unlimited?.buckets[0]),
+	);
+	const secondaryOnly = {
+		buckets: [{ id: "daily", kind: "window", unit: "percent", usedPct: 100, exhausted: true, resetAt: NOW + HOUR }],
+		primary: "weekly",
+		source: "headers",
+		fetchedAt: NOW,
+	};
+	check(
+		"M6: display may fall back to the first bucket; enforcement claims nothing",
+		primaryBucket(secondaryOnly)?.id === "daily" && enforcementBucket(secondaryOnly) === undefined && enforcementBucket({ buckets: [], source: "headers", fetchedAt: NOW }) === undefined,
+	);
+	check(
+		"M6: enforcement reads the declared primary when it is there, and a snapshot that declared none",
+		enforcementBucket(readOneBucket({ pct: 10, reset: NOW + HOUR }))?.id === "weekly" &&
+			enforcementBucket({ buckets: secondaryOnly.buckets, source: "headers", fetchedAt: NOW })?.id === "daily",
+	);
+}
+
 console.log(
 	`\n${checks - failures}/${checks} quota checks pass` +
 		(configImportError === undefined ? "" : " (sections 9 and 10, config.ts, were SKIPPED — see above)"),

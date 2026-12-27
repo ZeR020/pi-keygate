@@ -6,6 +6,7 @@ See the [README](../README.md) for installation and usage.
 npm ci --ignore-scripts
 npx tsc --noEmit -p tsconfig.json          # strict + noUncheckedIndexedAccess
 npm test                                   # all unit suites + fake-server selftest + e2e
+npm run test:unit                         # the eleven unit suites only (no selftest, no e2e)
 PI_CODING_AGENT_DIR=/tmp/pi-probe npm run test:probe
 npm pack --dry-run --json                  # verify publish contents
 ```

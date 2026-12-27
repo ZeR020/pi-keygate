@@ -33,7 +33,10 @@ Bare `/keygate` opens the polished 3-tab TUI with `Tab` / `Shift+Tab` switching:
   exhausted keys, and remove with confirmation.
 - **Triggers** — edit global defaults and per-provider `Inherit global` / `ON` / `OFF` overrides.
 - **Settings** — edit `maxRetries`, `cooldownMs`, `overloadedCooldownMs`, `notifications`, `leases`,
-  per-provider `strategy`, `takeoverOAuth`, and quota footer toggle.
+  per-provider `strategy`, `takeoverOAuth`, and quota footer toggle. A row is offered only when the
+  selected pool can use it: `takeoverOAuth` for `keys` pools only, and a strategy list that leaves out
+  `stalest-first` on a `keys` pool and `quota-first` on a pool without a `quota` block, so a setting
+  that would silently degrade is never one Enter away.
 
 Every action persists atomically to `~/.pi/agent/pi-keygate.json` (creating it with mode `0600` if
 missing) and applies live without `/reload`. Raw keys never leak in the rendered frame or notices.
@@ -157,7 +160,9 @@ Shows or changes global/provider trigger policy:
 
 Keys: `quota`, `rateLimit`, `authError`, `refreshFailed`. Values: `on`, `off`, `inherit`.
 Defaults are `quota: true`, `rateLimit: false`, `authError: true`, `refreshFailed: true`. Changes are
-persisted immediately and applied to existing runtimes.
+persisted immediately and applied to existing runtimes. Setting or clearing a provider's `quota`
+trigger also removes that provider's legacy `rotateOnQuota` property, so the choice survives the
+next load instead of the old alias taking effect again.
 
 ### `status`
 

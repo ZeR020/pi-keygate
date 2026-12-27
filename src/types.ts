@@ -233,8 +233,16 @@ export interface QuotaBucket {
 	remaining?: number;
 	resetAt?: number;
 	unlimited?: boolean;
+	/**
+	 * The ONE spent/not-spent verdict for this reading: `true` when derived from the numbers
+	 * or stated by the provider, `false` only when the provider explicitly said so, absent
+	 * when nothing was decided (and always absent on an `unlimited` bucket).
+	 */
 	exhausted?: boolean;
 	fields?: Record<string, QuotaFieldValue>;
+	/** When this bucket was read. A merge keeps an older bucket's own instant, so a cap measured
+	 * from it cannot be extended by later readings that did not re-read it. */
+	observedAt?: number;
 }
 
 export interface QuotaSnapshot {

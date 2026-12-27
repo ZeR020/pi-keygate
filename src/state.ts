@@ -4,12 +4,13 @@ import * as path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExhaustedRecord, KeyGateState, ProviderState } from "./types.ts";
-import { acquireReclaimGuard, isLiveOwnerPayload, releaseReclaimGuard } from "./guard.ts";
+import { acquireReclaimGuard, isLiveOwnerPayload, releaseReclaimGuard, removeOwnedFile } from "./guard.ts";
 
 const STATE_FILE = "pi-keygate-state.json";
 const LOCK_TTL_MS = 5_000;
 const LOCK_WAIT_MS = 10;
-
+/** How many times a release retries for its reclaim guard before freeing its own lock unguarded. */
+const RELEASE_GUARD_RETRIES = 3;
 type LoadResult = { state: KeyGateState; warning?: string; corrupt?: boolean };
 type SaveResult = { ok: true } | { ok: false; error: string };
 type ClearResult = { ok: true; cleared: number } | { ok: false; error: string };
@@ -49,6 +50,11 @@ export function keyFingerprint(value: string): string {
 }
 function sanitizeState(raw: unknown): KeyGateState | undefined {
 	if (!isRecord(raw)) return undefined;
+	// Only a file that IS keygate state is ever adopted: the version must be the one this
+	// build writes, and `providers` (when present) an object. An unrelated JSON document,
+	// or a newer format this build does not know, is refused untouched — nothing here
+	// can overwrite what it does not recognize.
+	if (raw.version !== 1) return undefined;
 	if (raw.providers !== undefined && !isRecord(raw.providers)) return undefined;
 	const state = emptyState();
 	for (const [providerId, rawProvider] of Object.entries((raw.providers as Record<string, unknown>) ?? {})) {
@@ -167,15 +173,24 @@ function acquireLock(lock: string): LockOwnership | undefined {
 }
 
 function releaseLock(lock: string, ownership: LockOwnership): void {
-	const guard = acquireReclaimGuard(lock);
-	if (!guard) return;
-	try {
-		const current = snapshotFile(lock);
-		if (current && current.payload === ownership.payload && current.stat.dev === ownership.dev && current.stat.ino === ownership.ino) {
-			fs.rmSync(lock, { force: true });
+	let guard = acquireReclaimGuard(lock);
+	if (!guard) {
+		// The guard could not be taken: a live reclaim is in progress, or the directory is
+		// momentarily unusable. Retry a few times, then free OUR OWN lock without a guard —
+		// it is still verified by payload and inode, and a lock its live owner removes can
+		// strand nobody. Giving up here instead would leave it until the TTL expires and
+		// make the very next write report "locked by another writer".
+		for (let attempt = 0; attempt < RELEASE_GUARD_RETRIES && !guard; attempt += 1) {
+			sleepSync(LOCK_WAIT_MS);
+			guard = acquireReclaimGuard(lock);
 		}
-	} catch {
-		// Best effort: stale locks expire after LOCK_TTL_MS.
+		if (!guard) {
+			removeOwnedFile(lock, ownership);
+			return;
+		}
+	}
+	try {
+		removeOwnedFile(lock, ownership);
 	} finally {
 		releaseReclaimGuard(lock, guard);
 	}

@@ -18,7 +18,10 @@ values, tokens, or secrets. Both config and state are user-level only; they are 
 Leases and the shared quota cache live in `~/.pi/agent/extensions/.pi-keygate-leases/`.
 
 `$NAME` / `${NAME}` expand from the environment at load time; an unresolved reference drops that
-entry (and an empty pool is reported). `$schema` is optional, ignored at runtime, and preserved on
+entry (and an empty pool is reported), and `$$` is a literal `$`. Only a reference the substitution
+pass could NOT resolve counts: a secret whose own value happens to contain `$word` is kept whole,
+because the expanded result is never scanned again. `$schema` is optional, ignored at runtime, and
+preserved on
 write-back.
 
 ## Provider fields
@@ -32,8 +35,8 @@ fields. `identityPath` applies only to `accounts` pools; `takeoverOAuth` only to
 | `keys` | `[]` | API keys `{ name, value }`. Mutually exclusive with `accounts`; an empty list is allowed so the TUI or `/keygate add` can fill it. |
 | `accounts` | `[]` | OAuth logins `{ name, credential }`. Mutually exclusive with `keys`. |
 | `triggers` | inherit global | Per-provider trigger overrides: `quota`, `rateLimit`, `authError`, `refreshFailed` (booleans). Merged over top-level `triggers`; omit a key to inherit. |
-| `takeoverOAuth` | `false` | `keys` pool only: inject pooled keys even when pi holds a stored OAuth login for that provider. |
-| `rotateOnQuota` | — | Legacy alias for `triggers.quota` (boolean). Prefer `triggers`. |
+| `takeoverOAuth` | `false` | `keys` pool only: inject pooled keys even when pi holds a stored OAuth login for that provider. On an `accounts` pool it is ignored with a warning, the TUI does not offer it, and `/keygate` refuses to set it. |
+| `rotateOnQuota` | — | Legacy alias for `triggers.quota` (boolean). Prefer `triggers`. It applies only while `triggers.quota` is absent for that provider: beside a modern value it is ignored with a warning, and setting or clearing `triggers.quota` through the TUI or `/keygate triggers` removes the legacy property. |
 | `rotationTriggers` | — | Extra error regex patterns per reason — see [Custom triggers](#custom-triggers). |
 | `strategy` | `"failover"` | Turn-boundary selection strategy — see [Strategies](#strategies). |
 | `identityPath` | — | Where an OAuth account's identity lives inside a credential — see [oauth.md](oauth.md#attributing-a-refreshed-credential). |
@@ -46,9 +49,9 @@ Top-level fields:
 |---|---|---|
 | `providers` | required | Array of provider pools. |
 | `triggers` | `{ quota: true, rateLimit: false, authError: true, refreshFailed: true }` | Global trigger defaults. |
-| `maxRetries` | `3` | Maximum continuations keygate may request per provider during one turn. |
-| `cooldownMs` | `60000` | Cooldown for temporary rate-limit / auth / OAuth quota failures. |
-| `overloadedCooldownMs` | `30000` | Provider-wide pause on `529` / overloaded responses (no key change). |
+| `maxRetries` | `3` | Maximum continuations keygate may request per provider during one turn. A non-negative whole number; anything else (negative, fractional, not a number) falls back to the default with a warning and is never written. |
+| `cooldownMs` | `60000` | Cooldown for temporary rate-limit / auth / OAuth quota failures. Non-negative whole number, as above. |
+| `overloadedCooldownMs` | `30000` | Provider-wide pause on `529` / overloaded responses (no key change). Non-negative whole number, as above. |
 | `leases` | `true` | Global default for cross-process entry leases. |
 | `notifications` | `"all"` | `"all"`, `"quiet"`, or `"silent"` — see [commands.md](commands.md#notifications). |
 
@@ -67,6 +70,11 @@ Top-level fields:
   }
 }
 ```
+
+- Only a file that IS keygate state is ever written: `version` must be `1` (the format this build
+  knows) and `providers`, when present, an object. A file holding something else — an unrelated
+  JSON document, or a newer state version — is refused with a warning and left byte-for-byte alone,
+  exactly like corrupt JSON.
 
 - Keyed by canonical provider id and entry **name** (not array position), so reordering/removing keys
   never misaligns state.

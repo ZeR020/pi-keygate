@@ -1073,6 +1073,184 @@ try {
 			JSON.stringify({ warnings: loaded.warnings, accounts: loaded.providers[0]?.accounts?.map((account) => account.name) }),
 		);
 	}
+
+	// -----------------------------------------------------------------------
+	// L1: the legacy rotateOnQuota never outlives an explicit edit of the modern trigger
+	// -----------------------------------------------------------------------
+	{
+		const file = join(root, "l1-triggers.json");
+		const write = (extra) =>
+			writeFileSync(
+				file,
+				JSON.stringify({ providers: [{ name: "p", keys: [{ name: "k", value: "sk-l1-key-0001" }], ...extra }], triggers: { quota: true } }, null, 2),
+			);
+		const pool = () => JSON.parse(readFileSync(file, "utf8")).providers[0];
+		const effective = () => {
+			const config = loadConfig();
+			return resolveTriggers(config.triggers, config.providers[0]?.triggers).quota;
+		};
+		process.env.PI_KEYGATE_CONFIG = file;
+
+		write({ rotateOnQuota: false });
+		check("L1: a legacy rotateOnQuota:false still applies until it is edited", effective() === false);
+
+		const other = writeBackTriggers("p", "rateLimit", true);
+		check("L1: editing another trigger leaves the legacy flag alone", other.updated === 1 && pool().rotateOnQuota === false, JSON.stringify(pool()));
+
+		const inherit = writeBackTriggers("p", "quota", undefined);
+		check(
+			"L1: choosing quota inherit removes the legacy property, so the choice persists",
+			inherit.updated === 1 && pool().rotateOnQuota === undefined && pool().triggers?.quota === undefined && effective() === true,
+			JSON.stringify(pool()),
+		);
+
+		write({ rotateOnQuota: true });
+		const off = writeBackTriggers("p", "quota", false);
+		check(
+			"L1: setting the modern trigger removes the legacy property too",
+			off.updated === 1 && pool().rotateOnQuota === undefined && pool().triggers?.quota === false && effective() === false,
+			JSON.stringify(pool()),
+		);
+
+		write({ rotateOnQuota: false, triggers: { quota: true } });
+		const both = loadConfig();
+		check(
+			"L1: a legacy flag beside a modern one is ignored, and says so",
+			both.providers[0]?.triggers?.quota === true && (both.warnings ?? []).some((warning) => /rotateOnQuota/.test(warning)),
+			JSON.stringify({ triggers: both.providers[0]?.triggers, warnings: both.warnings }),
+		);
+	}
+
+	// -----------------------------------------------------------------------
+	// L2: environment expansion tracks what stayed unresolved, it never rescans the result
+	// -----------------------------------------------------------------------
+	{
+		const file = join(root, "l2-env.json");
+		const previous = process.env.KG_L2_SECRET;
+		process.env.KG_L2_SECRET = "se-cret$word-value";
+		try {
+			writeFileSync(
+				file,
+				JSON.stringify({
+					providers: [
+						{
+							name: "p",
+							keys: [
+								{ name: "plain", value: "sk-plain-000000" },
+								{ name: "escaped", value: "prefix$$word" },
+								{ name: "from-env", value: "$KG_L2_SECRET" },
+								{ name: "braced", value: "${KG_L2_SECRET}" },
+								{ name: "missing", value: "$KG_L2_UNSET" },
+							],
+						},
+					],
+				}),
+				"utf8",
+			);
+			process.env.PI_KEYGATE_CONFIG = file;
+			const loaded = loadConfig();
+			const keys = Object.fromEntries((loaded.providers[0]?.keys ?? []).map((key) => [key.name, key.value]));
+			check("L2: an escaped $$ stays literal and its key survives", keys.escaped === "prefix$word", JSON.stringify(keys));
+			check(
+				"L2: a resolved variable whose value contains $word is kept whole",
+				keys["from-env"] === "se-cret$word-value" && keys.braced === "se-cret$word-value",
+				JSON.stringify(keys),
+			);
+			check("L2: an unset variable still drops the key", keys.missing === undefined, JSON.stringify(keys));
+
+			process.env.KG_L2_JSON = '{"type":"oauth","access":"a$word","refresh":"r","expires":1}';
+			const parsed = parseAccountCredential("$KG_L2_JSON");
+			const escaped = parseAccountCredential('{"type":"oauth","access":"a$$b","refresh":"r","expires":1}');
+			const unset = parseAccountCredential("$KG_L2_NOT_SET");
+			check(
+				"L2: a credential held in a variable whose value contains $ is accepted whole",
+				"credential" in parsed && parsed.credential.access === "a$word",
+				JSON.stringify(parsed),
+			);
+			check(
+				"L2: an escaped $$ inside inline credential JSON stays literal",
+				"credential" in escaped && escaped.credential.access === "a$b",
+				JSON.stringify(escaped),
+			);
+			check("L2: an unset variable is still refused", "error" in unset && /environment variable/.test(unset.error), JSON.stringify(unset));
+			delete process.env.KG_L2_JSON;
+		} finally {
+			if (previous === undefined) delete process.env.KG_L2_SECRET;
+			else process.env.KG_L2_SECRET = previous;
+		}
+	}
+
+	// -----------------------------------------------------------------------
+	// L6: top-level numeric settings are non-negative integers; schema and packaging match
+	// -----------------------------------------------------------------------
+	{
+		const file = join(root, "l6-settings.json");
+		writeFileSync(file, JSON.stringify({ providers: [], maxRetries: -1, cooldownMs: 1.5, overloadedCooldownMs: "60000" }), "utf8");
+		process.env.PI_KEYGATE_CONFIG = file;
+		const loaded = loadConfig();
+		const warnings = loaded.warnings ?? [];
+		check(
+			"L6: negative, fractional and non-numeric settings fall back with a warning each",
+			loaded.maxRetries === 3 &&
+				loaded.cooldownMs === 60_000 &&
+				loaded.overloadedCooldownMs === 30_000 &&
+				["maxRetries", "cooldownMs", "overloadedCooldownMs"].every((key) => warnings.some((warning) => warning.includes(`"${key}"`))),
+			JSON.stringify({ values: [loaded.maxRetries, loaded.cooldownMs, loaded.overloadedCooldownMs], warnings }),
+		);
+		const refused = writeBackSettings({ maxRetries: -1, cooldownMs: 2.5, overloadedCooldownMs: 1_000, notifications: "quiet" });
+		const after = JSON.parse(readFileSync(file, "utf8"));
+		check(
+			"L6: write-back refuses negative and fractional settings and keeps the valid ones",
+			refused.updated === 1 &&
+				after.maxRetries === -1 &&
+				after.cooldownMs === 1.5 &&
+				after.overloadedCooldownMs === 1_000 &&
+				after.notifications === "quiet",
+			JSON.stringify(after),
+		);
+		const accepted = writeBackSettings({ maxRetries: 0, cooldownMs: 90_000 });
+		const good = JSON.parse(readFileSync(file, "utf8"));
+		check(
+			"L6: zero and whole numbers are accepted",
+			accepted.updated === 1 && good.maxRetries === 0 && good.cooldownMs === 90_000,
+			JSON.stringify(good),
+		);
+
+		const schema = JSON.parse(readFileSync(new URL("../schema.json", import.meta.url), "utf8"));
+		const defs = schema.$defs;
+		check(
+			"L6: the schema caps endpoint timeoutMs at the runtime cap",
+			defs.quotaEndpointConfig.properties.timeoutMs.maximum === 60_000,
+			JSON.stringify(defs.quotaEndpointConfig.properties.timeoutMs),
+		);
+		check(
+			"L6: the schema requires a quota bucket to name a metric",
+			same((defs.quotaBucketConfig.anyOf ?? []).map((rule) => rule.required), [["used"], ["limit"], ["remaining"], ["usedPct"]]),
+			JSON.stringify(defs.quotaBucketConfig.anyOf),
+		);
+		check(
+			"L6: the schema says an inline JSON-string credential is read once and never rewritten",
+			/read once/i.test(defs.accountCredential.description ?? "") &&
+				/never rewritten/i.test(defs.accountCredential.description ?? ""),
+			defs.accountCredential.description,
+		);
+
+		const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+		const suites = readdirSync(new URL("../test", import.meta.url))
+			.filter((name) => /^unit-.*\.mjs$/.test(name))
+			.sort();
+		check(
+			"L6: npm run test:unit runs every unit suite",
+			suites.length === 11 && suites.every((name) => pkg.scripts["test:unit"].includes(`test/${name}`)),
+			`${suites.length} suites: ${pkg.scripts["test:unit"]}`,
+		);
+		check(
+			"L6: the peer range names the Pi versions the README claims, instead of every version",
+			/1\.0\.0/.test(pkg.peerDependencies["@earendil-works/pi-coding-agent"]) &&
+				pkg.peerDependencies["@earendil-works/pi-coding-agent"] !== "*",
+			pkg.peerDependencies["@earendil-works/pi-coding-agent"],
+		);
+	}
 } finally {
 	if (previousConfig === undefined) delete process.env.PI_KEYGATE_CONFIG;
 	else process.env.PI_KEYGATE_CONFIG = previousConfig;

@@ -774,17 +774,19 @@ try {
 			return rows;
 		};
 
-		const settingsHints = (quota) => [
-			["Max retries", "Retries per request"],
-			["Cooldown", "Bench a failed key"],
-			["Overload cooldown", "Provider-wide backoff"],
-			["Notifications", "Every rotation"],
-			["Multi-window leases", "Isolate keys across windows"],
-			["Strategy", "First key until it fails"],
-			["Leases", "Isolate keys across windows"],
-			["Takeover OAuth", "Keys override saved OAuth"],
-			["Quota footer", quota],
-		];
+		// An accounts pool (1) has no Takeover OAuth row: the setting only exists for keys pools.
+		const settingsHints = (quota, pool) =>
+			[
+				["Max retries", "Retries per request"],
+				["Cooldown", "Bench a failed key"],
+				["Overload cooldown", "Provider-wide backoff"],
+				["Notifications", "Every rotation"],
+				["Multi-window leases", "Isolate keys across windows"],
+				["Strategy", "First key until it fails"],
+				["Leases", "Isolate keys across windows"],
+				...(pool === 1 ? [] : [["Takeover OAuth", "Keys override saved OAuth"]]),
+				["Quota footer", quota],
+			];
 		const settingsView = (overrides = {}) => ({ ...session.view, tab: "settings", ...overrides });
 		const triggersView = (overrides = {}) => ({ ...session.view, tab: "triggers", ...overrides });
 		const pairs = (rows) => JSON.stringify(rows.map((row) => [row.label, row.hint]));
@@ -797,15 +799,15 @@ try {
 			const rows = columns(view, 100);
 			check(
 				`settings pool ${pool}: every global and per-provider row explains itself in plain English`,
-				pairs(rows) === JSON.stringify(settingsHints(quota)),
+				pairs(rows) === JSON.stringify(settingsHints(quota, pool)),
 				pairs(rows),
 			);
 			for (const width of [84, 88, 100]) {
 				const grid = columns(view, width);
 				check(
 					`settings pool ${pool}: label, description and value share one untruncated column grid at ${width} cols`,
-					grid.length === 9 &&
-						pairs(grid) === JSON.stringify(settingsHints(quota)) &&
+					grid.length === (pool === 1 ? 8 : 9) &&
+						pairs(grid) === JSON.stringify(settingsHints(quota, pool)) &&
 						grid.every((row) => row.hintColumn === grid[0].hintColumn && row.valueEnd === grid[0].valueEnd),
 					JSON.stringify(grid.map((row) => [row.hintColumn, row.valueEnd])),
 				);
@@ -1673,6 +1675,43 @@ try {
 			preview,
 		);
 	}
+	}
+
+	{
+		// L5: the provider settings page offers only what the pool kind can actually use.
+		const session = new KeyGateTuiSession(createController());
+		session.refresh(createCtx());
+		const rowsFor = (snap, kind) =>
+			settingsRows(snap, { ...session.view, settingsProvider: snap.config.providers.findIndex((pool) => pool.kind === kind) });
+		const strategies = (rows) => rows.find((row) => row.id === "strategy")?.action;
+		const keysRows = rowsFor(session.snapshot, "keys");
+		const oauthRows = rowsFor(session.snapshot, "oauth");
+		check(
+			"L5: Takeover OAuth is offered for a keys pool and not for an accounts pool",
+			keysRows.some((row) => row.id === "takeoverOAuth") && !oauthRows.some((row) => row.id === "takeoverOAuth"),
+			JSON.stringify({ keys: keysRows.map((row) => row.id), oauth: oauthRows.map((row) => row.id) }),
+		);
+		check(
+			"L5: a keys pool without a quota block offers neither stalest-first nor quota-first",
+			JSON.stringify(strategies(keysRows)?.options) === JSON.stringify(["failover", "round-robin", "random"]),
+			JSON.stringify(strategies(keysRows)),
+		);
+		check(
+			"L5: an accounts pool with a quota block offers every strategy",
+			JSON.stringify(strategies(oauthRows)?.options) === JSON.stringify(["failover", "round-robin", "stalest-first", "random", "quota-first"]),
+			JSON.stringify(strategies(oauthRows)),
+		);
+
+		const bare = createController();
+		bare.config.providers[bare.config.providers.findIndex((pool) => pool.kind === "oauth")].quota = undefined;
+		const bareSession = new KeyGateTuiSession(bare);
+		bareSession.refresh(createCtx());
+		const bareRows = rowsFor(bareSession.snapshot, "oauth");
+		check(
+			"L5: an accounts pool without a quota block offers stalest-first but not quota-first",
+			JSON.stringify(strategies(bareRows)?.options) === JSON.stringify(["failover", "round-robin", "stalest-first", "random"]),
+			JSON.stringify(strategies(bareRows)),
+		);
 	}
 } finally {
 	rmSync(root, { recursive: true, force: true });

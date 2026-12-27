@@ -236,6 +236,46 @@ try {
 		rotation.pickStrategyNext(negativeFirstBlocked, -1, "round-robin", NOW) === 1,
 		String(rotation.pickStrategyNext(negativeFirstBlocked, -1, "round-robin", NOW)),
 	);
+
+	// M6: selection is enforcement — it reads the declared primary only, and an explicit
+	// provider verdict outranks the numbers.
+	{
+		const secondaryOnly = {
+			buckets: [{ id: "daily", kind: "window", unit: "percent", usedPct: 100, exhausted: true, resetAt: NOW + 3_600_000 }],
+			primary: "weekly",
+			source: "headers",
+			fetchedAt: NOW,
+		};
+		const borrowed = rotation.initKeyStates([{ name: "a", value: "sk-a" }, { name: "b", value: "sk-b" }]);
+		borrowed[0].quota = secondaryOnly;
+		borrowed[1].quota = secondaryOnly;
+		check(
+			"M6: quota-first never excludes an entry on a spent secondary bucket the config did not nominate",
+			rotation.pickStrategyNext(borrowed, 0, "quota-first", NOW) === 1,
+			String(rotation.pickStrategyNext(borrowed, 0, "quota-first", NOW)),
+		);
+
+		const explicitNo = {
+			buckets: [{ id: "win", kind: "window", unit: "percent", usedPct: 100, exhausted: false, resetAt: NOW + 600_000 }],
+			primary: "win",
+			source: "endpoint",
+			fetchedAt: NOW,
+		};
+		const half = {
+			buckets: [{ id: "win", kind: "window", unit: "percent", usedPct: 50, resetAt: NOW + 1_200_000 }],
+			primary: "win",
+			source: "endpoint",
+			fetchedAt: NOW,
+		};
+		const verdicts = rotation.initKeyStates([{ name: "full", value: "sk-full" }, { name: "half", value: "sk-half" }]);
+		verdicts[0].quota = explicitNo;
+		verdicts[1].quota = half;
+		check(
+			"M6: quota-first spends an entry the provider explicitly calls unexhausted, even at 100% used",
+			rotation.pickStrategyNext(verdicts, 0, "quota-first", NOW) === 0,
+			String(rotation.pickStrategyNext(verdicts, 0, "quota-first", NOW)),
+		);
+	}
 	const originalRandom = Math.random;
 	Math.random = () => 0;
 	try {

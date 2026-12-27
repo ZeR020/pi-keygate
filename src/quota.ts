@@ -450,17 +450,20 @@ export function readBucket(
 			: normalizeReset(resolveMetric(root, bucket.resetAt, pick), bucket.resetFormat, now);
 	const unlimited = toFlag(resolveMetric(root, bucket.unlimited, pick)) === true;
 	// An explicit provider answer wins, `false` included; the derived reading is
-	// only the fallback for providers that report numbers and nothing else.
-	const declaredExhausted = toFlag(resolveMetric(root, bucket.exhausted, pick));
+	// only the fallback for providers that report numbers and nothing else. The verdict
+	// is written ONCE here and every consumer reads it through `isBucketSpent`, so a
+	// provider that says "not exhausted" at 100% used is never re-derived as spent.
+	//
 	// `unlimited` OUTRANKS both. Providers legitimately report the flag beside
 	// legacy numeric fields that read as spent (Copilot's premium_interactions
-	// does exactly that), so an unlimited bucket is never `exhausted` — not by an
-	// explicit flag and not by a derived reading. Both facts stay on the bucket,
-	// because both are true of the provider's answer, but `exhausted` is
-	// suppressed: `exhaustionDeadline` already refuses to bench `unlimited`, and a
-	// consumer that looks at `exhausted` alone must not be misled either.
-	const exhausted = unlimited ? false : declaredExhausted ?? derivedExhausted(usedPct, limit, remaining);
-
+	// does exactly that), so an unlimited bucket carries no verdict at all — not one
+	// from an explicit flag and not a derived one.
+	const declaredExhausted = toFlag(resolveMetric(root, bucket.exhausted, pick));
+	let exhausted: boolean | undefined;
+	if (!unlimited) {
+		if (declaredExhausted !== undefined) exhausted = declaredExhausted;
+		else if (derivedExhausted(usedPct, limit, remaining)) exhausted = true;
+	}
 	if (
 		usedPct === undefined &&
 		used === undefined &&
@@ -489,7 +492,7 @@ export function readBucket(
 		...(remaining !== undefined ? { remaining } : {}),
 		...(resetAt !== undefined ? { resetAt } : {}),
 		...(unlimited ? { unlimited: true } : {}),
-		...(exhausted ? { exhausted: true } : {}),
+		...(exhausted !== undefined ? { exhausted } : {}),
 		...(fields !== undefined ? { fields } : {}),
 	};
 }
@@ -651,7 +654,9 @@ function assembleSnapshot(
 		// header bucket from one only an older endpoint response knows. Stamped
 		// here rather than threaded through `readBucket`, so the reader itself
 		// stays source-agnostic and its signature stable.
-		if (bucket) buckets.push({ ...bucket, source });
+		// The instant is stamped per bucket too: a later merge keeps a bucket it did not
+		// re-read at ITS OWN observation time, which is what a bench cap is measured from.
+		if (bucket) buckets.push({ ...bucket, source, observedAt: now });
 	}
 	if (buckets.length === 0) return undefined;
 	// The DECLARED primary is named even when it produced no reading. That is the
@@ -673,10 +678,12 @@ function assembleSnapshot(
 export function isBucketSpent(bucket: QuotaBucket | undefined): boolean {
 	if (!bucket) return false;
 	if (bucket.unlimited === true) return false;
-	// The numeric rule is `derivedExhausted` - the same function that DECIDED the
-	// flag at read time - instead of a second copy of the comparisons, so the two
-	// cannot drift apart and disagree about a credential.
-	return bucket.exhausted === true || derivedExhausted(bucket.usedPct, bucket.limit, bucket.remaining);
+	// ONE authoritative answer. A bucket read by keygate carries the verdict the reader
+	// reached — the provider's own when it gave one, including `false`, else the derived
+	// one — and that verdict is final. The numbers are consulted again only for a bucket
+	// that carries no verdict (one built by hand, or by an older writer).
+	if (bucket.exhausted !== undefined) return bucket.exhausted;
+	return derivedExhausted(bucket.usedPct, bucket.limit, bucket.remaining);
 }
 
 /** Whether an ordering can rank this reading: unspent, with remaining (balance) or future reset (window). */
@@ -687,7 +694,7 @@ export function isRankableBucket(bucket: QuotaBucket | undefined, now: number = 
 	return bucket.resetAt !== undefined && bucket.resetAt > now;
 }
 
-/** The bucket used for ordering, footer and exhaustion checks. */
+/** The bucket DISPLAY falls back to: the declared primary, else the first one. */
 export function primaryBucket(snapshot: QuotaSnapshot | undefined): QuotaBucket | undefined {
 	if (!snapshot || snapshot.buckets.length === 0) return undefined;
 	if (snapshot.primary) {
@@ -695,6 +702,19 @@ export function primaryBucket(snapshot: QuotaSnapshot | undefined): QuotaBucket 
 		if (named) return named;
 	}
 	return snapshot.buckets[0];
+}
+
+/**
+ * The bucket ENFORCEMENT reads — benching an entry and the `quota-first` pick. The declared
+ * primary only: a declared primary this reading did not report means "no claim", never
+ * "borrow the first bucket". A snapshot that never declared a primary falls back positionally,
+ * exactly as display does. This is the single lookup both enforcement paths use, so a spent
+ * secondary bucket can never exclude an entry whose nominated bucket reported nothing.
+ */
+export function enforcementBucket(snapshot: QuotaSnapshot | undefined): QuotaBucket | undefined {
+	if (!snapshot || snapshot.buckets.length === 0) return undefined;
+	if (snapshot.primary === undefined) return snapshot.buckets[0];
+	return snapshot.buckets.find((bucket) => bucket.id === snapshot.primary);
 }
 
 /** Look a bucket up by id. */
@@ -743,7 +763,11 @@ export function isSnapshotFresh(
 	return now - snapshot.fetchedAt < ttlMs;
 }
 
-/** Deadline an entry is benched: only declared primary, explicit exhausted, known reset, capped, never unlimited. */
+/**
+ * Deadline an entry is benched until: declared primary (enforcement lookup), spent by the
+ * authoritative verdict, a known reset, and capped — measured from when THAT bucket was
+ * observed, so a later reading of some other bucket cannot extend an old exhaustion.
+ */
 export function exhaustionDeadline(
 	snapshot: QuotaSnapshot | undefined,
 	now: number,
@@ -756,12 +780,13 @@ export function exhaustionDeadline(
 	// nominated — a weekly primary whose header map reported only the 5-hour
 	// window would otherwise bench the entry on the 5-hour bucket. So a declared
 	// primary with no reading means "no claim", never "borrow the first bucket".
-	// The positional fallback stays for a snapshot that never declared a primary.
-	const declared = snapshot?.primary;
-	const bucket = declared === undefined ? primaryBucket(snapshot) : bucketById(snapshot, declared);
-	if (!bucket || bucket.unlimited || !bucket.exhausted) return 0;
+	const bucket = enforcementBucket(snapshot);
+	if (!bucket || bucket.unlimited || !isBucketSpent(bucket)) return 0;
 	if (bucket.resetAt === undefined) return 0;
-	const deadline = Math.min(bucket.resetAt, now + capMs);
+	// The cap counts from the observation that ESTABLISHED the exhaustion. Without an
+	// observed instant (a hand-built bucket) "now" is the only instant there is.
+	const observedAt = bucket.observedAt ?? now;
+	const deadline = Math.min(bucket.resetAt, observedAt + capMs);
 	return deadline > now ? deadline : 0;
 }
 

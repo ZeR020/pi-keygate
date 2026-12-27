@@ -26,10 +26,18 @@ Exclusion is deliberately narrow. These are the rules the code implements, and n
   entry whose primary allowance still has room.
 - **Only a DECLARED primary.** When the config marks a `primary` and the snapshot holds no reading
   for that bucket, nothing is claimed and nothing is benched. The fallback to another bucket is for
-  *display* only (the footer and the table fall back to the first bucket with a reading); enforcement
-  never borrows it. A pool that declares no `primary` at all is the one case where the first bucket is
-  consulted. A bucket carried over from an earlier reading by the merge still counts — the cap below
-  is what keeps that honest.
+  *display* only (the footer and the table fall back to the first bucket with a reading).
+  Enforcement never borrows it — not to bench an entry and not to rank one: the `quota-first` picker
+  reads the same declared-primary lookup, so an entry whose nominated bucket reported nothing is
+  never skipped on the strength of a spent secondary. A pool that declares no `primary` at all is the
+  one case where the first bucket is consulted. A bucket carried over from an earlier reading by the
+  merge still counts — the cap below is what keeps that honest.
+- **One spent/not-spent answer per reading.** The reader records the verdict once — the provider's own
+  when it gave one, including an explicit `false`, else the derived one — and every consumer (the
+  bench, the `quota-first` picker, the table) reads it through the same function. A provider that
+  reports `usedPct: 100` beside `exhausted: false` is therefore never re-derived as spent; a bucket
+  with no verdict falls back to its numbers (a hand-built bucket, or one from an older writer).
+  `unlimited` buckets carry no verdict at all.
 - **The provider's own verdict counts, but only with a reset.** A true `exhausted` path benches the
   entry until the reset instant it reported. Without a reset instant nothing is benched: an entry
   excluded with no way back is worse than a 429.
@@ -45,7 +53,11 @@ Exclusion is deliberately narrow. These are the rules the code implements, and n
   actually there.
 - **The bench is capped at 15 minutes** (`EXHAUSTION_CAP_MS`). A provider reporting a weekly reset
   benches the entry for a quarter hour at most, so the next reading gets to disagree with it — and
-  every bench expires on its own, so none ever has to be cleared by hand.
+  every bench expires on its own, so none ever has to be cleared by hand. The quarter hour is counted
+  from the moment **that bucket** was observed, not from the latest merge: each bucket keeps its own
+  observation instant, so a later reading of some other bucket (a header response that did not
+  re-read the weekly one) cannot hand a stale exhaustion a fresh 15 minutes. Only re-reading the
+  bucket starts the cap again.
 - **A bench is a preference, not a lock.** It removes the entry from selection; when every entry is
   benched, rotation falls back to the one that becomes available soonest rather than refusing to pick.
   A pool with nothing in effect (a fresh session, a reload, or one whose overlay was relinquished
@@ -426,7 +438,14 @@ failed one — is still inside `ttlMs`. A forced session-start pass skips an ent
 seconds, so sessions opened together do not stampede one bucket; `/keygate quota --all` bypasses that.
 While one session is probing an entry it holds a claim file, and the others read its result instead of
 asking too. The record holds the endpoint's origin (scheme, host, port) and the numbers — never the
-resolved URL, a key, or a credential — and a record written for a different endpoint is ignored. A pool
+resolved URL, a key, or a credential — and a record written for a different endpoint is ignored. It also
+holds two one-way fingerprints: of the credential its probe sends, and of the endpoint-and-bucket
+configuration that shapes the reading. A reading belongs to exactly those, so a record is never
+adopted by a replaced key under the same name, or by a different configuration that happens to reuse
+the provider and entry names. Records written before those identities existed are ignored. A probe
+already in flight belongs to the configuration that started it: after a reload it is neither joined
+by nor remembered for the new one (a new probe issues its own request), and a delay it learned from a
+429 is not carried over either. A pool
 with `leases: false` still uses the cache — entry leases and quota readings are independent settings —
 and a folder that cannot be written costs the cache only, never a probe. Cached readings are also adopted
 without probing on a provider switch and before the turn-boundary strategy pick, and `/keygate quota`

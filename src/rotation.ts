@@ -1,6 +1,6 @@
 // rotation.ts — pure key-rotation selection logic (no I/O).
 
-import { isBucketSpent, isRankableBucket, primaryBucket } from "./quota.ts";
+import { enforcementBucket, isBucketSpent, isRankableBucket } from "./quota.ts";
 import type {
 	KeyState,
 	OAuthCredential,
@@ -298,7 +298,8 @@ function pickQuotaFirst(
 			const s = states[i];
 			if (!s || !isAvailable(s, now)) continue;
 			if (skipLeased && (leased?.has(i) ?? false)) continue;
-			const bucket = primaryBucket(s.quota);
+			// Selection is enforcement: only the bucket the config nominated ranks or excludes.
+			const bucket = enforcementBucket(s.quota);
 			if (!bucket || isBucketSpent(bucket)) continue;
 			if (bucket.kind === "balance") {
 				const remaining = bucket.remaining;
@@ -350,7 +351,7 @@ function pickQuotaFirst(
 		now,
 		leased,
 		(state) => {
-			const bucket = primaryBucket(state.quota);
+			const bucket = enforcementBucket(state.quota);
 			if (!bucket || !isBucketSpent(bucket)) return false;
 			if (bucket.kind === "balance") return true;
 			if (bucket.resetAt !== undefined && bucket.resetAt <= now) return false;

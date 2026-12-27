@@ -67,7 +67,8 @@ per provider id, so accounts 2..N have nowhere to live. `pi-keygate` stores them
 - `keys` and `accounts` are mutually exclusive for one provider.
 - OAuth pools default to `triggers.quota: true`, `authError: true`, `refreshFailed: true`, and
   `rateLimit: false`. Enable `triggers.rateLimit: true` (globally or per provider) to rotate on 429s.
-  Legacy `rotateOnQuota` is accepted as an alias for `triggers.quota`.
+  Legacy `rotateOnQuota` is accepted as an alias for `triggers.quota` only while the pool has no
+  `triggers.quota` of its own; setting or clearing the modern one removes the legacy property.
 - `identityPath` is optional and says where this provider's account identity lives inside a
   credential (see [Attributing a refreshed credential](#attributing-a-refreshed-credential)).
 - `leases` does not apply to OAuth entry rotation (pi has one credential slot per provider across
