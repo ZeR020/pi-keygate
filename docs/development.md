@@ -66,7 +66,7 @@ modifies `~/.pi/agent/auth.json` — `test/run.mjs` verifies its SHA-256 before 
   `src/index.ts` wires them and owns lifecycle/runtime state.
 - Key swaps and credit exhaustion write only `pi-keygate-state.json`, never `pi-keygate.json`, and
   never wrap `globalThis.fetch` or mutate provider requests.
-- Never log, notify, trace, or commit raw keys, tokens, or corrupt JSON contents.
+- Never log, notify, trace, or commit raw keys, tokens, or corrupt JSON contents (except when `showFullKeys` is enabled for the local TUI and `/keygate status`).
 - Config, state, and cache writes must remain exclusive atomic `0600` files under locks and never
   overwrite corrupt JSON.
 - Keep `package.json` `files` explicit so only runtime files and public docs are packed.

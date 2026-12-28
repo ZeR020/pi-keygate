@@ -1009,5 +1009,565 @@ is(
 		});
 	}
 }
+// --- v0.2.2 popular-provider adapters + pre-adapter fixes
+{
+	for (const message of [
+		"OAuth refresh failed for openai: OpenAI OAuth token request failed (429): rate limited",
+		"OAuth refresh failed for anthropic: Anthropic token refresh request failed. url=https://platform.claude.com/v1/oauth/token; details=Error: HTTP request failed. status=429; body={\"error\":\"rate_limit_exceeded\"}",
+	]) {
+		is(`oauth: transient 429 refresh failure is ignored: ${message}`, classify("openai", "oauth", message), {
+			action: "ignore",
+			persistentExhaust: false,
+		});
+	}
+	is("oauth: 429 wrapped refresh with invalid_grant remains refresh-failed", classify("anthropic", "oauth", "OAuth refresh failed for anthropic: status=429 body={\"error\":\"invalid_grant\"}"), {
+		action: "refresh-failed",
+		persistentExhaust: false,
+	});
+	is("oauth: terminal 401 refresh rejection still wins alongside 429 text", classify("openai", "oauth", "OAuth refresh failed for openai: OpenAI OAuth token request failed (401): invalid_grant (429 retry-after)"), {
+		action: "refresh-failed",
+		persistentExhaust: false,
+	});
+}
+
+{
+	const moderation = '403: {"code":403,"message":"Input was flagged by moderation","metadata":{"error_type":"content_policy_violation","flagged_input":"a overloaded prompt"}}';
+	is("openrouter: 403 moderation containing overloaded wording is ignored", classify("openrouter", "keys", moderation), {
+		action: "ignore",
+		status: 403,
+		persistentExhaust: false,
+	});
+	const upstream502 = '502: {"code":502,"message":"Provider returned error","metadata":{"error_type":"provider_unavailable","raw":"The model is currently overloaded"}}';
+	is("openrouter: 502 metadata echoing overloaded is ignored", classify("openrouter", "keys", upstream502), {
+		action: "ignore",
+		status: 502,
+		persistentExhaust: false,
+	});
+	is("generic: 529 status remains overloaded before adapters", classify("gemini", "keys", "529 Overloaded"), {
+		action: "overloaded",
+		status: 529,
+		persistentExhaust: false,
+	});
+	is("generic: overloaded_error still becomes overloaded after adapters", classify("gemini", "keys", "overloaded_error"), {
+		action: "overloaded",
+		persistentExhaust: false,
+	});
+}
+
+{
+	is("registry: lookup covers anthropic", getProviderAdapter("Anthropic"), { id: "anthropic" });
+	is("registry: lookup covers openrouter", getProviderAdapter("OpenRouter"), { id: "openrouter" });
+	is("registry: lookup covers google", getProviderAdapter("Google"), { id: "google" });
+	is("registry: lookup covers xai", getProviderAdapter("XAI"), { id: "xai" });
+	check("registry: gemini alias remains absent", getProviderAdapter("gemini") === undefined);
+}
+
+// --- anthropic adapter
+{
+	const anthropic429Spend =
+		'429 {"type":"error","error":{"type":"rate_limit_error","message":"You have reached your API usage limits.","details":{"error_code":"enforced_spend_limit_reached"}}}';
+	is("anthropic: 429 enforced_spend_limit_reached is quota", classify("anthropic", "keys", anthropic429Spend), {
+		action: "quota",
+		status: 429,
+		persistentExhaust: true,
+	});
+	is("anthropic: statusless contract_spend_limit_reached is quota", classify("anthropic", "keys", '{"type":"error","error":{"type":"rate_limit_error","details":{"error_code":"contract_spend_limit_reached"}}}'), {
+		action: "quota",
+		status: 429,
+		persistentExhaust: true,
+	});
+	for (const message of [
+		'400 {"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified API usage limits. You will regain access on 2027-01-01."}}',
+		'400 {"type":"error","error":{"type":"invalid_request_error","message":"You have reached your workspace API usage limits."}}',
+		'400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}',
+	]) {
+		is(`anthropic: 400 spend or credit limit is quota: ${message}`, classify("anthropic", "keys", message), {
+			action: "quota",
+			status: 400,
+			persistentExhaust: true,
+		});
+	}
+	is("anthropic: 402 billing_error is quota", classify("anthropic", "keys", '402 {"type":"error","error":{"type":"billing_error"}}'), {
+		action: "quota",
+		status: 402,
+		persistentExhaust: true,
+	});
+	is("anthropic: 401 CORS organization restriction is ignored", classify("anthropic", "keys", '401 {"type":"error","error":{"type":"authentication_error","message":"CORS requests are not allowed for this Organization."}}'), {
+		action: "ignore",
+		status: 401,
+		persistentExhaust: false,
+	});
+	is("anthropic: ordinary 401 is unauthorized", classify("anthropic", "keys", '401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}'), {
+		action: "unauthorized",
+		status: 401,
+		persistentExhaust: false,
+	});
+	for (const message of [
+		'{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}',
+		'{"type":"error","error":{"type":"authentication_error","message":"x-api-key header is required"}}',
+		"invalid x-api-key",
+	]) {
+		is(`anthropic: statusless auth is unauthorized: ${message}`, classify("anthropic", "keys", message), {
+			action: "unauthorized",
+			status: 401,
+			persistentExhaust: false,
+		});
+	}
+	for (const code of [
+		"linked_billing_required",
+		"user_profile_billing_not_authorized",
+		"user_profile_not_billable",
+		"organization_media_urls_disabled",
+		"sandbox_egress_restricted",
+	]) {
+		is(`anthropic: 403 policy code ${code} is ignored`, classify("anthropic", "keys", `403 {"type":"error","error":{"type":"permission_error","details":{"error_code":"${code}"}}}`), {
+			action: "ignore",
+			status: 403,
+			persistentExhaust: false,
+		});
+	}
+	is("anthropic: other 403 remains unauthorized", classify("anthropic", "keys", '403 {"type":"error","error":{"type":"permission_error","message":"Forbidden"}}'), {
+		action: "unauthorized",
+		status: 403,
+		persistentExhaust: false,
+	});
+	is("anthropic: ordinary 429 is rate-limited", classify("anthropic", "keys", '429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit."}}'), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+	});
+	is("anthropic: statusless overloaded_error is overloaded", classify("anthropic", "keys", '{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'), {
+		action: "overloaded",
+		persistentExhaust: false,
+	});
+	is("anthropic: 529 is overloaded", classify("anthropic", "keys", "529 Overloaded"), {
+		action: "overloaded",
+		status: 529,
+		persistentExhaust: false,
+	});
+	for (const status of [404, 408, 409, 413, 422, 500, 502, 504]) {
+		is(`anthropic: ${status} falls through to ignore`, classify("anthropic", "keys", `${status} Request error`), {
+			action: "ignore",
+			status,
+			persistentExhaust: false,
+		});
+	}
+	is("anthropic: oauth pool spend cap quota is non-persistent", classify("anthropic", "oauth", anthropic429Spend), {
+		action: "quota",
+		status: 429,
+		persistentExhaust: false,
+	});
+}
+
+// --- openrouter adapter
+{
+	for (const message of [
+		'401: {"code":401,"message":"Invalid API key","metadata":{"error_type":"authentication"}}',
+		"401 Unauthorized",
+		"Invalid API key",
+		"User not found.",
+		"No API key in the Authorization header",
+		"Missing Authentication header",
+		"API key expired",
+		"Malformed authentication credential",
+		"No cookie auth credentials found",
+		'{"type":"error","error":{"type":"authentication_error","message":"Invalid credentials","error_type":"authentication"}}',
+	]) {
+		is(`openrouter: 401/auth is unauthorized: ${message}`, classify("openrouter", "keys", message), {
+			action: "unauthorized",
+			status: 401,
+			persistentExhaust: false,
+		});
+	}
+	const inFlight = '402: {"code":402,"message":"This request would exceed your available credits given your current in-flight requests.","metadata":{"reason":"in_flight_budget_exhausted","limit_source":"openrouter_in_flight_budget"}}';
+	is("openrouter: 402 in-flight budget is ignored", classify("openrouter", "keys", inFlight), {
+		action: "ignore",
+		status: 402,
+		persistentExhaust: false,
+	});
+	is("openrouter: statusless in-flight budget is ignored", classify("openrouter", "keys", '{"type":"error","error":{"type":"billing_error","message":"Retry after in-flight requests settle.","error_type":"payment_required","metadata":{"reason":"in_flight_budget_exhausted","limit_source":"openrouter_in_flight_budget"}}}'), {
+		action: "ignore",
+		status: 402,
+		persistentExhaust: false,
+	});
+	for (const message of [
+		'402: {"code":402,"message":"The request weight exceeds the budget.","metadata":{"reason":"weight_exceeds_budget","limit_source":"openrouter_credits"}}',
+		'402: {"code":402,"message":"This request requires more credits, or fewer max_tokens.","metadata":{"limit_source":"openrouter_key_limit"}}',
+		'402: {"code":402,"message":"Please use fewer max_tokens."}',
+		'402: {"code":402,"message":"You requested up to 1000 tokens, but can only afford 20."}',
+	]) {
+		is(`openrouter: 402 request affordability is ignored: ${message}`, classify("openrouter", "keys", message), {
+			action: "ignore",
+			status: 402,
+			persistentExhaust: false,
+		});
+	}
+	for (const message of [
+		'402: {"code":402,"message":"Insufficient credits. Add more using https://openrouter.ai/settings/credits","metadata":{"error_type":"payment_required"}}',
+		'402 {"type":"error","error":{"type":"billing_error","message":"Payment Required","error_type":"payment_required"}}',
+		'{"type":"error","error":{"type":"billing_error","message":"Payment Required","error_type":"payment_required"}}',
+		"Insufficient credits. Add more",
+	]) {
+		is(`openrouter: 402 depletion is quota: ${message}`, classify("openrouter", "keys", message), {
+			action: "quota",
+			status: 402,
+			persistentExhaust: true,
+		});
+	}
+	const resetIso = new Date(Date.now() + 30 * MINUTE).toISOString();
+	const budget403 = JSON.stringify({
+		code: 403,
+		message: `$5.00 of $5.00 used; resets ${resetIso}.`,
+		metadata: { limit_source: "openrouter_key_limit", scope: "key_limit", resets_at: resetIso },
+	});
+	is("openrouter: 403 key limit with resets_at is rate-limited with cooldown", classify("openrouter", "keys", `403: ${budget403}`), {
+		action: "rate-limited",
+		status: 403,
+		persistentExhaust: false,
+		cooldownMs: (v) => typeof v === "number" && v > 29 * MINUTE && v <= 30 * MINUTE + 5000,
+	});
+	is("openrouter: 403 key limit with null resets_at is quota", classify("openrouter", "keys", '403: {"code":403,"message":"$5 of $5 used","metadata":{"limit_source":"openrouter_key_limit","resets_at":null}}'), {
+		action: "quota",
+		status: 403,
+		persistentExhaust: true,
+	});
+	is("openrouter: 403 key limit without reset is quota", classify("openrouter", "keys", '403: {"code":403,"message":"Key limit exhausted","metadata":{"limit_source":"openrouter_key_limit"}}'), {
+		action: "quota",
+		status: 403,
+		persistentExhaust: true,
+	});
+	for (const message of [
+		'403: {"code":403,"message":"Workspace budget exhausted","metadata":{"limit_source":"openrouter_guardrail_budget"}}',
+		'403: {"code":403,"message":"Workspace budget exhausted","metadata":{"limit_source":"openrouter_workspace_budget"}}',
+		'403: {"code":403,"message":"Input was flagged","metadata":{"error_type":"content_policy_violation","flagged_input":"overloaded"}}',
+		'403: {"code":403,"message":"Model refused","metadata":{"error_type":"refusal"}}',
+		'403: {"code":403,"message":"Permission policy denied","metadata":{"error_type":"permission_denied"}}',
+		'403: {"code":403,"message":"Request blocked: prompt injection patterns detected"}',
+		'403: {"code":403,"message":"This model is not available in your region."}',
+		"403: unknown policy error",
+	]) {
+		is(`openrouter: 403 is ignored, never unauthorized: ${message}`, classify("openrouter", "keys", message), {
+			action: "ignore",
+			status: 403,
+			persistentExhaust: false,
+		});
+	}
+	for (const message of [
+		'429: {"code":429,"message":"Rate limit exceeded","metadata":{"headers":{"X-Should-Retry":"false"}}}',
+		'429: {"code":429,"message":"X-Should-Retry: false"}',
+		'429: {"code":429,"message":"Request too large for model capacity"}',
+		'429: {"code":429,"message":"Request cannot fit the model limit","metadata":{"retry_after_seconds":null}}',
+	]) {
+		is(`openrouter: non-retryable 429 is ignored: ${message}`, classify("openrouter", "keys", message), {
+			action: "ignore",
+			status: 429,
+			persistentExhaust: false,
+		});
+	}
+	is("openrouter: 429 with provider_code is overloaded", classify("openrouter", "keys", '429: {"code":429,"message":"Provider returned error","metadata":{"provider_code":"rate_limit_exceeded"}}'), {
+		action: "overloaded",
+		status: 429,
+		persistentExhaust: false,
+	});
+	is("openrouter: ordinary 429 is rate-limited", classify("openrouter", "keys", '429: {"code":429,"message":"Rate limit exceeded","metadata":{"error_type":"rate_limit_exceeded"}}'), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+	});
+	is("openrouter: 429 metadata raw insufficient_quota never becomes persistent quota", classify("openrouter", "keys", '429: {"code":429,"message":"Rate limit exceeded","metadata":{"error_type":"rate_limit_exceeded","raw":"{\\"error\\":{\\"code\\":\\"insufficient_quota\\"}}"}}\n{"error":{"code":"insufficient_quota"}}'), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+	});
+	for (const message of [
+		'503: {"code":503,"message":"Provider returned error","metadata":{"error_type":"provider_overloaded"}}',
+		'503 {"type":"error","error":{"type":"overloaded_error","message":"Provider is temporarily overloaded"}}',
+	]) {
+		is(`openrouter: 503 provider overload is overloaded: ${message}`, classify("openrouter", "keys", message), {
+			action: "overloaded",
+			status: 503,
+			persistentExhaust: false,
+		});
+	}
+	is("openrouter: 503 routing with no provider is ignored", classify("openrouter", "keys", '503: {"code":503,"message":"No available model provider that meets your routing requirements"}'), {
+		action: "ignore",
+		status: 503,
+		persistentExhaust: false,
+	});
+	for (const status of [400, 404, 408, 412, 413, 422, 500, 502, 504, 524]) {
+		is(`openrouter: ${status} is explicitly ignored despite trigger words`, classify("openrouter", "keys", `${status}: {"error":"insufficient_quota overloaded Invalid API key rate limit exceeded"}`), {
+			action: "ignore",
+			status,
+			persistentExhaust: false,
+		});
+	}
+	for (const [label, message, expected] of [
+		["payment_required", '{"type":"error","error":{"type":"billing_error","message":"Payment Required","error_type":"payment_required"}}', { action: "quota", status: 402, persistentExhaust: true }],
+		["billing_error", '{"type":"error","error":{"type":"billing_error","message":"Billing error"}}', { action: "quota", status: 402, persistentExhaust: true }],
+		["rate_limit_exceeded", '{"type":"error","error":{"type":"rate_limit_error","message":"Rate limit exceeded","error_type":"rate_limit_exceeded"}}', { action: "rate-limited", status: 429, persistentExhaust: false }],
+		["rate_limit_error", '{"type":"error","error":{"type":"rate_limit_error","message":"Rate limit exceeded"}}', { action: "rate-limited", status: 429, persistentExhaust: false }],
+		["provider_overloaded", '{"type":"error","error":{"type":"overloaded_error","message":"Provider is temporarily overloaded","error_type":"provider_overloaded"}}', { action: "overloaded", persistentExhaust: false }],
+		["overloaded_error", '{"type":"error","error":{"type":"overloaded_error","message":"Provider is temporarily overloaded"}}', { action: "overloaded", persistentExhaust: false }],
+		["authentication", '{"type":"error","error":{"type":"authentication_error","message":"Invalid credentials","error_type":"authentication"}}', { action: "unauthorized", status: 401, persistentExhaust: false }],
+		["authentication_error", '{"type":"error","error":{"type":"authentication_error","message":"Invalid credentials"}}', { action: "unauthorized", status: 401, persistentExhaust: false }],
+		["Invalid API key", "Invalid API key", { action: "unauthorized", status: 401, persistentExhaust: false }],
+	]) {
+		is(`openrouter: statusless fallback ${label}`, classify("openrouter", "keys", message), expected);
+	}
+	is("openrouter: rateLimit off gates rate-limited fallback", classify("openrouter", "keys", "Rate limit exceeded", { ...ALL_ON, rateLimit: false }), {
+		action: "ignore",
+		status: 429,
+		persistentExhaust: false,
+	});
+}
+
+// --- google adapter
+{
+	const googleBody = (error) => JSON.stringify({ error });
+	const detailsWith = (overrides = {}) => [
+		{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", ...(overrides.reason ? { reason: overrides.reason } : {}) },
+		...((overrides.violations ?? []).length
+			? [{ "@type": "type.googleapis.com/google.rpc.QuotaFailure", violations: overrides.violations }]
+			: []),
+		...(overrides.retryDelay ? [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: overrides.retryDelay }] : []),
+	];
+	const invalidKey = googleBody({
+		code: 400,
+		message: "API key not valid. Please pass a valid API key.",
+		status: "INVALID_ARGUMENT",
+		details: detailsWith({ reason: "API_KEY_INVALID" }),
+	});
+	is("google: 400 API_KEY_INVALID is unauthorized", classify("google", "keys", invalidKey), {
+		action: "unauthorized",
+		status: 400,
+		persistentExhaust: false,
+	});
+	is("google: 400 API key not valid message is unauthorized", classify("google", "keys", googleBody({ code: 400, message: "API key not valid. Please pass a valid API key.", status: "INVALID_ARGUMENT" })), {
+		action: "unauthorized",
+		status: 400,
+		persistentExhaust: false,
+	});
+	is("google: 401 UNAUTHENTICATED is unauthorized", classify("google", "keys", googleBody({ code: 401, message: "Request had invalid authentication credentials.", status: "UNAUTHENTICATED" })), {
+		action: "unauthorized",
+		status: 401,
+		persistentExhaust: false,
+	});
+	is("google: 403 leaked key is unauthorized", classify("google", "keys", googleBody({ code: 403, message: "Your API key was reported as leaked. Please use another API key.", status: "PERMISSION_DENIED" })), {
+		action: "unauthorized",
+		status: 403,
+		persistentExhaust: false,
+	});
+	is("google: 403 API_KEY_SERVICE_BLOCKED is unauthorized", classify("google", "keys", googleBody({ code: 403, message: "API key blocked", status: "PERMISSION_DENIED", details: detailsWith({ reason: "API_KEY_SERVICE_BLOCKED" }) })), {
+		action: "unauthorized",
+		status: 403,
+		persistentExhaust: false,
+	});
+	is("google: 402 prepayment credits are depleted is quota", classify("google", "keys", googleBody({ code: 402, message: "Your prepayment credits are depleted. Please go to AI Studio.", status: "RESOURCE_EXHAUSTED" })), {
+		action: "quota",
+		status: 402,
+		persistentExhaust: true,
+	});
+	is("google: official Prepay balance depleted wording is quota", classify("google", "keys", googleBody({ code: 402, message: "Your Prepay credit balance is depleted.", status: "RESOURCE_EXHAUSTED" })), {
+		action: "quota",
+		status: 402,
+		persistentExhaust: true,
+	});
+	is("google: 429 monthly spending cap is quota", classify("google", "keys", googleBody({ code: 429, message: "Your project has exceeded its monthly spending cap.", status: "RESOURCE_EXHAUSTED" })), {
+		action: "quota",
+		status: 429,
+		persistentExhaust: true,
+	});
+	is("google: FREE_TIER_VERIFICATION_REQUIRED is ignored", classify("google", "keys", googleBody({ code: 403, message: "Project 1 must be verified before it can use the Gemini API Free tier.", status: "PERMISSION_DENIED", details: detailsWith({ reason: "FREE_TIER_VERIFICATION_REQUIRED" }) })), {
+		action: "ignore",
+		status: 403,
+		persistentExhaust: false,
+	});
+	is("google: 400 free tier unavailable in country is ignored", classify("google", "keys", googleBody({ code: 400, message: "Gemini API free tier is not available in your country. Please enable billing on your project in Google AI Studio.", status: "FAILED_PRECONDITION" })), {
+		action: "ignore",
+		status: 400,
+		persistentExhaust: false,
+	});
+	is("google: 429 limit: 0 is ignored", classify("google", "keys", googleBody({ code: 429, message: "You exceeded your current quota. * Quota exceeded for metric: x, limit: 0, model: gemini-2.5-flash\nPlease retry in 3.8s.", status: "RESOURCE_EXHAUSTED", details: detailsWith({ retryDelay: "3s" }) })), {
+		action: "ignore",
+		status: 429,
+		persistentExhaust: false,
+	});
+	is("google: 403 billing payment issue is ignored", classify("google", "keys", googleBody({ code: 403, message: "Your billing account has a payment or verification issue.", status: "PERMISSION_DENIED" })), {
+		action: "ignore",
+		status: 403,
+		persistentExhaust: false,
+	});
+	is("google: 403 project denied access is ignored", classify("google", "keys", googleBody({ code: 403, message: "Your project has been denied access. Please contact support.", status: "PERMISSION_DENIED" })), {
+		action: "ignore",
+		status: 403,
+		persistentExhaust: false,
+	});
+	const perDay = googleBody({
+		code: 429,
+		message: "You exceeded your current quota. Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests. Please retry in 22.9s.",
+		status: "RESOURCE_EXHAUSTED",
+		details: detailsWith({
+			violations: [{ quotaId: "GenerateRequestsPerDayPerProjectPerModel-FreeTier", quotaMetric: "generativelanguage.googleapis.com/generate_content_free_tier_requests" }],
+			retryDelay: "22s",
+		}),
+	});
+	is("google: 429 PerDay uses midnight Pacific cooldown, not retryDelay", classify("google", "keys", perDay), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+		cooldownMs: (v) => typeof v === "number" && v > 0 && v <= 24 * 60 * MINUTE,
+	});
+	const perMinute = googleBody({
+		code: 429,
+		message: "You exceeded your current quota. Please retry in 22.9s.",
+		status: "RESOURCE_EXHAUSTED",
+		details: detailsWith({
+			violations: [{ quotaId: "GenerateRequestsPerMinutePerProjectPerModel-FreeTier", quotaMetric: "generativelanguage.googleapis.com/generate_content_free_tier_requests" }],
+			retryDelay: "22s",
+		}),
+	});
+	is("google: 429 PerMinute uses RetryInfo retryDelay cooldown", classify("google", "keys", perMinute), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+		cooldownMs: (v) => typeof v === "number" && v >= 21_000 && v <= 23_000,
+	});
+	is("google: 429 TPM parses Please retry in message", classify("google", "keys", googleBody({ code: 429, message: "Quota exceeded for TPM. Please retry in 3.5s.", status: "RESOURCE_EXHAUSTED" })), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+		cooldownMs: (v) => typeof v === "number" && v >= 3_300 && v <= 3_700,
+	});
+	is("google: legacy 429 Resource exhausted is rate-limited with default cooldown", classify("google", "keys", googleBody({ code: 429, message: "Resource has been exhausted (e.g. check quota).", status: "RESOURCE_EXHAUSTED" })), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+		cooldownMs: (v) => v === undefined,
+	});
+	is("google: normal 429 template is rate-limited", classify("google", "keys", googleBody({ code: 429, message: "You exceeded your current quota, please check your plan and billing details.", status: "RESOURCE_EXHAUSTED" })), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+	});
+	is("google: stream prefix error uses inner JSON status and RetryInfo", classify("google", "keys", `got status: RESOURCE_EXHAUSTED. ${googleBody({ code: 429, message: "Quota exceeded", status: "RESOURCE_EXHAUSTED", details: detailsWith({ retryDelay: "12s" }) })}`), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+		cooldownMs: (v) => typeof v === "number" && v >= 11_000 && v <= 13_000,
+	});
+	for (const message of [
+		googleBody({ code: 503, message: "The model is overloaded. Please try again later.", status: "UNAVAILABLE" }),
+		googleBody({ code: 503, message: "This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.", status: "UNAVAILABLE" }),
+		googleBody({ code: 503, message: "Service unavailable", status: "UNAVAILABLE" }),
+	]) {
+		is(`google: 503 overload is overloaded: ${message}`, classify("google", "keys", message), {
+			action: "overloaded",
+			status: 503,
+			persistentExhaust: false,
+		});
+	}
+	for (const [status, statusName] of [[400, "INVALID_ARGUMENT"], [404, "NOT_FOUND"], [409, "ALREADY_EXISTS"], [499, "CANCELLED"], [500, "INTERNAL"], [501, "UNIMPLEMENTED"], [504, "DEADLINE_EXCEEDED"]]) {
+		is(`google: ${status} ${statusName} is ignored`, classify("google", "keys", googleBody({ code: status, message: "Request error", status: statusName })), {
+			action: "ignore",
+			status,
+			persistentExhaust: false,
+		});
+	}
+	is("google: rateLimit off gates 429 to ignore", classify("google", "keys", perMinute, { ...ALL_ON, rateLimit: false }), {
+		action: "ignore",
+		status: 429,
+		persistentExhaust: false,
+	});
+}
+
+// --- xai adapter
+{
+	for (const phrase of [
+		"Your team 123 has either used all available credits or reached its monthly spending limit.",
+		"used all available credits",
+		"all available credits",
+		"reached its monthly spending limit",
+		"spending limit reached",
+		"purchase more credits",
+		"raise your spending limit",
+		"You have run out of credits",
+		"out of credits",
+		"You have either run out of available resources or do not have an active Grok subscription.",
+		"you need a Grok subscription",
+		"personal-team-blocked:spending-limit",
+		"subscription:free-usage-exhausted",
+		"Your newly created team doesn't have any credits",
+		"Your team does not have any credits",
+	]) {
+		is(`xai: explicit credit/entitlement exhaustion is quota: ${phrase}`, classify("xai", "keys", `xai API error (403): 403 "${phrase}"`), {
+			action: "quota",
+			status: 403,
+			persistentExhaust: true,
+		});
+	}
+	is("xai: 429 credit exhaustion remains quota", classify("xai", "keys", 'xai API error (429): 429 "Your team has used all available credits or reached its monthly spending limit."'), {
+		action: "quota",
+		status: 429,
+		persistentExhaust: true,
+	});
+	is("xai: statusless credit exhaustion is quota", classify("xai", "keys", "You have run out of credits or need a Grok subscription."), {
+		action: "quota",
+		status: 402,
+		persistentExhaust: true,
+	});
+	is("xai: negated billing wording is stripped before billing checks", classify("xai", "keys", 'xai API error (403): 403 "Forbidden; no credits were charged"'), {
+		action: "unauthorized",
+		status: 403,
+		persistentExhaust: false,
+	});
+	is("xai: negated payment wording is stripped", classify("xai", "keys", 'xai API error (403): 403 "Forbidden; no payment required"'), {
+		action: "unauthorized",
+		status: 403,
+		persistentExhaust: false,
+	});
+	for (const message of [
+		'xai API error (400): 400 "Incorrect API key provided: xa***en"',
+		'400 {"code":"invalid-argument","error":"Incorrect API key provided."}',
+		"invalid api key",
+	]) {
+		is(`xai: invalid key is unauthorized 400: ${message}`, classify("xai", "keys", message), {
+			action: "unauthorized",
+			status: 400,
+			persistentExhaust: false,
+		});
+	}
+	is("xai: ordinary 401 is unauthorized", classify("xai", "keys", 'xai API error (401): 401 "No credentials presented."'), {
+		action: "unauthorized",
+		status: 401,
+		persistentExhaust: false,
+	});
+	is("xai: ordinary 403 is unauthorized", classify("xai", "keys", 'xai API error (403): 403 "Your API key or team doesn\'t have permission to perform the action."'), {
+		action: "unauthorized",
+		status: 403,
+		persistentExhaust: false,
+	});
+	is("xai: 429 RPM 0/0 is quota", classify("xai", "keys", 'xai API error (429): 429 "Requests per Minute (actual/limit): 0/0"'), {
+		action: "quota",
+		status: 429,
+		persistentExhaust: true,
+	});
+	is("xai: ordinary 429 is rate-limited", classify("xai", "keys", 'xai API error (429): 429 "Rate limit exceeded"'), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+	});
+	for (const status of [404, 422, 500, 502, 503, 504]) {
+		is(`xai: ${status} falls through to ignore`, classify("xai", "keys", `xai API error (${status}): ${status} "Server or request error"`), {
+			action: "ignore",
+			status,
+			persistentExhaust: false,
+		});
+	}
+	is("xai: 529 remains overloaded", classify("xai", "keys", 'xai API error (529): 529 "The model is overloaded"'), {
+		action: "overloaded",
+		status: 529,
+		persistentExhaust: false,
+	});
+}
 console.log(`\n${checks - failures}/${checks} adapter checks pass`);
 if (failures > 0) process.exit(1);

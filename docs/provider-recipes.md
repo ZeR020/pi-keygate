@@ -7,7 +7,7 @@ and the cost model are in [quota.md](quota.md).
 
 ## Built-in provider adapters
 
-`pi-keygate` ships six source-verified error adapters before the generic classifier (details in
+`pi-keygate` ships ten source-verified error adapters before the generic classifier (details in
 [configuration.md](configuration.md#built-in-provider-adapters)):
 
 | Provider | Notable behavior |
@@ -18,6 +18,23 @@ and the cost model are in [quota.md](quota.md).
 | `openai-codex` | ChatGPT usage-limit and billing/spend `429` codes → quota with reset cooldown; generic `429` → rate-limited; policy/region/route `403` → ignore; preserves `accountId`. |
 | `openai` | ChatGPT subscription usage-limit and billing/spend `429` codes → quota; generic `429` → rate-limited; policy/region/route `403` → ignore; preserves `clientId`/`scopes` and clears stale API-key overlays on accounts pools. |
 | `deepseek` | `402`/balance wording → quota; `401`/auth wording → unauthorized; `429`/`rate_limit_reached` → rate-limited; `503`/overload wording → overloaded; `403` ignored; other `4xx`/`5xx` fall through to ignore. |
+| `anthropic` | `429`/statusless spend-limit codes and `400` specified/workspace usage-limit or low credit balance → quota; `402` quota; CORS `401` ignored; auth → unauthorized; linked-billing/policy/config `403` ignored, other `403` unauthorized; other `429` rate-limited; overloaded. |
+| `openrouter` | Auth/401 → unauthorized; transient in-flight/affordability `402` ignored, other `402` quota; key-limit `403` with reset rate-limited, without reset quota, all other `403` ignored; non-retryable 429 ignored, upstream `provider_code` overloaded, else rate-limited; 503 overloaded vs routing ignored; explicit ignores and statusless mid-stream fallbacks. |
+| `google` | JSON envelope extraction; invalid/leaked/blocked key → unauthorized; 402/Prepay/monthly cap → quota; free-tier verification/country/`limit: 0` ignored; billing/project 403 ignored; `429` PerDay midnight-Pacific cooldown vs PerMinute/RetryInfo cooldown; 503 overloaded; listed 4xx/5xx ignored. |
+| `xai` | Negated billing wording stripped; explicit credit/spending/entitlement exhaustion (team monthly limit, Grok subscription, free-usage) → quota; 400 invalid key → unauthorized; 401/403 unauthorized; 429 RPM `0/0` → quota, ordinary 429 rate-limited. |
+
+> **Anthropic subscription 429 limitation:** 5-hour/weekly usage-limit `429`s share the ordinary throttle
+> body and are distinguished only by `anthropic-ratelimit-unified-*` headers, which Pi does not pass into
+> `errorMessage`; use the OAuth quota endpoint/header recipes below.
+>
+> **OpenRouter mid-stream lossiness:** OpenAI-completions mid-stream errors lose status, code, and metadata
+> in Pi, leaving only the message text; Anthropic-skin mid-stream JSON retains structured codes.
+>
+> **Google per-project quota scope:** Gemini quotas and billing are project/billing-account scoped, not
+> per key; rotation only helps across distinct projects or billing accounts.
+>
+> **xAI team scope and flat `code`:** team credit limits can bench every key on the same exhausted team;
+> Pi's OpenAI SDK path strips xAI's flat `code` field, so classification uses status plus message text.
 
 > **River cold-start catalog note:** if you configure only a pooled `river` key with no key in
 > `auth.json` or `RIVER_API_KEY`, `pi-river`'s initial cold-start `/v1/models` catalog load may need

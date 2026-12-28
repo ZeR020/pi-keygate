@@ -19,7 +19,7 @@ interface ClassifiedError {
 const OVERLOADED_RE = /overloaded/i;
 const REFRESH_FAILED_RE = /OAuth refresh failed|token refresh failed|token refresh error|OAuth token request failed|re-?authenticate|refresh[_ ]token|token has been revoked|invalid_grant|token_expired|invalid_client/i;
 const REFRESH_TERMINAL_RE = /invalid_grant|invalid_refresh_token|token_expired|refresh_token_expired|refresh_token_invalidated|refresh_token_reused|invalid_client/i;
-const REFRESH_TRANSIENT_RE = /ECONN[A-Z0-9_]*|ETIMEDOUT|timed out|fetch failed|network error|\b(?:500|502|503|504)\b|service unavailable/i;
+const REFRESH_TRANSIENT_RE = /ECONN[A-Z0-9_]*|ETIMEDOUT|timed out|fetch failed|network error|\b(?:429|500|502|503|504)\b|service unavailable/i;
 const REFRESH_TERMINAL_STATUS_RE = /\b(?:401|403)\b/;
 const BILLING_DEPLETED_RE = /insufficient_quota|insufficient[_\s]+credits?|credit_balance_exhausted|(?:credit|available)\s+balance\s+(?:is\s+)?(?:too\s+low|exhausted|zero|depleted|empty|\$?0+(?:\.0+)?(?![\d.]))|insufficient\s+available\s+balance|no\s+available\s+balance|out\s+of\s+credits?|out of budget|insufficient budget|billing\s+(?:account\s+)?(?:depleted|exhausted|disabled|hard limit)|billing hard limit|account\s+(?:is\s+)?(?:depleted|in arrears)|no\s+credits?\s+(?:remaining|left|available|on\s+(?:your|the)\s+account|in\s+(?:your|the)\s+account|for\s+(?:this|the)\s+(?:request|account))/i;
 const TRANSIENT_LIMIT_RE = /(?:requests?|tokens?|queries|calls?)\s*(?:\/|per\s+)(?:min|minute|sec|second|hour|day)|\b(?:rpm|tpm|rpd|tpd)\b|too many requests|rate.?limit/i;
@@ -34,10 +34,10 @@ const RATE_LIMITED_RE = /rate.?limit|too many requests/i;
 const UNAUTHORIZED_RE = /unauthorized|forbidden|invalid_api_key/i;
 const GENERIC_402_IGNORE_RE = /economic_hold_exceeded|X-Economic-Hold-Exceeded\s*:\s*true|reserved by in-flight requests|\btemporary hold\b/i;
 const STATUS_RES = [
-	/^(?:HTTP(?:\/[\d.]+)?\s+)?(400|401|402|403|404|405|408|409|410|412|413|415|422|424|429|500|502|503|504|520|529)\b/i,
-	/\bHTTP\s+(400|401|402|403|404|405|408|409|410|412|413|415|422|424|429|500|502|503|504|520|529)\b/i,
-	/^[^\n:]{0,100}\((400|401|402|403|404|405|408|409|410|412|413|415|422|424|429|500|502|503|504|520|529)\)\s*:/i,
-	/\bstatus(?:\s+code|Code)?["']?\s*[:=]\s*"?(400|401|402|403|404|405|408|409|410|412|413|415|422|424|429|500|502|503|504|520|529)\b/i,
+	/^(?:HTTP(?:\/[\d.]+)?\s+)?(400|401|402|403|404|405|408|409|410|412|413|415|422|424|429|500|502|503|504|520|524|529)\b/i,
+	/\bHTTP\s+(400|401|402|403|404|405|408|409|410|412|413|415|422|424|429|500|502|503|504|520|524|529)\b/i,
+	/^[^\n:]{0,100}\((400|401|402|403|404|405|408|409|410|412|413|415|422|424|429|500|502|503|504|520|524|529)\)\s*:/i,
+	/\bstatus(?:\s+code|Code)?["']?\s*[:=]\s*"?(400|401|402|403|404|405|408|409|410|412|413|415|422|424|429|500|502|503|504|520|524|529)\b/i,
 ];
 const NW_REQUEST_TOO_LARGE_RE = /tpm_uncached_request_too_large/i;
 const NW_FLEET_CAPACITY_RE = /fleet_capacity|model_overloaded/i;
@@ -54,6 +54,95 @@ const DEEPSEEK_BALANCE_RE = /insufficient[_\s]+balance/i;
 const DEEPSEEK_AUTH_RE = /authentication fails|authentication_error/i;
 const DEEPSEEK_RATE_LIMIT_RE = /rate_limit_reached/i;
 const DEEPSEEK_OVERLOADED_RE = /overloaded_error|server_overloaded|server overloaded|server is busy/i;
+const ANTHROPIC_SPEND_LIMIT_RE = /enforced_spend_limit_reached|contract_spend_limit_reached/i;
+const ANTHROPIC_400_QUOTA_RE = /You have reached your specified API usage limits|workspace API usage limits|credit balance is too low/i;
+const ANTHROPIC_CORS_RE = /CORS requests are not allowed for this Organization/i;
+const ANTHROPIC_AUTH_RE = /authentication_error|invalid x-api-key|x-api-key header is required|OAuth access token is (?:invalid|expired)/i;
+const ANTHROPIC_POLICY_403_RE = /linked_billing_required|user_profile_billing_not_authorized|user_profile_not_billable|organization_media_urls_disabled|sandbox_egress_restricted/i;
+const OVERLOADED_ERROR_RE = /overloaded_error/i;
+
+const OR_ERROR_TYPE_RE = /"error_type"\s*:\s*"([^"]+)"/;
+const OR_LIMIT_SOURCE_RE = /"limit_source"\s*:\s*"([^"]+)"/;
+const OR_REASON_RE = /"reason"\s*:\s*"([^"]+)"/;
+const OR_PROVIDER_CODE_RE = /"provider_code"\s*:\s*(?:"([^"]+)"|(\d+))/;
+const OR_IGNORE_402_RE = /openrouter_in_flight_budget|in_flight_budget_exhausted|weight_exceeds_budget|requires more credits|fewer max_tokens|can only afford/i;
+const OR_KEY_LIMIT_RE = /openrouter_key_limit/i;
+const OR_RESETS_AT_RE = /"resets_at"\s*:\s*(?:"(?!null)[^"]+"|\d+)|\bresets\s+\d{4}-\d{2}-\d{2}T/i;
+const OR_MESSAGE_RESET_RE = /\bresets\s+(\d{4}-\d{2}-\d{2}T[^\s,}"']+)/i;
+const OR_STATUSLESS_AUTH_RE = /\bauthentication(?:_error)?\b|Invalid API key|User not found\.|No API key in the Authorization header|Missing Authentication header|API key expired|Malformed authentication credential|No cookie auth credentials found/i;
+const OR_STATUSLESS_QUOTA_RE = /\bpayment_required\b|\bbilling_error\b|Insufficient credits/i;
+const OR_STATUSLESS_RATE_RE = /\brate_limit_(?:exceeded|error)\b/i;
+const OR_OVERLOAD_RE = /provider_overloaded|overloaded_error/i;
+const OR_ROUTING_503_RE = /no available model provider|routing requirements|no eligible (?:model )?(?:provider|endpoint)|no endpoints found/i;
+const OR_NON_RETRYABLE_429_RE = /X-Should-Retry["']?\s*[:=]\s*["']?false\b|request[-_ ]too[-_ ]large|\brequest\s+(?:is\s+)?(?:too\s+large|larger\s+than)\b|\brequest\s+cannot\s+fit\b|"retry_after_seconds"\s*:\s*null\b/i;
+const OR_IGNORE_STATUSES = new Set([400, 404, 408, 412, 413, 422, 500, 502, 504, 524]);
+
+const GOOGLE_CODE_RE = /"code"\s*:\s*(?:(\d{3})|"([^"]+)")/;
+const GOOGLE_STATUS_FIELD_RE = /"status"\s*:\s*"([^"]+)"/;
+const GOOGLE_REASON_RE = /"reason"\s*:\s*"([^"]+)"/;
+const GOOGLE_QUOTA_RE = /"(?:quotaId|quotaMetric)"\s*:\s*"([^"]+)"/;
+const GOOGLE_RETRY_DELAY_FIELD_RE = /"retryDelay"\s*:\s*"([^"]+)"/;
+const GOOGLE_PREFIX_STATUS_RE = /got status:\s*([A-Z_]+)/i;
+const GOOGLE_PER_DAY_RE = /PerDay|daily quota|quota_exceeded/i;
+const GOOGLE_API_KEY_INVALID_RE = /API_KEY_INVALID|API key not valid/i;
+const GOOGLE_LEAKED_OR_BLOCKED_RE = /reported as leaked|API_KEY_[A-Z_]*BLOCKED/i;
+const GOOGLE_FREE_TIER_VERIFICATION_RE = /FREE_TIER_VERIFICATION_REQUIRED/i;
+const GOOGLE_FREE_TIER_COUNTRY_RE = /free tier is not available in your country/i;
+const GOOGLE_PREPAY_DEPLETED_RE = /prepayment credits are depleted|prepay credit balance is depleted/i;
+const GOOGLE_MONTHLY_CAP_RE = /monthly spending cap/i;
+const GOOGLE_LIMIT_ZERO_RE = /limit["']?\s*:\s*0\b/i;
+const GOOGLE_BILLING_OR_DENIED_RE = /billing account has a payment|denied access/i;
+const GOOGLE_OVERLOAD_RE = /experiencing high demand|overloaded/i;
+const GOOGLE_IGNORE_STATUSES = new Set([400, 404, 408, 409, 499, 500, 501, 502, 504]);
+const GOOGLE_CODE_STATUS: Record<string, number> = {
+	invalid_request: 400,
+	failed_precondition: 400,
+	authentication: 401,
+	payment_required: 402,
+	permission_denied: 403,
+	not_found: 404,
+	model_not_found: 404,
+	rate_limit_exceeded: 429,
+	quota_exceeded: 429,
+	too_many_requests: 429,
+	api_error: 500,
+	service_unavailable: 503,
+	deadline_exceeded: 504,
+};
+const GOOGLE_GRPC_STATUS: Record<string, number> = {
+	INVALID_ARGUMENT: 400,
+	FAILED_PRECONDITION: 400,
+	UNAUTHENTICATED: 401,
+	PERMISSION_DENIED: 403,
+	NOT_FOUND: 404,
+	ALREADY_EXISTS: 409,
+	ABORTED: 409,
+	CANCELLED: 499,
+	UNKNOWN: 500,
+	INTERNAL: 500,
+	UNIMPLEMENTED: 501,
+	RESOURCE_EXHAUSTED: 429,
+	UNAVAILABLE: 503,
+	DEADLINE_EXCEEDED: 504,
+};
+const GOOGLE_DURATION_RE = /^(\d+(?:\.\d+)?)s$/;
+const GOOGLE_RETRY_IN_MSG_RE = /Please retry in\s+(\d+(?:\.\d+)?)\s*(milliseconds?|ms|seconds?|s)\b/i;
+const GOOGLE_MAX_RETRY_MS = 60 * 60 * 1000;
+const GOOGLE_MAX_DAILY_MS = 24 * 60 * 60 * 1000;
+const PACIFIC_TIME_FORMAT = new Intl.DateTimeFormat("en-US", {
+	timeZone: "America/Los_Angeles",
+	hourCycle: "h23",
+	year: "numeric",
+	month: "2-digit",
+	day: "2-digit",
+	hour: "2-digit",
+	minute: "2-digit",
+	second: "2-digit",
+});
+
+const XAI_BILLING_RE = /used all available credits|all available credits|monthly spending limit|spending limit|purchase more credits|run out of credits|out of credits|run out of available resources|active Grok subscription|need a Grok subscription|personal-team-blocked:spending-limit|free-usage-exhausted|doesn['’]?t have any credits|does not have any credits/i;
+const XAI_INVALID_KEY_RE = /incorrect api key|invalid api key/i;
+const XAI_ZERO_RPM_RE = /Requests per Minute\s*\(actual\/limit\)\s*:\s*0\s*\/\s*0/i;
 
 const parseStatus = (msg: string): number => {
 	for (const pattern of STATUS_RES) {
@@ -125,6 +214,178 @@ const parseCodexCooldown = (msg: string): number | undefined => {
 		bump(Number(retry[1]) * unitMs);
 	}
 	return cooldown;
+};
+
+type JsonObject = Record<string, unknown>;
+const asJsonObject = (value: unknown): JsonObject | undefined =>
+	value !== null && typeof value === "object" && !Array.isArray(value) ? (value as JsonObject) : undefined;
+
+const readJsonField = (msg: string, pattern: RegExp): string => {
+	const match = msg.match(pattern);
+	return match?.[1] ?? match?.[2] ?? "";
+};
+
+const parseOpenRouterReset = (msg: string): number | undefined => {
+	const fromJson = parseCodexCooldown(msg);
+	if (fromJson !== undefined) return fromJson;
+	const match = msg.match(OR_MESSAGE_RESET_RE);
+	if (!match?.[1]) return undefined;
+	let raw = match[1];
+	while (raw.endsWith(".") || raw.endsWith(";")) raw = raw.slice(0, -1);
+	const parsed = Date.parse(raw);
+	return Number.isFinite(parsed) && parsed > Date.now() ? parsed - Date.now() : undefined;
+};
+
+interface PacificParts {
+	year: number;
+	month: number;
+	day: number;
+	hour: number;
+	minute: number;
+	second: number;
+}
+const readPacificParts = (instant: number): PacificParts => {
+	const parts = PACIFIC_TIME_FORMAT.formatToParts(new Date(instant));
+	let year = 0;
+	let month = 0;
+	let day = 0;
+	let hour = 0;
+	let minute = 0;
+	let second = 0;
+	for (const part of parts) {
+		if (part.type === "year") year = Number(part.value);
+		else if (part.type === "month") month = Number(part.value);
+		else if (part.type === "day") day = Number(part.value);
+		else if (part.type === "hour") hour = Number(part.value) % 24;
+		else if (part.type === "minute") minute = Number(part.value);
+		else if (part.type === "second") second = Number(part.value);
+	}
+	return { year, month, day, hour, minute, second };
+};
+
+const nextPacificMidnightCooldown = (): number => {
+	const now = Date.now();
+	const parts = readPacificParts(now);
+	const offsetNow =
+		Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second) -
+		Math.floor(now / 1000) * 1000;
+	const targetLocal = Date.UTC(parts.year, parts.month - 1, parts.day + 1, 0, 0, 0);
+	let target = targetLocal - offsetNow;
+	for (let i = 0; i < 2; i++) {
+		const targetParts = readPacificParts(target);
+		const offsetTarget =
+			Date.UTC(targetParts.year, targetParts.month - 1, targetParts.day, targetParts.hour, targetParts.minute, targetParts.second) -
+			Math.floor(target / 1000) * 1000;
+		const adjusted = targetLocal - offsetTarget;
+		if (adjusted === target) break;
+		target = adjusted;
+	}
+	return Math.min(Math.max(target - now, 1000), GOOGLE_MAX_DAILY_MS);
+};
+
+const parseGoogleRetryCooldown = (retryDelay: string, msg: string): number | undefined => {
+	let seconds: number | undefined;
+	const delayField = retryDelay || msg.match(GOOGLE_RETRY_DELAY_FIELD_RE)?.[1] || "";
+	const duration = delayField.match(GOOGLE_DURATION_RE);
+	if (duration?.[1]) {
+		seconds = Number(duration[1]);
+	} else {
+		const retry = msg.match(GOOGLE_RETRY_IN_MSG_RE);
+		if (retry?.[1]) {
+			const unit = retry[2]?.toLowerCase() ?? "s";
+			seconds = Number(retry[1]) * (unit.startsWith("m") ? 0.001 : 1);
+		}
+	}
+	if (seconds === undefined || !Number.isFinite(seconds) || seconds <= 0) return undefined;
+	return Math.min(Math.max(seconds * 1000, 1000), GOOGLE_MAX_RETRY_MS);
+};
+
+interface GoogleErrorInfo {
+	code: number;
+	codeName: string;
+	statusName: string;
+	message: string;
+	reason: string;
+	quota: string;
+	retryDelay: string;
+}
+const googleStatusFromNames = (codeName: string, statusName: string): number => {
+	if (codeName) {
+		const mapped = GOOGLE_CODE_STATUS[codeName.toLowerCase()];
+		if (mapped !== undefined) return mapped;
+	}
+	if (statusName) {
+		const mapped = GOOGLE_GRPC_STATUS[statusName.toUpperCase()];
+		if (mapped !== undefined) return mapped;
+	}
+	return 0;
+};
+const readGoogleError = (msg: string): GoogleErrorInfo | undefined => {
+	if (!msg.includes("{")) return undefined;
+	const start = msg.indexOf("{");
+	const end = msg.lastIndexOf("}");
+	let root: JsonObject | undefined;
+	if (start >= 0 && end > start) {
+		try {
+			root = asJsonObject(JSON.parse(msg.slice(start, end + 1)));
+		} catch {
+			root = undefined;
+		}
+	}
+	const err = root ? asJsonObject(root.error) ?? root : undefined;
+	let numericCode = 0;
+	let codeName = "";
+	let statusName = "";
+	let message = "";
+	let reason = "";
+	let quota = "";
+	let retryDelay = "";
+	if (err) {
+		const rawCode = err.code;
+		if (typeof rawCode === "number" && Number.isFinite(rawCode)) {
+			numericCode = rawCode;
+		} else if (typeof rawCode === "string") {
+			if (/^\d{3}$/.test(rawCode)) numericCode = Number(rawCode);
+			else codeName = rawCode;
+		}
+		if (typeof err.status === "string") statusName = err.status.toUpperCase();
+		if (typeof err.message === "string") message = err.message;
+		const details = Array.isArray(err.details) ? err.details : undefined;
+		if (details) {
+			for (const item of details) {
+				const detail = asJsonObject(item);
+				if (!detail) continue;
+				if (!reason && typeof detail.reason === "string") reason = detail.reason;
+				if (!retryDelay && typeof detail.retryDelay === "string") retryDelay = detail.retryDelay;
+				const violations = Array.isArray(detail.violations) ? detail.violations : undefined;
+				if (!violations) continue;
+				for (const item2 of violations) {
+					const violation = asJsonObject(item2);
+					if (!violation) continue;
+					if (typeof violation.quotaId === "string") quota += ` ${violation.quotaId}`;
+					if (typeof violation.quotaMetric === "string") quota += ` ${violation.quotaMetric}`;
+				}
+			}
+		}
+	} else {
+		const codeMatch = msg.match(GOOGLE_CODE_RE);
+		if (codeMatch?.[1]) numericCode = Number(codeMatch[1]);
+		else if (codeMatch?.[2]) codeName = codeMatch[2];
+		const statusMatch = msg.match(GOOGLE_STATUS_FIELD_RE);
+		if (statusMatch?.[1]) statusName = statusMatch[1].toUpperCase();
+		const reasonMatch = msg.match(GOOGLE_REASON_RE);
+		if (reasonMatch?.[1]) reason = reasonMatch[1];
+		const quotaMatch = msg.match(GOOGLE_QUOTA_RE);
+		if (quotaMatch?.[1]) quota = quotaMatch[1];
+		const retryMatch = msg.match(GOOGLE_RETRY_DELAY_FIELD_RE);
+		if (retryMatch?.[1]) retryDelay = retryMatch[1];
+	}
+	if (!statusName) {
+		const prefixMatch = msg.match(GOOGLE_PREFIX_STATUS_RE);
+		if (prefixMatch?.[1]) statusName = prefixMatch[1].toUpperCase();
+	}
+	if (!numericCode) numericCode = googleStatusFromNames(codeName, statusName);
+	return { code: numericCode, codeName, statusName, message, reason, quota, retryDelay };
 };
 
 const RIVER: ProviderAdapter = {
@@ -246,7 +507,214 @@ const DEEPSEEK: ProviderAdapter = {
 	},
 };
 
-const ADAPTERS: readonly ProviderAdapter[] = [RIVER, NEURALWATT, FIREWORKS, OPENAI_CODEX, OPENAI, DEEPSEEK];
+const ANTHROPIC: ProviderAdapter = {
+	id: "anthropic",
+	classifyError(msg, poolKind) {
+		const status = parseStatus(msg);
+		if ((status === 429 || status === 0) && ANTHROPIC_SPEND_LIMIT_RE.test(msg)) {
+			return makeResult("quota", 429, "Anthropic spend limit reached", poolKind);
+		}
+		if (status === 400 && ANTHROPIC_400_QUOTA_RE.test(msg)) {
+			return makeResult("quota", 400, "Anthropic usage or credit limit", poolKind);
+		}
+		if (status === 402) return makeResult("quota", 402, "402 billing error", poolKind);
+		if (status === 401 && ANTHROPIC_CORS_RE.test(msg)) {
+			return makeResult("ignore", 401, "organization CORS restriction", poolKind);
+		}
+		if (status === 401 || (status === 0 && ANTHROPIC_AUTH_RE.test(msg))) {
+			return makeResult("unauthorized", 401, "Anthropic authentication error", poolKind);
+		}
+		if (status === 403) {
+			if (ANTHROPIC_POLICY_403_RE.test(msg)) {
+				return makeResult("ignore", 403, "Anthropic policy or entitlement restriction", poolKind);
+			}
+			return makeResult("unauthorized", 403, "403 unauthorized", poolKind);
+		}
+		if (status === 429) return makeResult("rate-limited", 429, "429 rate limited", poolKind);
+		if (status === 529 || OVERLOADED_ERROR_RE.test(msg)) {
+			return makeResult("overloaded", status || 529, "provider overloaded", poolKind);
+		}
+		return undefined;
+	},
+};
+
+const OPENROUTER: ProviderAdapter = {
+	id: "openrouter",
+	classifyError(msg, poolKind) {
+		const status = parseStatus(msg);
+		const hasJson = msg.includes("{");
+		const errorType = hasJson ? readJsonField(msg, OR_ERROR_TYPE_RE) : "";
+		const limitSource = hasJson ? readJsonField(msg, OR_LIMIT_SOURCE_RE) : "";
+		const reason = hasJson ? readJsonField(msg, OR_REASON_RE) : "";
+		const providerCode = hasJson ? readJsonField(msg, OR_PROVIDER_CODE_RE) : "";
+
+		if (status === 401 || (status === 0 && (errorType === "authentication" || OR_STATUSLESS_AUTH_RE.test(msg)))) {
+			return makeResult("unauthorized", 401, "401 unauthorized", poolKind);
+		}
+		if (status === 402) {
+			if (
+				limitSource === "openrouter_in_flight_budget" ||
+				reason === "in_flight_budget_exhausted" ||
+				reason === "weight_exceeds_budget" ||
+				OR_IGNORE_402_RE.test(msg)
+			) {
+				return makeResult("ignore", 402, "non-depletion 402 budget or request error", poolKind);
+			}
+			return makeResult("quota", 402, "402 credits depleted", poolKind);
+		}
+		if (status === 403) {
+			const keyLimit = limitSource === "openrouter_key_limit" || OR_KEY_LIMIT_RE.test(msg);
+			if (keyLimit && !OR_IGNORE_402_RE.test(msg)) {
+				if (OR_RESETS_AT_RE.test(msg)) {
+					return makeResult("rate-limited", 403, "OpenRouter key limit resets", poolKind, parseOpenRouterReset(msg));
+				}
+				return makeResult("quota", 403, "OpenRouter key limit exhausted", poolKind);
+			}
+			return makeResult("ignore", 403, "OpenRouter 403 request or policy error", poolKind);
+		}
+		if (status === 429) {
+			if (OR_NON_RETRYABLE_429_RE.test(msg)) {
+				return makeResult("ignore", 429, "non-retryable 429 request", poolKind);
+			}
+			if (providerCode) return makeResult("overloaded", 429, "upstream provider rate limited", poolKind);
+			return makeResult("rate-limited", 429, "429 rate limited", poolKind);
+		}
+		if (status === 503) {
+			if (errorType === "provider_overloaded" || OR_OVERLOAD_RE.test(msg)) {
+				return makeResult("overloaded", 503, "provider overloaded", poolKind);
+			}
+			if (OR_ROUTING_503_RE.test(msg)) return makeResult("ignore", 503, "no eligible provider", poolKind);
+			return undefined;
+		}
+		if (OR_IGNORE_STATUSES.has(status)) {
+			return makeResult("ignore", status, `${status} non-rotating error`, poolKind);
+		}
+		if (status === 0) {
+			if (
+				limitSource === "openrouter_in_flight_budget" ||
+				reason === "in_flight_budget_exhausted" ||
+				reason === "weight_exceeds_budget" ||
+				OR_IGNORE_402_RE.test(msg)
+			) {
+				return makeResult("ignore", 402, "non-depletion 402 budget or request error", poolKind);
+			}
+			if (errorType === "payment_required" || OR_STATUSLESS_QUOTA_RE.test(msg)) {
+				return makeResult("quota", 402, "credits depleted", poolKind);
+			}
+			if (errorType === "rate_limit_exceeded" || OR_STATUSLESS_RATE_RE.test(msg)) {
+				return makeResult("rate-limited", 429, "rate limited", poolKind);
+			}
+			if (errorType === "provider_overloaded" || OR_OVERLOAD_RE.test(msg)) {
+				return makeResult("overloaded", 529, "provider overloaded", poolKind);
+			}
+		}
+		return undefined;
+	},
+};
+
+const GOOGLE: ProviderAdapter = {
+	id: "google",
+	classifyError(msg, poolKind) {
+		const info = readGoogleError(msg);
+		const status = info?.code || parseStatus(msg);
+		const statusName = info?.statusName ?? "";
+		const codeLower = (info?.codeName ?? "").toLowerCase();
+		const reason = info?.reason ?? "";
+
+		if (status === 401 || statusName === "UNAUTHENTICATED" || codeLower === "authentication") {
+			return makeResult("unauthorized", 401, "Google authentication error", poolKind);
+		}
+		if (status === 400 && (reason === "API_KEY_INVALID" || GOOGLE_API_KEY_INVALID_RE.test(msg))) {
+			return makeResult("unauthorized", 400, "Google API key invalid", poolKind);
+		}
+		if (
+			status === 403 &&
+			(reason === "API_KEY_SERVICE_BLOCKED" || reason === "API_KEY_INVALID" || GOOGLE_LEAKED_OR_BLOCKED_RE.test(msg))
+		) {
+			return makeResult("unauthorized", 403, "Google API key blocked or leaked", poolKind);
+		}
+		if (reason === "FREE_TIER_VERIFICATION_REQUIRED" || GOOGLE_FREE_TIER_VERIFICATION_RE.test(msg)) {
+			return makeResult("ignore", status || 403, "Google free-tier verification required", poolKind);
+		}
+		if (status === 400 && GOOGLE_FREE_TIER_COUNTRY_RE.test(msg)) {
+			return makeResult("ignore", 400, "Google free tier unavailable in country", poolKind);
+		}
+		if (status === 402 || GOOGLE_PREPAY_DEPLETED_RE.test(msg)) {
+			return makeResult("quota", status || 402, "Google prepay credits depleted", poolKind);
+		}
+		if (status === 429 && GOOGLE_MONTHLY_CAP_RE.test(msg)) {
+			return makeResult("quota", 429, "Google monthly spending cap", poolKind);
+		}
+		if (status === 403 && GOOGLE_BILLING_OR_DENIED_RE.test(msg)) {
+			return makeResult("ignore", 403, "Google project or billing restriction", poolKind);
+		}
+		if (status === 429 && GOOGLE_LIMIT_ZERO_RE.test(msg)) {
+			return makeResult("ignore", 429, "Google limit: 0 model quota", poolKind);
+		}
+		if (
+			status === 429 ||
+			statusName === "RESOURCE_EXHAUSTED" ||
+			codeLower === "quota_exceeded" ||
+			codeLower === "rate_limit_exceeded" ||
+			codeLower === "too_many_requests"
+		) {
+			const perDay = GOOGLE_PER_DAY_RE.test(info?.quota ?? "") || GOOGLE_PER_DAY_RE.test(msg);
+			if (perDay) {
+				return makeResult("rate-limited", 429, "Google daily quota rate limited", poolKind, nextPacificMidnightCooldown());
+			}
+			const cooldownMs = parseGoogleRetryCooldown(info?.retryDelay ?? "", msg);
+			return makeResult("rate-limited", 429, "Google rate limited", poolKind, cooldownMs);
+		}
+		if (
+			status === 503 ||
+			statusName === "UNAVAILABLE" ||
+			codeLower === "service_unavailable" ||
+			((status === 0 || status === 503) && GOOGLE_OVERLOAD_RE.test(msg))
+		) {
+			return makeResult("overloaded", 503, "Google provider overloaded", poolKind);
+		}
+		if (status === 403) return makeResult("ignore", 403, "Google permission or project restriction", poolKind);
+		if (GOOGLE_IGNORE_STATUSES.has(status)) {
+			return makeResult("ignore", status, `${status} non-rotating error`, poolKind);
+		}
+		return undefined;
+	},
+};
+
+const XAI: ProviderAdapter = {
+	id: "xai",
+	classifyError(msg, poolKind) {
+		const status = parseStatus(msg);
+		const text = msg.replace(BILLING_NEGATED_RE, " ");
+		if (XAI_BILLING_RE.test(text)) {
+			return makeResult("quota", status || 402, "xAI credits or subscription exhausted", poolKind);
+		}
+		if ((status === 400 || status === 0) && XAI_INVALID_KEY_RE.test(text)) {
+			return makeResult("unauthorized", 400, "400 invalid API key", poolKind);
+		}
+		if (status === 401 || status === 403) {
+			return makeResult("unauthorized", status, `${status} unauthorized`, poolKind);
+		}
+		if (status === 429) {
+			if (XAI_ZERO_RPM_RE.test(text)) return makeResult("quota", 429, "xAI zero rate-limit tier", poolKind);
+			return makeResult("rate-limited", 429, "429 rate limited", poolKind);
+		}
+		return undefined;
+	},
+};
+
+const ADAPTERS: readonly ProviderAdapter[] = [
+	RIVER,
+	NEURALWATT,
+	FIREWORKS,
+	OPENAI_CODEX,
+	OPENAI,
+	DEEPSEEK,
+	ANTHROPIC,
+	OPENROUTER,
+	GOOGLE,
+	XAI,
+];
 const ADAPTER_BY_ID = new Map<string, ProviderAdapter>();
 for (const adapter of ADAPTERS) {
 	ADAPTER_BY_ID.set(adapter.id.toLowerCase(), adapter);
@@ -313,8 +781,8 @@ export function classifyProviderError(args: {
 	const msg = args.errorMessage ?? "";
 	const status = parseStatus(msg);
 
-	if (status === 529 || OVERLOADED_RE.test(msg)) {
-		return makeResult("overloaded", status || 529, "provider overloaded", poolKind);
+	if (status === 529) {
+		return makeResult("overloaded", 529, "provider overloaded", poolKind);
 	}
 	if (poolKind === "oauth" && REFRESH_FAILED_RE.test(msg)) {
 		const terminal = REFRESH_TERMINAL_RE.test(msg) || REFRESH_TERMINAL_STATUS_RE.test(msg);
@@ -330,6 +798,9 @@ export function classifyProviderError(args: {
 		const normalized = normalize(providerResult, poolKind);
 		if (normalized.action !== "ignore") return gate(normalized, triggers);
 		ignoredProvider = normalized;
+	}
+	if (!ignoredProvider && OVERLOADED_RE.test(msg)) {
+		return makeResult("overloaded", status || 529, "provider overloaded", poolKind);
 	}
 
 	const custom = customTriggers?.find((trigger) => {

@@ -133,7 +133,7 @@ If a trigger is off, the failure is treated as `ignore` (no rotation, no exhaust
 | `quota` | **ON** | Credit/balance/subscription exhaustion (`402` billing, `insufficient_quota`, `credit_balance_exhausted`, ChatGPT usage-limit codes, etc.). On `keys` pools: mark persistently exhausted and rotate. On `accounts` pools: cooldown and rotate. |
 | `rateLimit` | **OFF** | HTTP `429` / rate-limit / too-many-requests errors. Never permanently exhausts an API key. |
 | `authError` | **ON** | `401`/`403` / invalid API key / forbidden. |
-| `refreshFailed` | **ON** | Terminal OAuth refresh failures (`OAuth refresh failed`, `invalid_grant`, `invalid_refresh_token`, `token_expired`, `invalid_client`, 401/403 rejections), OAuth pools only. Transient wrapped failures (`ECONN*`, `ETIMEDOUT`, timeouts, `fetch failed`, `network error`, 5xx, `service unavailable`) are ignored so Pi can retry or keep the healthy login. |
+| `refreshFailed` | **ON** | Terminal OAuth refresh failures (`OAuth refresh failed`, `invalid_grant`, `invalid_refresh_token`, `token_expired`, `invalid_client`, 401/403 rejections), OAuth pools only. Transient wrapped failures (`ECONN*`, `ETIMEDOUT`, timeouts, `fetch failed`, `network error`, 429, 5xx, `service unavailable`) are ignored so Pi can retry or keep the healthy login. |
 
 Additional rules:
 
@@ -150,7 +150,7 @@ per provider when you want 429 failover (common for OAuth subscription pools).
 
 ### Built-in provider adapters
 
-`adapters.ts` consults six pure adapters before the generic fallback:
+`adapters.ts` consults ten pure adapters before the generic fallback:
 
 1. **`river`** (`pi-river` v0.3.1): `allowKeysOverStoredOAuth: true` (a `/login river` stores an API
    key in a pseudo-OAuth blob, which must not block key pooling). `402` → quota; `503` →
@@ -199,8 +199,52 @@ per provider when you want 429 failover (common for OAuth subscription pools).
    `overloaded_error` / `server_overloaded` / `Server Overloaded` / `Server is busy` → **overloaded**
    (provider-wide, no rotation); `403` → **ignore** (Fetch security-policy / permission errors; invalid
    keys use `401`). `400`/`404`/`408`/`413`/`422`/`500`/`502`/`504` fall through to generic `ignore`.
-Generic fallback for all other providers: anchored HTTP statuses (including `405`/`410`/`415`/`424`/`520`);
-overload → overload; terminal OAuth refresh failure → refresh-failed (transient network/timeout/5xx refresh
+7. **`anthropic`** (built-in, dual-auth): `429` or statusless `enforced_spend_limit_reached` /
+   `contract_spend_limit_reached` → quota; `400` `"You have reached your specified API usage limits"` /
+   `"workspace API usage limits"` / `"credit balance is too low"` → quota; `402` → quota; `401` CORS
+   organization restriction → **ignore**; other `401` or statusless `authentication_error` /
+   `invalid x-api-key` → unauthorized; `403` linked-billing/policy/config codes (`linked_billing_required`,
+   `user_profile_*`, `organization_media_urls_disabled`, `sandbox_egress_restricted`) → **ignore**, other
+   `403` → unauthorized; other `429` → rate-limited; `529` / `overloaded_error` → overloaded; other
+   statuses fall through. **Limitation:** subscription 5-hour/weekly usage-limit `429`s carry the same
+   body as ordinary throttles and are distinguishable only through `anthropic-ratelimit-unified-*`
+   headers, which Pi does not include in `errorMessage`; use the Anthropic quota recipes in
+   [provider-recipes.md](provider-recipes.md#anthropic-oauth--the-endpoint).
+8. **`openrouter`** (built-in): parses `error_type`, `limit_source`, `reason`, and `provider_code` fields
+   safely from serialized JSON. `401` / authentication / exact 401 messages (including statusless) →
+   unauthorized; `402` in-flight budget and request-affordability errors → **ignore**, other `402` →
+   quota; `403` `openrouter_key_limit` with `resets_at` → rate-limited with reset cooldown, without a
+   reset → quota, all other `403` (moderation/policy/budget/routing) → **ignore** (never unauthorized);
+   `429` with `X-Should-Retry: false` or request-too-large → **ignore**, upstream `provider_code` →
+   overloaded, otherwise rate-limited without falling into generic billing-text depletion; `503`
+   `provider_overloaded`/`overloaded_error` → overloaded, routing/no-provider → **ignore**; explicit
+   **ignore** for `400`/`404`/`408`/`412`/`413`/`422`/`500`/`502`/`504`/`524`; statusless mid-stream
+   fallbacks for auth/payment/rate/overload. **Limitation:** OpenAI-completions mid-stream errors lose
+   status, code, and metadata in Pi (`errorMessage` carries only the message text), so only message text
+   and the statusless fallback survive.
+9. **`google`** (built-in; provider id `google`, no `gemini` alias): parses the Gemini JSON envelope and
+   stream prefixes (`error.code`, `error.status`, `error.message`, `ErrorInfo.reason`,
+   `QuotaFailure` `quotaId`/`quotaMetric`, `RetryInfo.retryDelay`). `400` `API_KEY_INVALID` /
+   `API key not valid`, `401` / `UNAUTHENTICATED`, `403` leaked or blocked key → unauthorized; `402` /
+   Prepay depletion wording or `429` monthly spending cap → quota; `FREE_TIER_VERIFICATION_REQUIRED` /
+   `400` free tier unavailable in country / `429` `limit: 0` → **ignore**; `403` billing/project denial →
+   **ignore**; `429` / `RESOURCE_EXHAUSTED` `PerDay` or daily `quota_exceeded` → rate-limited with
+   cooldown until next midnight Pacific, other `429`/`RESOURCE_EXHAUSTED` → rate-limited with
+   `RetryInfo.retryDelay` / `Please retry in Xs` cooldown (falling back to the config default when absent);
+   `503` / `UNAVAILABLE` / high-demand / overloaded → overloaded; `400` malformed / `404` / `409` / `499` /
+   `500` / `501` / `504` → **ignore**. **Scope:** Gemini quotas and billing are per project/billing
+   account, not per API key, so rotation only helps when pooled keys belong to distinct projects or
+   billing accounts.
+10. **`xai`** (built-in): strips negated billing wording before billing checks; explicit xAI
+    credit/spending/entitlement exhaustion (team credits or monthly spending limit, Grok subscription
+    wording, `personal-team-blocked:spending-limit`, `free-usage-exhausted`, no credits) → quota;
+    `400` incorrect/invalid API key → unauthorized 400; ordinary `401`/`403` → unauthorized; `429`
+    `Requests per Minute (actual/limit): 0/0` → quota, other `429` → rate-limited; other statuses fall
+    through. **Notes:** credit limits can be team-scoped, so a keys pool on one exhausted team will
+    bench each key as it is tried; Pi's OpenAI SDK path strips xAI's flat `code` field, so the adapter
+    matches status plus human-readable message text.
+Generic fallback for all other providers: anchored HTTP statuses (including `405`/`410`/`415`/`424`/`520`/`524`);
+overload → overload; terminal OAuth refresh failure → refresh-failed (transient network/timeout/429/5xx refresh
 failures are ignored); strict billing depletion (real `402` payment/balance exhaustion,
 `insufficient_quota`, `insufficient_credits`, `credit_balance_exhausted`, explicit credit/available-balance
 depletion, `out of budget`, `insufficient budget`, `payment required`, explicit billing depletion/hard limit)
