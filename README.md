@@ -1,6 +1,6 @@
 <div align="center">
 
-# pi-keygate
+# Pi-keygate
 
 Manage multiple API keys and OAuth accounts per provider in [pi](https://pi.dev), with automatic failover when a credential runs out of credits or stops working.
 
@@ -122,4 +122,5 @@ contributor notes and release history.
 
 MIT License — see [LICENSE](LICENSE).
 
-Based on `@jeryjs/pi-keyrouter` v1.13.4 by [jeryjs](https://github.com/jeryjs) and [prevmaintainer](https://github.com/prevmaintainer), with contributions from [lowern1ght](https://github.com/lowern1ght). Maintained by [ZeR020](https://github.com/ZeR020).
+Based on `@jeryjs/pi-keyrouter` v1.13.4 by [jeryjs](https://github.com/jeryjs). 
+Maintained by [ZeR020](https://github.com/ZeR020).
