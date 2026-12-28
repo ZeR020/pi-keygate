@@ -466,7 +466,7 @@ export interface KeyGateController {
 		name?: string,
 	): Promise<CaptureOAuthResult>;
 	removeEntry(ctx: ExtensionContext, provider: string, name: string): Promise<RemoveEntryResult>;
-	refreshQuota(ctx: ExtensionContext, opts?: { force?: boolean; all?: boolean }): Promise<void>;
+	refreshQuota(ctx: ExtensionContext, opts?: { force?: boolean; all?: boolean; provider?: string }): Promise<void>;
 	seedQuotaFromCache(): Promise<boolean>;
 	quotaErrorFor(providerId: string, entryName: string): string | undefined;
 	discoverProviders(ctx: ExtensionContext): DiscoveredProviderInfo[];
@@ -700,6 +700,8 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	const inFlight = new Map<string, RequestIdentity[]>();
 	/** Per provider: the credential that served the latest answered request. */
 	const lastServed = new Map<string, RequestIdentity>();
+	/** Per provider: overlapping requests cannot be attributed safely without request IDs. */
+	const ambiguousRequests = new Set<string>();
 	let probes: QuotaProbes | undefined;
 	let probesLoading: Promise<QuotaProbes> | undefined;
 	let quotaCache: ReturnType<typeof loadQuotaCache> | undefined;
@@ -990,6 +992,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 
 	function recordRequest(providerId: string, served: RequestIdentity): void {
 		const pending = inFlight.get(providerId);
+		if (pending && pending.length > 0) ambiguousRequests.add(providerId);
 		if (pending) pending.push(served);
 		else inFlight.set(providerId, [served]);
 	}
@@ -1017,6 +1020,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	function forgetRequests(): void {
 		inFlight.clear();
 		lastServed.clear();
+		ambiguousRequests.clear();
 	}
 
 	/** Release every accounts pool whose installed credential keygate itself put there. */
@@ -1264,7 +1268,17 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				await credentialApi.removeRuntimeApiKey(providerId);
 				trace(`clear ${providerId} (override removed)`);
 			} catch (error) {
-				trace(`clear ${providerId} failed (${sanitizeErrorText(error)}); will retry on reset and shutdown`);
+				const runtime = runtimes.get(providerId);
+				const secrets: string[] = [];
+				if (runtime) {
+					for (const key of runtime.keys) if (key.value) secrets.push(key.value);
+					if (runtime.storedLogin?.value) secrets.push(runtime.storedLogin.value);
+					const installed = installedEntry(runtime);
+					if (installed?.value) secrets.push(installed.value);
+				}
+				const detail =
+					secrets.length > 0 ? sanitizeErrorText(error, secrets) : "runtime credential removal failed";
+				trace(`clear ${providerId} failed (${detail}); will retry on reset and shutdown`);
 				return false;
 			}
 		}
@@ -1524,7 +1538,10 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			installedByUs: rt.installed?.owned === true,
 			identityPath: rt.identityPath,
 		});
-		const picked = attribution.kind === "match" ? rt.keys[attribution.index] : undefined;
+		const picked =
+			attribution.kind === "match" || attribution.kind === "active-fallback"
+				? rt.keys[attribution.index]
+				: undefined;
 		if (!picked) {
 			const where =
 				attribution.kind === "ambiguous"
@@ -2090,7 +2107,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	 */
 	async function preferStoredLogin(ctx: ExtensionContext, rt: ProviderRuntime): Promise<boolean> {
 		const login = rt.storedLogin;
-		if (!login || login.exhausted !== undefined || rt.pinned || rt.keys.length === 0) return false;
+		if (!login || login.exhausted !== undefined || rt.pinned) return false;
 		if (rt.installed?.name === STORED_LOGIN_NAME) {
 			// Already in effect; a different /login key in pi's store is the one pi is using.
 			if (overlayInTheWay(ctx, rt.providerId)) {
@@ -2166,7 +2183,8 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		for (const providerCfg of config.providers) {
 			const providerId = resolveProviderId(ctx.modelRegistry, providerCfg.name);
 			const rt = runtimes.get(providerId);
-			if (!rt || rt.keys.length === 0) continue;
+			if (!rt) continue;
+			if (rt.keys.length === 0 && !(rt.kind === "keys" && rt.storedLogin !== undefined)) continue;
 			if (providerCfg.kind === "keys") {
 				const blocksOAuth = !shouldAllowKeysOverStoredOAuth(providerId, providerCfg.takeoverOAuth === true);
 				if (blocksOAuth && rt.storedOAuth === true) {
@@ -2558,7 +2576,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 
 	async function refreshQuota(
 		ctx: ExtensionContext,
-		opts?: { force?: boolean; all?: boolean },
+		opts?: { force?: boolean; all?: boolean; provider?: string },
 	): Promise<void> {
 		if (!config) return;
 		const lifecycle = lifecycleEpoch;
@@ -2566,6 +2584,13 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		let refreshed = false;
 		for (const rt of [...runtimes.values()]) {
 			if (lifecycleEpoch !== lifecycle) break;
+			if (
+				opts?.provider !== undefined &&
+				rt.providerId !== opts.provider &&
+				rt.configName !== opts.provider
+			) {
+				continue;
+			}
 			const cfg = rt.quota;
 			if (!cfg || !quotaHasSource(cfg, "endpoint")) continue;
 
@@ -2736,7 +2761,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 
 	function refreshQuotaInBackground(
 		ctx: ExtensionContext,
-		opts?: { force?: boolean; all?: boolean },
+		opts?: { force?: boolean; all?: boolean; provider?: string },
 	): void {
 		if (paused || !hasEndpointQuota()) return;
 		void refreshQuota(ctx, opts).catch((error) => {
@@ -2801,6 +2826,10 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	pi.on("after_provider_response", async (event, ctx) => {
 		const providerId = responseProviderId(ctx);
 		if (!providerId) return;
+		if (ambiguousRequests.has(providerId)) {
+			trace(`ambiguous response ${providerId} (overlapping requests; not attributing)`);
+			return;
+		}
 		const served = answerRequest(providerId);
 		if (paused || !config) return;
 		const rt = runtimes.get(providerId);
@@ -2838,6 +2867,10 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		if (!providerId) return;
 		const rt = runtimes.get(providerId);
 		if (!rt) return;
+		if (ambiguousRequests.has(providerId)) {
+			trace(`ambiguous ${providerId} (overlapping requests; not attributing failure)`);
+			return;
+		}
 		const classification = classifyProviderError({
 			providerId: rt.providerId,
 			poolKind: rt.kind,
@@ -2988,7 +3021,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			const rotation: RotationEvent = {
 				provider: providerId,
 				fromKey: previousName,
-				toKey: nextKey.name,
+				toKey: swapped.name,
 				reason,
 				status: classification.status,
 				attempt: rt.keys.reduce((sum, key) => sum + key.failures, 0),
@@ -3247,6 +3280,16 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		}
 		// pi's /login key is re-enabled by naming it or by `--all`; no other name touches it.
 		const touchesLogin = wantsLogin || (name === undefined && loginFirst);
+		const target = wantsLogin ? STORED_LOGIN_NAME : entryName;
+		const result = clearExhausted(providerId, target);
+		if (!result.ok) {
+			notifyStateError(result.error);
+			return {
+				ok: false,
+				error: `could not clear the persisted exhaustion record for ${providerId} — ${result.error}. Nothing was cleared.`,
+				cleared: 0,
+			};
+		}
 		let cleared = 0;
 		const providerState = state.providers[providerId];
 		if (wantsLogin) {
@@ -3281,10 +3324,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			}
 			if (loginBench.delete(providerId) && cleared === 0) cleared += 1;
 		}
-		const target = wantsLogin ? STORED_LOGIN_NAME : entryName;
-		const result = clearExhausted(providerId, target);
-		if (!result.ok) notifyStateError(result.error);
-		else if (result.cleared > cleared) cleared = result.cleared;
+		if (result.cleared > cleared) cleared = result.cleared;
 		rememberClearedExhausted(providerId, target);
 		if (cleared > 0) trace(`enable ${providerId} ${target ?? "(all exhausted)"} (${cleared} cleared)`);
 		if (!paused && rt && loginFirst && touchesLogin) {

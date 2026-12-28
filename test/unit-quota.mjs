@@ -2902,7 +2902,7 @@ if (configImportError === undefined) {
 		const result = await probes.probe(keyCtx(), NOW);
 		check("429: the delay is read from the body when no header carries it", result.error === "HTTP 429 rate limited (retry in 7s)", result.error);
 	}
-	// A waiting policy retries to success, and is exempt from the pause.
+	// A waiting policy retries to success; its pause exemption is bounded by the wait budget.
 	{
 		const cfg = withOnError({ maxRetries: 2, retryUsing: ["wait:20ms"], maxWaitMs: 500 });
 		const transport = fakeFetch((_url, _init, n) => (n < 3 ? respond429("30") : jsonResponse(tokenharborBody)));
@@ -2912,8 +2912,64 @@ if (configImportError === undefined) {
 		const elapsed = Date.now() - started;
 		check("onerror: two 429s then success is three attempts and a reading", transport.calls.length === 3 && result.snapshot !== undefined, JSON.stringify({ calls: transport.calls.length, error: result.error }));
 		check("onerror: each retry slept its fixed wait first", elapsed >= 35, "elapsed=" + elapsed);
-		check("onerror: a waiting pool is not stopped by the pause it will sleep out", probes.cooldownBlocks("tokenharbor", cfg, Date.now()) === 0 && probes.shouldProbe("tokenharbor", "other", cfg, undefined, Date.now()) === true);
+		check("onerror: a waiting policy whose budget cannot cover the pause is still stopped by it", probes.cooldownBlocks("tokenharbor", cfg, Date.now()) > 0 && probes.shouldProbe("tokenharbor", "other", cfg, undefined, Date.now()) === false);
 		check("onerror: ...while the same pause stops a pool with no wait step", probes.cooldownBlocks("tokenharbor", tokenharborCfg, Date.now()) > 0);
+	}
+	// An already-known cooldown is respected before the first attempt.
+	{
+		const cfg = withOnError({ maxRetries: 2, retryUsing: ["wait"], maxWaitMs: 0 });
+		const transport = fakeFetch(() => jsonResponse(tokenharborBody));
+		const probes = new QuotaProbes({ fetchImpl: transport.impl, env: {} });
+		probes.seedCooldown("tokenharbor", Date.now() + 30_000);
+		const result = await probes.probe(keyCtx(cfg), NOW);
+		check(
+			"onerror: a known cooldown with maxWaitMs 0 sends no request",
+			transport.calls.length === 0 && /rate limited/.test(result.error ?? ""),
+			JSON.stringify({ calls: transport.calls.length, error: result.error }),
+		);
+		check(
+			"onerror: ...and cooldownBlocks reports the known pause",
+			probes.cooldownBlocks("tokenharbor", cfg, Date.now()) > 0,
+			String(probes.cooldownBlocks("tokenharbor", cfg, Date.now())),
+		);
+	}
+	{
+		const cfg = withOnError({ maxRetries: 2, retryUsing: ["wait"], maxWaitMs: 100 });
+		const transport = fakeFetch(() => jsonResponse(tokenharborBody));
+		const probes = new QuotaProbes({ fetchImpl: transport.impl, env: {} });
+		probes.seedCooldown("tokenharbor", Date.now() + 30_000);
+		const result = await probes.probe(keyCtx(cfg), NOW);
+		check(
+			"onerror: a known cooldown longer than the wait budget sends no request",
+			transport.calls.length === 0 && /rate limited/.test(result.error ?? ""),
+			JSON.stringify({ calls: transport.calls.length, error: result.error }),
+		);
+	}
+	{
+		const cfg = withOnError({ maxRetries: 1, retryUsing: ["direct", "wait"], maxWaitMs: 500 });
+		const transport = fakeFetch(() => jsonResponse(tokenharborBody));
+		const probes = new QuotaProbes({ fetchImpl: transport.impl, env: {} });
+		probes.seedCooldown("tokenharbor", Date.now() + 40);
+		const result = await probes.probe(keyCtx(cfg), NOW);
+		check(
+			"onerror: a wait step outside the retry count does not disable a known cooldown",
+			transport.calls.length === 0 && /rate limited/.test(result.error ?? ""),
+			JSON.stringify({ calls: transport.calls.length, error: result.error }),
+		);
+	}
+	{
+		const cfg = withOnError({ maxRetries: 1, retryUsing: ["wait"], maxWaitMs: 500 });
+		const transport = fakeFetch(() => jsonResponse(tokenharborBody));
+		const probes = new QuotaProbes({ fetchImpl: transport.impl, env: {} });
+		probes.seedCooldown("tokenharbor", Date.now() + 30);
+		const started = Date.now();
+		const result = await probes.probe(keyCtx(cfg), NOW);
+		const elapsed = Date.now() - started;
+		check(
+			"onerror: a known cooldown within the wait budget is slept out before attempt 1",
+			transport.calls.length === 1 && result.snapshot !== undefined && elapsed >= 20,
+			JSON.stringify({ calls: transport.calls.length, elapsed, error: result.error }),
+		);
 	}
 	// Exhaustion.
 	{
