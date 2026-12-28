@@ -5,6 +5,37 @@ Notable changes to **pi-keygate**.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] — 2026-12-28
+
+### Fixed
+
+- **Fireworks low-balance `402` throttling:** `402` responses indicating a low balance that is rate
+  limited (`"Your account balance is running low. To prevent overspending, requests are rate
+  limited."`) are now classified as `rate-limited` (`402 low balance — rate limited`) instead of
+  permanently exhausting the key. Generic `402` responses, explicit credit depletion, and `412`
+  account suspensions remain quota errors.
+- **Cross-window exhaustion sync:** running pi windows now refresh persistent exhaustion records and
+  re-enables from disk before credential selection and TUI refresh (also releasing stale pins and
+  leases cleanly).
+- **`auth.json` exhaustion reason in TUI:** displays the actual recorded reason (e.g.
+  `EXHAUSTED · 412 account suspended`) instead of generic `Benched`.
+- **OAuth ownership & pre-dispatch refresh attribution:** reconciles drift before shutdown capture
+  so stale ownership cannot overwrite an account with an unmatched external login, refuses
+  unattributable post-`modify()` replacements, distinguishes unanswered requests from historical
+  `lastServed` across consecutive pre-dispatch refresh failures, and guards overlapping
+  response/message lifecycles.
+- **Secret redaction & override cleanup:** `installCredential()` returns fixed non-echoing store
+  errors; failed `removeRuntimeApiKey()` calls reconcile actual runtime override presence.
+- **Quota safety & cache fencing:** literal URL userinfo and credential-named query parameters now
+  enforce HTTPS and same-origin redirects; `QuotaCacheStore.save()` rejects stale snapshots from
+  expired claimants; workers release their own claims even after reload; footer/table/status all
+  use `isBucketSpent()`.
+- **TUI, CLI & release tooling:** queued TUI actions re-read current row state instead of repeating
+  stale transitions; `/keygate quota` only advertises `--all` for endpoint-backed pools and completes
+  unscoped `quota --all`; `schema.json` aligns numeric fields and clarifies inline vs external OAuth
+  credentials; `npm run typecheck` uses local `tsc`; `.github/workflows/publish.yml` gates tags on
+  the full test, probe, and pack suite.
+
 ## [0.2.0] — 2026-12-28
 
 ### Added
