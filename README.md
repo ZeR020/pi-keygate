@@ -120,4 +120,5 @@ Compatible with **pi 1.11.0** and **pi 1.0.0** credential APIs. See [CONTRIBUTIN
 
 MIT License — see [LICENSE](LICENSE).
 
-Based on `@jeryjs/pi-keyrouter` v1.13.4 by [jeryjs](https://github.com/jeryjs) and [prevmaintainer](https://github.com/prevmaintainer), with contributions from [lowern1ght](https://github.com/lowern1ght). Maintained by [ZeR020](https://github.com/ZeR020).
+Based on `@jeryjs/pi-keyrouter` v1.13.4 by [jeryjs](https://github.com/jeryjs). 
+Maintained by [ZeR020](https://github.com/ZeR020).
