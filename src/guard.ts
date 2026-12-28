@@ -9,6 +9,9 @@ import * as path from "node:path";
 import { randomBytes } from "node:crypto";
 
 const INCOMPLETE_GUARD_GRACE_MS = 5_000;
+const DEAD_GUARD_GRACE_MS = 60_000;
+const GUARD_PRUNE_THRESHOLD = 8;
+const RECLAIM_GUARD_NAME_RE = /\.reclaim\.(\d+)\.([0-9a-f]+)$/i;
 
 export type ReclaimGuardOwnership = { file: string; payload: string; dev: number; ino: number };
 type FileSnapshot = { stat: fs.Stats; payload: string };
@@ -77,6 +80,59 @@ export function isLiveOwnerPayload(payload: string): boolean {
 	return pid !== undefined && pidAlive(pid);
 }
 
+/**
+ * Best-effort removal of dead or malformed reclaim guard files older than a safe grace
+ * window. A live owner's guard is never touched, however old it is, and recent files are
+ * left alone in case a process is still creating or inspecting them.
+ */
+export function pruneDeadReclaimGuards(
+	directory: string,
+	names?: readonly string[],
+	now: number = Date.now(),
+	skipFile?: string,
+): void {
+	let entries: readonly string[];
+	if (names) {
+		entries = names;
+	} else {
+		try {
+			entries = fs.readdirSync(directory);
+		} catch {
+			return;
+		}
+	}
+	for (const name of entries) {
+		if (!name.includes(".reclaim.") || name.endsWith(".stale")) continue;
+		const file = path.join(directory, name);
+		if (skipFile !== undefined && file === skipFile) continue;
+		let stat: fs.Stats;
+		try {
+			stat = fs.lstatSync(file);
+		} catch {
+			continue;
+		}
+		if (!stat.isFile() || now - stat.mtimeMs <= DEAD_GUARD_GRACE_MS) continue;
+		const match = name.match(RECLAIM_GUARD_NAME_RE);
+		if (match?.[1]) {
+			const filePid = Number(match[1]);
+			if (Number.isInteger(filePid) && filePid > 0 && pidAlive(filePid)) continue;
+		}
+		let payloadOwner: number | undefined;
+		try {
+			payloadOwner = ownerPid(fs.readFileSync(file, "utf-8"));
+		} catch {
+			// Unreadable: fail closed and leave it alone.
+			continue;
+		}
+		if (payloadOwner !== undefined && pidAlive(payloadOwner)) continue;
+		try {
+			fs.rmSync(file, { force: true });
+		} catch {
+			// Best effort: an undeletable dead guard is still ignored by contenders.
+		}
+	}
+}
+
 function createGuard(base: string, pid: number): ReclaimGuardOwnership | undefined {
 	const token = randomBytes(8).toString("hex");
 	const file = `${base}.${pid}.${token}`;
@@ -92,7 +148,7 @@ function createGuard(base: string, pid: number): ReclaimGuardOwnership | undefin
 
 /**
  * Acquire a unique per-claimant guard. A live owner's guard is never preempted,
- * however old it is; dead/malformed guards are ignored but never removed. Two
+ * however old it is; dead/malformed guards never block and old ones are pruned. Two
  * simultaneous newcomers can both defer, which is safe for a lease preference.
  */
 export function acquireReclaimGuard(file: string, pid = process.pid): ReclaimGuardOwnership | undefined {
@@ -112,6 +168,9 @@ export function acquireReclaimGuard(file: string, pid = process.pid): ReclaimGua
 		releaseReclaimGuard(file, ownership);
 		return undefined;
 	}
+	if (names.length >= GUARD_PRUNE_THRESHOLD) {
+		pruneDeadReclaimGuards(directory, names, Date.now(), ownership.file);
+	}
 	for (const name of names) {
 		if (name !== baseName && !name.startsWith(`${baseName}.`)) continue;
 		if (name.endsWith(".stale")) continue; // Legacy tomb from an older version.
@@ -130,6 +189,13 @@ export function acquireReclaimGuard(file: string, pid = process.pid): ReclaimGua
 		if (active) {
 			releaseReclaimGuard(file, ownership);
 			return undefined;
+		}
+		if (Date.now() - snapshot.stat.mtimeMs > DEAD_GUARD_GRACE_MS) {
+			try {
+				fs.rmSync(candidate, { force: true });
+			} catch {
+				// Best effort: an undeletable dead guard is still ignored by contenders.
+			}
 		}
 	}
 	return ownership;

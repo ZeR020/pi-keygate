@@ -87,13 +87,21 @@ export type StoredApiKey =
 	| { kind: "error"; error: string };
 
 /** Raw stored API-key config values resolve like pi's own store (env/template/command-backed). */
-const commandResultCache = new Map<string, string | undefined>();
+const COMMAND_RESULT_TTL_MS = 5_000;
+type CommandResultEntry = { value: string; expiresAt: number };
+const commandResultCache = new Map<string, CommandResultEntry>();
+/** Drop cached `!command` resolutions (e.g. after reloads or significant state changes). */
+export function clearCommandResultCache(): void {
+	commandResultCache.clear();
+}
 function resolveEnvConfigValue(name: string, env?: Record<string, string>): string | undefined {
 	return env?.[name] || process.env[name] || undefined;
 }
 function resolveApiKeyConfig(config: string, env?: Record<string, string>): string | undefined {
 	if (config.startsWith("!")) {
-		if (commandResultCache.has(config)) return commandResultCache.get(config);
+		const cached = commandResultCache.get(config);
+		if (cached && cached.expiresAt > Date.now()) return cached.value;
+		if (cached) commandResultCache.delete(config);
 		let result: string | undefined;
 		try {
 			const output = execSync(config.slice(1), {
@@ -106,7 +114,9 @@ function resolveApiKeyConfig(config: string, env?: Record<string, string>): stri
 		} catch {
 			result = undefined;
 		}
-		commandResultCache.set(config, result);
+		if (result !== undefined) {
+			commandResultCache.set(config, { value: result, expiresAt: Date.now() + COMMAND_RESULT_TTL_MS });
+		}
 		return result;
 	}
 	let out = "";

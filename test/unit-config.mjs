@@ -644,6 +644,31 @@ try {
 		JSON.stringify(afterUnlock),
 	);
 
+	// M10: the config lock waits long enough for a short concurrent writer.
+	{
+		const { spawn } = await import("node:child_process");
+		const waitConfigFile = join(root, "wait-config.json");
+		const waitSeed = JSON.stringify({ providers: [], notifications: "all" }, null, 2) + "\n";
+		writeFileSync(waitConfigFile, waitSeed, "utf8");
+		process.env.PI_KEYGATE_CONFIG = waitConfigFile;
+		const waitLock = `${waitConfigFile}.lock`;
+		const holder = spawn(
+			process.execPath,
+			["-e", `setTimeout(() => { try { require("node:fs").unlinkSync(process.argv[1]); } catch {} }, 60)`, waitLock],
+			{ stdio: "ignore" },
+		);
+		writeFileSync(waitLock, `${holder.pid}:wait\n`, { mode: 0o600 });
+		const waited = writeBackSettings({ notifications: "quiet" });
+		check(
+			"M10 config: a 60ms concurrent lock holder is waited out",
+			"updated" in waited &&
+				waited.updated === 1 &&
+				JSON.parse(readFileSync(waitConfigFile, "utf8")).notifications === "quiet",
+			JSON.stringify(waited),
+		);
+		rmSync(waitLock, { force: true });
+	}
+
 
 	// Wave 9 #4: age alone never makes a live owner's lock stale.
 	for (const [kind, payload, recoverable] of [
