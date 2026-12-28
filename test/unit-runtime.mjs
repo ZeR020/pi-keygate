@@ -2,11 +2,14 @@
 // Focused runtime wiring tests for Task 6 (index.ts).
 // Run: node test/unit-runtime.mjs
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-process.env.PI_KEYGATE_TRACE = "";
+const baseDir = mkdtempSync(join(tmpdir(), "keygate-runtime-"));
+const traceFile = join(baseDir, "trace.log");
+process.env.PI_KEYGATE_TRACE = traceFile;
 
 const mod = await import("../src/index.ts");
 const { createKeyGateController, resolveProviderId, sameCredential, listAllRegisteredProviders } = mod;
@@ -25,7 +28,6 @@ const check = (label, ok, detail) => {
 const clone = (value) => (value === undefined ? undefined : structuredClone(value));
 const deepEqual = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
-const baseDir = mkdtempSync(join(tmpdir(), "keygate-runtime-"));
 const savedEnv = {
 	config: process.env.PI_KEYGATE_CONFIG,
 	state: process.env.PI_KEYGATE_STATE,
@@ -415,7 +417,7 @@ try {
 		check("session_shutdown: ambiguity warning emits no raw unknown refresh credential", mock.notifications.some((entry) => /ambiguous/.test(entry.message)) && !JSON.stringify(mock.notifications).includes("r-unknown"), JSON.stringify(mock.notifications));
 	}
 
-	// Wave 9 #1: an unmatched opaque login must not use the active-slot fallback.
+	// Wave 9 #1: an unmatched opaque login must not use the active-slot fallback when ownership is unproven.
 	{
 		const files = scenario("oauth-shutdown-unmatched-opaque", {
 			providers: [{
@@ -432,6 +434,8 @@ try {
 			activeProvider: "openai",
 		});
 		await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const unownedRuntime = mock.controller.getRuntimes().get("openai");
+		if (unownedRuntime?.installed) unownedRuntime.installed.owned = false;
 		mock.setStored("openai", makeOAuth({ access: "opaque-unmatched-live", refresh: "r-unmatched", expires: 9_000_000_000_002 }));
 		await mock.call("session_shutdown", { type: "session_shutdown" }, mock.ctx);
 		const accounts = readConfig(files.configFile).providers[0].accounts;
@@ -444,7 +448,7 @@ try {
 		);
 		check(
 			"session_shutdown: unmatched opaque skip warns without exposing credentials",
-			mock.notifications.some((entry) => entry.kind === "warning" && /not saving|unmatched|no attributable/.test(entry.message)) &&
+			mock.notifications.some((entry) => entry.kind === "warning" && /not saving|unmatched|no attributable|no pool account matches/.test(entry.message)) &&
 				!JSON.stringify(mock.notifications).includes("r-unmatched") && !JSON.stringify(mock.notifications).includes("opaque-unmatched-live"),
 			JSON.stringify(mock.notifications),
 		);
@@ -3346,6 +3350,374 @@ try {
 					!JSON.stringify(mock.notifications).includes(KEY),
 				JSON.stringify({ masked, on, onFile, liveOn, full, off, offFile, maskedAgain, notifications: mock.notifications }),
 			);
+		}
+	}
+	// -----------------------------------------------------------------------
+	// 17. Final v0.2 core fixes
+	// -----------------------------------------------------------------------
+	{
+		const readTrace = () => (existsSync(traceFile) ? readFileSync(traceFile, "utf8") : "");
+		const startSession = (mock) => mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const request = (mock) => mock.call("before_provider_request", { type: "before_provider_request", payload: {} }, mock.ctx);
+		const fail = (mock, text) => mock.call("message_end", errorMessage("fireworks", text), mock.ctx);
+
+		// #1: overlapping requests must fail conservatively instead of charging a guessed key.
+		{
+			scenario("v02-overlap-attribution", {
+				leases: false,
+				useStoredLoginFirst: false,
+				providers: [
+					{
+						name: "fireworks",
+						keys: [
+							{ name: "A", value: "opaque-overlap-a" },
+							{ name: "B", value: "opaque-overlap-b" },
+						],
+					},
+				],
+			});
+			const mock = makeMock({ providers: { fireworks: defaultProvider("fireworks") }, activeProvider: "fireworks" });
+			await startSession(mock);
+			const runtime = mock.controller.getRuntimes().get("fireworks");
+			await request(mock); // R1 goes out on A.
+			const pinned = await mock.controller.pinEntry(mock.ctx, "fireworks", "B");
+			await request(mock); // R2 goes out on B while R1 is still pending.
+			const setsBefore = mock.setCalls.length;
+			await mock.call("after_provider_response", { type: "after_provider_response", status: 402, headers: {} }, mock.ctx);
+			await fail(mock, "402 Payment Required"); // R1's response belongs to neither proven key.
+			check(
+				"#1: overlapping requests never exhaust the other pending key",
+				pinned.ok === true &&
+					runtime?.keys[0]?.exhausted === undefined &&
+					runtime?.keys[1]?.exhausted === undefined &&
+					runtime?.keys[0]?.failures === 0 &&
+					runtime?.keys[1]?.failures === 0 &&
+					mock.setCalls.length === setsBefore &&
+					runtime?.installed?.name === "B",
+				JSON.stringify({
+					pinned,
+					keys: runtime?.keys.map((key) => [key.name, key.exhausted, key.failures]),
+					sets: mock.setCalls.length,
+					installed: runtime?.installed,
+				}),
+			);
+		}
+
+		// #2: cleanup errors never disclose an opaque non-prefixed API key in the trace.
+		{
+			const OPAQUE_CLEANUP = "opaque-cleanup-secret-9f3a";
+			scenario("v02-clear-error-trace", {
+				leases: false,
+				providers: [{ name: "fireworks", keys: [{ name: "A", value: OPAQUE_CLEANUP }] }],
+			});
+			const mock = makeMock({ providers: { fireworks: defaultProvider("fireworks") }, activeProvider: "fireworks" });
+			await startSession(mock);
+			mock.registry.runtime.removeRuntimeApiKey = async () => {
+				throw new Error(`could not remove runtime key ${OPAQUE_CLEANUP}`);
+			};
+			const reset = await mock.controller.resetAll(mock.ctx);
+			const trace = readTrace();
+			check(
+				"#2: clearKey failure is traced without leaking an opaque non-prefixed API key",
+				reset.ok === false && trace.includes("clear fireworks failed") && !trace.includes(OPAQUE_CLEANUP),
+				JSON.stringify({ reset, leaked: trace.includes(OPAQUE_CLEANUP), hasClearFailure: trace.includes("clear fireworks failed") }),
+			);
+		}
+
+		// #3: opaque rotated refresh tokens are persisted through the proven active fallback,
+		// while the overwrite tripwire still refuses a conflicting identity.
+		{
+			const files = scenario("v02-active-fallback-persist", {
+				providers: [
+					{
+						name: "openai",
+						accounts: [
+							{ name: "A", credential: makeOAuth({ access: "opaque-a", refresh: "r-a", expires: 9_000_000_000_000 }) },
+							{ name: "B", credential: makeOAuth({ access: "opaque-b", refresh: "r-b", expires: 9_000_000_000_500 }) },
+						],
+					},
+				],
+			});
+			const mock = makeMock({
+				providers: { openai: defaultProvider("openai", { apiKey: {}, oauth: {} }) },
+				stored: { openai: makeOAuth({ access: "opaque-a", refresh: "r-a", expires: 9_000_000_000_000 }) },
+				activeProvider: "openai",
+			});
+			await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+			const runtime = mock.controller.getRuntimes().get("openai");
+			mock.setStored(
+				"openai",
+				makeOAuth({ access: "opaque-a-rotated", refresh: "r-a-rotated", expires: 9_000_000_000_900 }),
+			);
+			const ownedBefore = runtime?.installed?.owned;
+			await mock.call("session_shutdown", { type: "session_shutdown" }, mock.ctx);
+			const accounts = readConfig(files.configFile).providers[0].accounts;
+			check(
+				"#3: shutdown persists an opaque rotated refresh token through the proven active fallback",
+				ownedBefore === true &&
+					accounts[0].credential.access === "opaque-a-rotated" &&
+					accounts[0].credential.refresh === "r-a-rotated" &&
+					accounts[0].credential.expires === 9_000_000_000_900 &&
+					accounts[1].credential.access === "opaque-b" &&
+					accounts[1].credential.refresh === "r-b" &&
+					!mock.notifications.some((entry) => /not saving/.test(entry.message)),
+				JSON.stringify({
+					owned: ownedBefore,
+					accounts: accounts.map((account) => [account.name, account.credential.access, account.credential.refresh]),
+					notifications: mock.notifications,
+				}),
+			);
+		}
+		{
+			const files = scenario("v02-active-fallback-tripwire", {
+				providers: [
+					{
+						name: "openai",
+						identityPath: "clientId",
+						accounts: [
+							{
+								name: "A",
+								credential: makeOAuth({
+									access: "opaque-a",
+									refresh: "r-a",
+									clientId: "client-old",
+									expires: 9_000_000_000_000,
+								}),
+							},
+							{
+								name: "B",
+								credential: makeOAuth({
+									access: "opaque-b",
+									refresh: "r-b",
+									clientId: "client-b",
+									expires: 9_000_000_000_500,
+								}),
+							},
+						],
+					},
+				],
+			});
+			const mock = makeMock({
+				providers: { openai: defaultProvider("openai", { apiKey: {}, oauth: {} }) },
+				stored: {
+					openai: makeOAuth({
+						access: "opaque-a",
+						refresh: "r-a",
+						clientId: "client-old",
+						expires: 9_000_000_000_000,
+					}),
+				},
+				activeProvider: "openai",
+			});
+			await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+			mock.setStored(
+				"openai",
+				makeOAuth({
+					access: "opaque-a-rotated",
+					refresh: "r-a-rotated",
+					clientId: "client-new",
+					expires: 9_000_000_000_900,
+				}),
+			);
+			await mock.call("session_shutdown", { type: "session_shutdown" }, mock.ctx);
+			const accounts = readConfig(files.configFile).providers[0].accounts;
+			check(
+				"#3: active fallback still runs the overwrite tripwire and refuses a different identity",
+				accounts[0].credential.access === "opaque-a" &&
+					accounts[0].credential.refresh === "r-a" &&
+					accounts[0].credential.clientId === "client-old" &&
+					mock.notifications.some((entry) => entry.kind === "warning" && /refused to save/.test(entry.message)),
+				JSON.stringify({
+					accounts: accounts.map((account) => [account.name, account.credential.access, account.credential.clientId]),
+					notifications: mock.notifications,
+				}),
+			);
+		}
+
+		// #4: enableExhausted reports persisted clearing failure instead of claiming success.
+		{
+			const ENABLE_KEY = "opaque-enable-locked-key";
+			const state = {
+				version: 1,
+				providers: {
+					fireworks: {
+						exhausted: {
+							A: { at: 1, reason: "402 credits depleted", status: 402, pool: "keys", fingerprint: keyFingerprint(ENABLE_KEY) },
+						},
+					},
+				},
+			};
+			const files = scenario(
+				"v02-enable-locked-state",
+				{ leases: false, providers: [{ name: "fireworks", keys: [{ name: "A", value: ENABLE_KEY }] }] },
+				{ state },
+			);
+			const mock = makeMock({ providers: { fireworks: defaultProvider("fireworks") }, activeProvider: "fireworks" });
+			await startSession(mock);
+			const runtime = mock.controller.getRuntimes().get("fireworks");
+			writeFileSync(`${files.stateFile}.lock`, `${process.pid}\n`, "utf8");
+			const locked = await mock.controller.enableExhausted(mock.ctx, "fireworks", "A");
+			const diskAfterLocked = readState(files.stateFile)?.providers?.fireworks?.exhausted?.A;
+			check(
+				"#4: enableExhausted fails honestly when the state file is locked",
+				locked.ok === false &&
+					typeof locked.error === "string" &&
+					locked.cleared === 0 &&
+					runtime?.keys[0]?.exhausted !== undefined &&
+					diskAfterLocked?.status === 402,
+				JSON.stringify({ locked, memoryExhausted: runtime?.keys[0]?.exhausted, diskAfterLocked }),
+			);
+			rmSync(`${files.stateFile}.lock`, { force: true });
+			const unlocked = await mock.controller.enableExhausted(mock.ctx, "fireworks", "A");
+			check(
+				"#4: ...and succeeds once the lock is released",
+				unlocked.ok === true &&
+					unlocked.cleared === 1 &&
+					runtime?.keys[0]?.exhausted === undefined &&
+					readState(files.stateFile)?.providers?.fireworks?.exhausted === undefined,
+				JSON.stringify({ unlocked, key: runtime?.keys[0], state: readState(files.stateFile) }),
+			);
+		}
+
+		// #5: an explicit empty keys pool still manages pi's auth.json key.
+		{
+			const LOGIN_KEY = "opaque-empty-pool-login";
+			const files = scenario("v02-empty-pool-login", {
+				leases: false,
+				providers: [{ name: "fireworks", keys: [] }],
+			});
+			const agentDir = process.env.PI_CODING_AGENT_DIR;
+			if (!agentDir) throw new Error("no fixture agent dir");
+			writeFileSync(
+				join(agentDir, "auth.json"),
+				JSON.stringify({ fireworks: { type: "api_key", key: LOGIN_KEY } }, null, 2),
+			);
+			const mock = makeMock({
+				providers: { fireworks: defaultProvider("fireworks") },
+				activeProvider: "fireworks",
+				stored: { fireworks: { type: "api_key", key: LOGIN_KEY } },
+			});
+			await startSession(mock);
+			const runtime = mock.controller.getRuntimes().get("fireworks");
+			const setup =
+				runtime?.keys.length === 0 &&
+				runtime?.storedLogin?.value === LOGIN_KEY &&
+				runtime?.installed?.name === "__stored_login__";
+			await request(mock);
+			await fail(mock, "402 Payment Required");
+			const record = readState(files.stateFile)?.providers?.fireworks?.exhausted?.__stored_login__;
+			check(
+				"#5: an empty keys pool with useStoredLoginFirst tracks auth.json and benches a 402 persistently",
+				setup &&
+					record?.pool === "login" &&
+					record?.status === 402 &&
+					record?.fingerprint === keyFingerprint(LOGIN_KEY) &&
+					runtime?.storedLogin?.exhausted !== undefined &&
+					mock.setCalls.length === 0,
+				JSON.stringify({ setup, record, storedLogin: runtime?.storedLogin?.exhausted, sets: mock.setCalls }),
+			);
+		}
+
+		// #6: rotation notification names the entry actually installed after losing a lease race.
+		{
+			scenario("v02-rotation-swapped-name", {
+				leases: true,
+				useStoredLoginFirst: false,
+				providers: [
+					{
+						name: "fireworks",
+						keys: [
+							{ name: "A", value: "opaque-swap-a" },
+							{ name: "B", value: "opaque-swap-b" },
+							{ name: "C", value: "opaque-swap-c" },
+						],
+					},
+				],
+			});
+			const mock = makeMock({ providers: { fireworks: defaultProvider("fireworks") }, activeProvider: "fireworks" });
+			await startSession(mock);
+			const runtime = mock.controller.getRuntimes().get("fireworks");
+			const { safeName } = await import("../src/lease.ts");
+			const blockedLeaseSuffix = `${safeName("fireworks")}.${safeName("B")}.lease`;
+			const originalWriteFileSync = fs.writeFileSync;
+			fs.writeFileSync = (target, ...args) => {
+				if (String(target).endsWith(blockedLeaseSuffix)) {
+					throw Object.assign(new Error("lease held"), { code: "EEXIST" });
+				}
+				return originalWriteFileSync(target, ...args);
+			};
+			syncBuiltinESMExports();
+			try {
+				await fail(mock, "402 Payment Required");
+			} finally {
+				fs.writeFileSync = originalWriteFileSync;
+				syncBuiltinESMExports();
+			}
+			const notification = mock.notifications.find((entry) => /fireworks A →/.test(entry.message));
+			check(
+				"#6: rotation notification names swapped.name instead of the originally picked entry",
+				runtime?.installed?.name === "C" &&
+					runtime?.claimedName === "C" &&
+					runtime?.keys[0]?.exhausted !== undefined &&
+					notification?.message.includes("fireworks A → C (quota") === true &&
+					!mock.notifications.some((entry) => entry.message.includes("fireworks A → B")),
+				JSON.stringify({ installed: runtime?.installed, claimed: runtime?.claimedName, notifications: mock.notifications }),
+			);
+		}
+
+		// #7: refreshQuota accepts a provider filter and probes only that runtime.
+		{
+			const FIREWORKS_ENDPOINT = "https://quota-one.example.test/usage";
+			const OPENAI_ENDPOINT = "https://quota-two.example.test/usage";
+			const quotaBlock = (url) => ({
+				from: ["endpoint"],
+				endpoint: { url, authFrom: "key" },
+				quotas: [{ id: "w", primary: true, usedPct: "p" }],
+			});
+			scenario("v02-refresh-provider-filter", {
+				leases: false,
+				useStoredLoginFirst: false,
+				providers: [
+					{ name: "fireworks", keys: [{ name: "A", value: "opaque-filter-a" }], quota: quotaBlock(FIREWORKS_ENDPOINT) },
+					{ name: "openai", keys: [{ name: "B", value: "opaque-filter-b" }], quota: quotaBlock(OPENAI_ENDPOINT) },
+				],
+			});
+			const mock = makeMock({
+				providers: { fireworks: defaultProvider("fireworks"), openai: defaultProvider("openai") },
+				activeProvider: "fireworks",
+			});
+			await mock.controller.prepare(mock.ctx);
+			const originalFetch = globalThis.fetch;
+			const requests = [];
+			globalThis.fetch = async (url) => {
+				requests.push(String(url));
+				return {
+					ok: true,
+					status: 200,
+					headers: { get: () => null },
+					json: async () => ({ p: 40 }),
+					text: async () => JSON.stringify({ p: 40 }),
+				};
+			};
+			try {
+				await mock.controller.refreshQuota(mock.ctx, { force: true, all: true, provider: "fireworks" });
+				const runtime = mock.controller.getRuntimes().get("fireworks");
+				const other = mock.controller.getRuntimes().get("openai");
+				check(
+					"#7: refreshQuota(provider) probes only the named provider runtime",
+					requests.length > 0 &&
+						requests.every((url) => url === FIREWORKS_ENDPOINT) &&
+						runtime?.keys[0]?.quota?.buckets[0]?.usedPct === 40 &&
+						other?.keys[0]?.quota === undefined,
+					JSON.stringify({
+						requests,
+						quota: runtime?.keys[0]?.quota?.buckets[0]?.usedPct,
+						other: other?.keys[0]?.quota,
+					}),
+				);
+			} finally {
+				globalThis.fetch = originalFetch;
+			}
 		}
 	}
 } finally {

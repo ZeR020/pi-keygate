@@ -333,11 +333,11 @@ export class QuotaProbes {
 		return !isSnapshotFresh(snapshot, ttl, now);
 	}
 
-/** Remaining provider-stated cooldown ms that blocks probes (0 when waiting retries handle it). */
+/** Remaining provider-stated cooldown ms that blocks probes (0 when a wait policy can sleep it out). */
 	cooldownBlocks(providerId: string, cfg: QuotaConfig, now: number): number {
 		const remaining = (this.#cooldown.get(providerId) ?? 0) - now;
 		if (remaining <= 0) return 0;
-		return retryPolicy(cfg)?.steps.some((step) => step.kind === "wait") ? 0 : remaining;
+		return canWaitOutCooldown(cfg, remaining) ? 0 : remaining;
 	}
 
 	/** The instant (epoch ms) until which the provider said to stop asking, or 0. */
@@ -433,12 +433,20 @@ export class QuotaProbes {
 		const request = plan.request;
 		// The provider said to stop: answer from memory. This is what a forced pass
 		// (which skips `shouldProbe`) gets instead of a request that would only be
-		// refused again.
-		const blocked = this.cooldownBlocks(ctx.providerId, ctx.cfg, Date.now());
-		if (blocked > 0) return { error: rateLimitedText(blocked), at: now };
-
+		// refused again. A wait policy that can afford the remaining pause sleeps it
+		// out first, so attempt 1 is never sent before the known cooldown elapsed.
 		const policy = retryPolicy(ctx.cfg);
 		let waited = 0;
+		const remaining = Math.max(0, (this.#cooldown.get(ctx.providerId) ?? 0) - Date.now());
+		if (remaining > 0) {
+			const blocked = this.cooldownBlocks(ctx.providerId, ctx.cfg, Date.now());
+			if (blocked > 0) return { error: rateLimitedText(blocked), at: now };
+			await sleep(remaining);
+			if (generation !== this.#generation) {
+				return { error: "quota probe retired after configuration changed", at: now };
+			}
+			waited = remaining;
+		}
 		let retries = 0;
 		let outcome: QuotaProbeResult | Retryable = await this.#attempt(ctx, request, now, requestSecrets, generation);
 		while (isRetryable(outcome) && policy && retries < policy.maxRetries) {
@@ -698,6 +706,17 @@ function errorText(error: unknown, ctx: ProbeContext | undefined, requestSecrets
 export function rateLimitedText(retryAfterMs?: number): string {
 	if (retryAfterMs === undefined) return "HTTP 429 rate limited";
 	return `HTTP 429 rate limited (retry in ${Math.max(1, Math.ceil(retryAfterMs / 1000))}s)`;
+}
+
+/** Whether a retry policy can actually sleep out `remaining` within its wait budget and retry count. */
+function canWaitOutCooldown(cfg: QuotaConfig, remaining: number): boolean {
+	const policy = retryPolicy(cfg);
+	if (!policy || policy.maxWaitMs < remaining) return false;
+	for (let retry = 0; retry < policy.maxRetries; retry += 1) {
+		const step = policy.steps[retry % policy.steps.length];
+		if (step?.kind === "wait") return true;
+	}
+	return false;
 }
 
 /**
