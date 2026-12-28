@@ -14,7 +14,7 @@ and the cost model are in [quota.md](quota.md).
 |---|---|
 | `river` | Allows keys over stored pseudo-OAuth; `402` quota; `429`/`503` rate-limited; `401`/`403` unauthorized. |
 | `neuralwatt` | Distinguishes `402` `economic_hold_exceeded`/scoped allowance (ignore) from real balance depletion (quota); `429 tpm_uncached_request_too_large` → ignore (never rotate/continue); `503 fleet_capacity` → overloaded (no key rotation); other `429`/`503` → rate-limited; free `X-Allowance-Remaining-USD` header. |
-| `fireworks` | `402` and `412` `Account … is suspended` → quota; other `412` ignored; `429`/`503` rate-limited (never permanent credit death). |
+| `fireworks` | Low-balance `402` throttles and `429`/`503` → rate-limited. Explicit depletion, other `402`s and `412` `Account … is suspended` → quota; other `412` ignored. |
 | `openai-codex` | ChatGPT usage-limit `429` codes → quota with reset cooldown; generic `429` → rate-limited; preserves `accountId`. |
 | `openai` | ChatGPT subscription `429` limits → quota; `insufficient_quota` → quota; generic `429` → rate-limited; preserves `clientId`/`scopes` and clears stale API-key overlays on accounts pools. |
 

@@ -40,6 +40,8 @@ const NW_REQUEST_TOO_LARGE_RE = /tpm_uncached_request_too_large/i;
 const NW_FLEET_CAPACITY_RE = /\bfleet_capacity\b/i;
 const NW_IGNORE_RE = /economic_hold_exceeded|X-Economic-Hold-Exceeded\s*:\s*true|reserved by in-flight requests|session allowance exhausted|exceeds request allowance/i;
 const NW_QUOTA_RE = /credit_balance_exhausted|insufficient budget|api key allowance reached|payment required/i;
+const FW_LOW_BALANCE_RE = /\bbalance\s+is\s+running\s+low\b|\brequests\s+are\s+rate[ -]limited\b/i;
+const FW_EMPTY_RE = /\b(?:credits?|balance)\s+(?:(?:is|are)\s+)?(?:depleted|exhausted|zero|empty)\b/i;
 const FW_SUSPENDED_RE = /Account (?:\S+ )?is suspended/i;
 const CODEX_USAGE_LIMIT_RE = /usage_limit_reached|spend_limit_reached|usage_not_included|credit_balance_exhausted|organization_usage_limit_exceeded|You have hit your ChatGPT usage limit/i;
 const OPENAI_SUBSCRIPTION_LIMIT_RE = /subscription_sharing_(?:workplace_individual_)?usage_limit_exceeded/i;
@@ -153,7 +155,13 @@ const FIREWORKS: ProviderAdapter = {
 	id: "fireworks",
 	classifyError(msg, poolKind) {
 		const status = parseStatus(msg);
-		if (status === 402) return makeResult("quota", 402, "402 credits depleted", poolKind);
+		if (status === 402) {
+			// Fireworks also uses billing_error for throttling accounts with credits left.
+			if (FW_LOW_BALANCE_RE.test(msg) && !FW_EMPTY_RE.test(msg) && !BILLING_DEPLETED_RE.test(msg)) {
+				return makeResult("rate-limited", 402, "402 low balance — rate limited", poolKind);
+			}
+			return makeResult("quota", 402, "402 credits depleted", poolKind);
+		}
 		if (status === 412) {
 			if (FW_SUSPENDED_RE.test(msg)) return makeResult("quota", 412, "412 account suspended", poolKind);
 			return makeResult("ignore", 412, "ignored 412 precondition", poolKind);

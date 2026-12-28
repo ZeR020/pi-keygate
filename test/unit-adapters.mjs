@@ -156,6 +156,21 @@ is("neuralwatt: 403 forbidden is unauthorized", classify("neuralwatt", "keys", "
 });
 
 // --- fireworks
+const lowBalance = '402 {"type":"error","error":{"type":"billing_error","message":"Your account balance is running low. To prevent overspending, requests are rate limited. Please add credits to continue."}}';
+for (const message of [lowBalance, "402 Your account balance is running low", "402 Requests are rate limited"]) {
+	is(`fireworks: ${message} is a temporary throttle`, classify("fireworks", "keys", message), {
+		action: "rate-limited", status: 402, persistentExhaust: false, reason: "402 low balance — rate limited",
+	});
+}
+is("fireworks: disabling rateLimit suppresses low-balance rotation even with quota enabled",
+	classify("fireworks", "keys", lowBalance, { ...ALL_ON, rateLimit: false }), { action: "ignore", persistentExhaust: false });
+is("fireworks: explicit depletion wins over throttle wording",
+	classify("fireworks", "keys", "402 No credits remaining; requests are rate limited"), { action: "quota", persistentExhaust: true });
+is("fireworks: depleted credits are not a soft limit",
+	classify("fireworks", "keys", "402 Credits depleted; requests are rate limited"), { action: "quota", persistentExhaust: true });
+is("fireworks low-balance exception is provider-specific", classify("river", "keys", lowBalance), {
+	action: "quota", persistentExhaust: true,
+});
 is("fireworks: 402 is quota (persistent on keys)", classify("fireworks", "keys", "402 Payment Required"), {
 	action: "quota",
 	status: 402,

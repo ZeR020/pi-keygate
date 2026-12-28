@@ -1997,14 +1997,16 @@ try {
 			JSON.stringify({ afterPin, afterRemove, pin: local.calls.pinEntry, remove: local.calls.removeEntry }),
 		);
 
-		runtime.storedLogin.exhausted = { at: session.snapshot.now - 1_000, reason: "402 credits depleted", status: 402, pool: "login" };
-		mounted.refresh(ctx);
-		const benched = render(mounted);
-		check(
-			"login: a benched /login key reads EXHAUSTED and offers the re-enable hint",
-			benched.includes("EXHAUSTED") && benched.includes("Benched · [r] re-enable") && benched.includes("Re-enable"),
-			benched,
-		);
+		for (const reason of ["412 account suspended", "402 credits depleted"]) {
+			runtime.storedLogin.exhausted = { at: session.snapshot.now - 1_000, reason, status: parseInt(reason, 10), pool: "login" };
+			mounted.refresh(ctx);
+			const benched = render(mounted, 140);
+			check(
+				`login: EXHAUSTED shows ${reason} on the login row and offers re-enable`,
+				benched.includes(`EXHAUSTED · ${reason}`) && !benched.includes("Benched") && benched.includes("Re-enable"),
+				benched,
+			);
+		}
 		component.handleInput("r");
 		await component.flush();
 		check(

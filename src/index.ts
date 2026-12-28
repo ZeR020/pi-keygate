@@ -729,6 +729,8 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	let installCounter = 0;
 	const installTokens = new Map<string, number>();
 	let state: KeyGateState = { version: 1, providers: {} };
+	// A failed write leaves a real local bench, not an external re-enable.
+	const unsavedExhaustion = new WeakSet<ExhaustedRecord>();
 	/** Per provider: a failure that did not spend pi's `/login` key benches it for this session only. */
 	const loginBench = new Map<string, ExhaustedRecord>();
 
@@ -776,11 +778,16 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		state.providers[providerId] = provider;
 	}
 
-	function rememberExhausted(providerId: string, entryName: string, record: ExhaustedRecord): void {
+	function persistExhaustion(providerId: string, entryName: string, record: ExhaustedRecord): void {
+		const result = markExhausted(providerId, entryName, record);
+		if (!result.ok) {
+			unsavedExhaustion.add(record);
+			notifyStateError(result.error);
+		}
 		const provider = state.providers[providerId] ?? {};
 		provider.exhausted = {
 			...(provider.exhausted ?? {}),
-			[entryName]: { ...record },
+			[entryName]: record,
 		};
 		state.providers[providerId] = provider;
 	}
@@ -805,6 +812,76 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			`🔑 keygate: could not save runtime state — ${error}. Routing continues in memory; the state file was not overwritten.`,
 			"warning",
 		);
+	}
+
+	function applyExhaustion(entry: KeyState, record: ExhaustedRecord | undefined): void {
+		if (record) {
+			entry.exhausted = record;
+		} else if (entry.exhausted) {
+			delete entry.exhausted;
+			// Only clear the cooldown that came with our own persistent failure.
+			if (entry.lastStatus === "exhausted") {
+				entry.lastStatus = "untried";
+				entry.cooldownUntil = 0;
+				entry.failures = 0;
+			}
+		}
+	}
+
+	function applyPoolExhaustion(rt: ProviderRuntime, initial: boolean): void {
+		const records = state.providers[rt.providerId]?.exhausted;
+		for (const key of rt.keys) {
+			let record = records?.[key.name];
+			if (record && (record.pool ?? "keys") !== rt.kind) record = undefined;
+			if (rt.kind === "keys" && record?.fingerprint && record.fingerprint !== keyFingerprint(key.value)) {
+				// Only a fresh config load can infer replacement. An older window must not
+				// erase another window's record for a newly configured credential.
+				if (initial) {
+					const result = clearExhausted(rt.providerId, key.name);
+					if (!result.ok) notifyStateError(result.error);
+					rememberClearedExhausted(rt.providerId, key.name);
+					trace(`cleared exhausted ${rt.providerId} ${key.name} (key replaced; fingerprint mismatch)`);
+				}
+				record = undefined;
+			}
+			applyExhaustion(key, record);
+		}
+	}
+
+	/** Import shared benches, never another process's selection, leases or transient state. */
+	function syncExhaustion(): void {
+		const loaded = loadState();
+		if (loaded.warning) {
+			if (!stateWarningReported) {
+				stateWarningReported = true;
+				notify(uiCtx, `🔑 keygate: ${loaded.warning}`, "warning");
+			}
+			return;
+		}
+		const disk = loaded.state.providers;
+		for (const id of new Set([...Object.keys(state.providers), ...Object.keys(disk)])) {
+			const local = state.providers[id] ?? {};
+			const records: Record<string, ExhaustedRecord> = disk[id]?.exhausted ?? Object.create(null);
+			for (const [name, record] of Object.entries(local.exhausted ?? {})) {
+				if (unsavedExhaustion.has(record) && !records[name]) records[name] = record;
+			}
+			if (Object.keys(records).length) {
+				local.exhausted = records;
+				state.providers[id] = local;
+			} else {
+				rememberClearedExhausted(id);
+			}
+		}
+		for (const rt of runtimes.values()) {
+			applyPoolExhaustion(rt, false);
+			const login = rt.storedLogin;
+			if (!login) continue;
+			const record = state.providers[rt.providerId]?.exhausted?.[STORED_LOGIN_NAME];
+			const fingerprint = keyFingerprint(login.value);
+			const session = loginBench.get(rt.providerId);
+			const persistent = record?.pool === "login" && (!record.fingerprint || record.fingerprint === fingerprint);
+			applyExhaustion(login, persistent ? record : session?.fingerprint === fingerprint ? session : undefined);
+		}
 	}
 
 	function ensureRuntime(providerId: string, providerCfg: ProviderConfig): ProviderRuntime {
@@ -859,32 +936,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			},
 		});
 		const providerState = state.providers[providerId];
-		const exhaustedRecords = providerState?.exhausted;
-		if (exhaustedRecords) {
-			for (const key of rt.keys) {
-				const record = exhaustedRecords[key.name];
-				if (!record) continue;
-				// A record belongs to the pool KIND that wrote it: an API-key exhaustion never
-				// benches an OAuth account that happens to reuse the entry name.
-				const belongs = record.pool === undefined ? rt.kind === "keys" : record.pool === rt.kind;
-				if (!belongs) {
-					trace(`ignored exhausted ${providerId} ${key.name} (record belongs to a ${record.pool ?? "keys"} pool)`);
-					continue;
-				}
-				if (
-					rt.kind === "keys" &&
-					record.fingerprint !== undefined &&
-					record.fingerprint !== keyFingerprint(key.value)
-				) {
-					const result = clearExhausted(providerId, key.name);
-					if (!result.ok) notifyStateError(result.error);
-					rememberClearedExhausted(providerId, key.name);
-					trace(`cleared exhausted ${providerId} ${key.name} (key replaced; fingerprint mismatch)`);
-					continue;
-				}
-				key.exhausted = { ...record };
-			}
-		}
+		applyPoolExhaustion(rt, true);
 		if (typeof providerState?.active === "string") {
 			const activeIndex = rt.keys.findIndex((key) => key.name === providerState.active);
 			if (activeIndex >= 0) rt.resumeIndex = activeIndex;
@@ -992,7 +1044,9 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 
 	function recordRequest(providerId: string, served: RequestIdentity): void {
 		const pending = inFlight.get(providerId);
-		if (pending && pending.length > 0) ambiguousRequests.add(providerId);
+		// Response headers end the HTTP request, not its assistant message. Without a
+		// request ID, a new request in either interval makes attribution unsafe.
+		if (pending?.length || lastServed.has(providerId)) ambiguousRequests.add(providerId);
 		if (pending) pending.push(served);
 		else inFlight.set(providerId, [served]);
 	}
@@ -1118,9 +1172,22 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				| { runtime?: { credentials?: { hasRuntimeApiKey?: (id: string) => boolean } } }
 				| undefined
 		)?.runtime?.credentials;
-		return typeof credentials?.hasRuntimeApiKey === "function"
-			? credentials.hasRuntimeApiKey(providerId)
-			: undefined;
+		try {
+			return credentials?.hasRuntimeApiKey?.(providerId);
+		} catch {
+			return undefined;
+		}
+	}
+
+	// Pi deletes the override before synchronizing its registry. A rejected promise
+	// is not proof that we still own a key; retry only if removal is unconfirmed.
+	async function removeKeyOverride(api: RuntimeCredentialApi, providerId: string): Promise<void> {
+		try {
+			await api.removeRuntimeApiKey(providerId);
+		} catch (error) {
+			if (overlayPresent(providerId) !== false) throw error;
+			trace(`clear ${providerId}: synchronization failed after override removal`);
+		}
 	}
 
 	/**
@@ -1183,7 +1250,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			}
 		}
 		try {
-			await credentialApi.removeRuntimeApiKey(providerId);
+			await removeKeyOverride(credentialApi, providerId);
 			injected.delete(providerId);
 			if (rt) markReleased(rt);
 			return { restored: true, stuck: false };
@@ -1226,7 +1293,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			) {
 				if (installTokens.get(providerId) === token) {
 					try {
-						await credentialApi.removeRuntimeApiKey(providerId);
+						await removeKeyOverride(credentialApi, providerId);
 					} catch {
 						injected.add(providerId);
 					}
@@ -1251,7 +1318,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			// An install that resolved after reset/reload (or after a newer switch) must not stick.
 			if (!superseded && installTokens.get(providerId) === token) {
 				try {
-					await credentialApi.removeRuntimeApiKey(providerId);
+					await removeKeyOverride(credentialApi, providerId);
 				} catch {
 					injected.add(providerId);
 				}
@@ -1268,7 +1335,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	async function clearKey(providerId: string): Promise<boolean> {
 		if (credentialApi) {
 			try {
-				await credentialApi.removeRuntimeApiKey(providerId);
+				await removeKeyOverride(credentialApi, providerId);
 				trace(`clear ${providerId} (override removed)`);
 			} catch (error) {
 				const runtime = runtimes.get(providerId);
@@ -1665,9 +1732,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		};
 		key.exhausted = record;
 		key.lastStatus = "exhausted";
-		const result = markExhausted(rt.providerId, key.name, record);
-		if (!result.ok) notifyStateError(result.error);
-		rememberExhausted(rt.providerId, key.name, record);
+		persistExhaustion(rt.providerId, key.name, record);
 	}
 
 	/** Bench pi's `/login` key for good: fingerprint only, under the virtual entry, never the key. */
@@ -1692,9 +1757,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		};
 		login.exhausted = record;
 		login.lastStatus = "exhausted";
-		const result = markExhausted(rt.providerId, STORED_LOGIN_NAME, record);
-		if (!result.ok) notifyStateError(result.error);
-		rememberExhausted(rt.providerId, STORED_LOGIN_NAME, record);
+		persistExhaustion(rt.providerId, STORED_LOGIN_NAME, record);
 		trace(`login ${rt.providerId} exhausted (${reason}); benched under ${STORED_LOGIN_NAME}`);
 	}
 
@@ -1960,6 +2023,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			if (rt.installed === undefined || installedIndex < 0 || rt.keys.length < 2) continue;
 			if (rt.pendingContinue) continue;
 			if (rt.kind === "oauth" && !storeApi) continue;
+			syncExhaustion();
 			const idx = pickStrategyNext(
 				rt.keys,
 				installedIndex,
@@ -2189,6 +2253,12 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		ensurePrepared(ctx);
 		if (!config || config.providers.length === 0) return;
 		uiCtx = ctx.ui;
+		syncExhaustion();
+		// A pin is for one credential, not whichever entry replaces it. Let a live
+		// stored login take priority when another window exhausted the pinned key.
+		for (const rt of runtimes.values()) {
+			if (rt.pinned && installedEntry(rt)?.exhausted) rt.pinned = false;
+		}
 		const onLogin = await syncStoredLogins(ctx, true);
 		let newlyBootstrapped = onLogin;
 		let accounted = 0;
@@ -2217,6 +2287,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				if (rt.kind === "keys") {
 					if (rt.installed.name === STORED_LOGIN_NAME) markReleased(rt);
 					else if (!(await clearKey(providerId))) continue;
+					releaseCurrentLease(rt);
 				} else if (installed !== undefined && installed.exhausted !== undefined) {
 					markReleased(rt);
 				} else {
@@ -2930,6 +3001,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			trace(`ignore ${providerId} (${classification.reason})`);
 			return;
 		}
+		syncExhaustion();
 		const reason: RotationReason = classification.action;
 		const fromLogin = rt.storedLogin !== undefined && currentKey === rt.storedLogin;
 		const currentIndex = fromLogin ? -1 : rt.keys.indexOf(currentKey);
@@ -3137,6 +3209,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		label: string,
 	): Promise<PinEntryResult> {
 		ensurePrepared(ctx);
+		syncExhaustion();
 		const found = findPoolConfig(ctx, provider);
 		if (!found) return { ok: false, error: `"${provider}" is not an active pool.` };
 		const rt = runtimes.get(found.providerId);
@@ -3266,6 +3339,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		name?: string,
 	): Promise<EnableExhaustedResult> {
 		ensurePrepared(ctx);
+		syncExhaustion();
 		const found = findPoolConfig(ctx, provider);
 		if (!found) return { ok: false, error: `no pool named "${provider}"`, cleared: 0 };
 		const { providerId, pool } = found;
@@ -3819,6 +3893,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 
 	function discoverProviders(ctx: ExtensionContext): DiscoveredProviderInfo[] {
 		ensurePrepared(ctx);
+		syncExhaustion();
 		const pools = config?.providers ?? [];
 		const allIds = new Set<string>(listAllRegisteredProviders(ctx));
 		for (const pool of pools) allIds.add(resolveProviderId(ctx.modelRegistry, pool.name));
@@ -3908,6 +3983,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	const controller: KeyGateController = {
 		async prepare(ctx) {
 			ensurePrepared(ctx);
+			syncExhaustion();
 			await syncStoredLogins(ctx, false);
 		},
 		getConfig() {

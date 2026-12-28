@@ -112,6 +112,9 @@ restores pool-first routing.
   across restarts until `/keygate enable <provider> [name|--all]` or the TUI's
   `[r] Re-enable exhausted`.
 - Replacing a key's value under the same name clears its `exhausted` record automatically.
+- Windows sharing the state file pick up persistent failures and re-enables before selecting a
+  credential and when refreshing the TUI. Each window keeps its own active credential, temporary
+  cooldowns, and session-only login bench. Refreshing the TUI does not switch credentials.
 - **OAuth account pools** use temporary cooldowns for quota/window limits (subscription windows
   reset) and do not use persistent exhaustion by default. Each `exhausted` record names the pool
   kind that wrote it, so replacing a `keys` pool with an `accounts` pool that reuses an entry name
@@ -161,7 +164,9 @@ per provider when you want 429 failover (common for OAuth subscription pools).
    (provider-wide cooldown, no key rotation). Other `429` (even with `concurrent_budget_exceeded` or
    `quota` text) / `503` → rate-limited; `401`/`403` → unauthorized. `X-Allowance-Remaining-USD` works
    as a free header quota signal.
-3. **`fireworks`** (built-in): `402` → quota; `412` + `/Account (?:\S+ )?is suspended/i` → quota;
+3. **`fireworks`** (built-in): `402` with “balance is running low” or “requests are rate limited”
+   → rate-limited (controlled by `rateLimit`, off by default), not persistent exhaustion. Explicit
+   depletion and other `402` responses → quota; `412` + `/Account (?:\S+ )?is suspended/i` → quota;
    other `412` (e.g. LoRA load failure) → ignore; `429` (even with `quota_exceeded` / `insufficient
    credits`) / `503` → rate-limited; `401`/`403` → unauthorized.
 4. **`openai-codex`** (built-in, OAuth-only): `429` matching `usage_limit_reached`,

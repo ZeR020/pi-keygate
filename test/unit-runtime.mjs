@@ -1948,6 +1948,65 @@ try {
 		const redact = (value) =>
 			String(value).replaceAll(LOGIN_KEY, "<redacted>").replaceAll(LOGIN_KEY_2, "<redacted>");
 
+		// Two independent controllers, same state file. TUI refresh must not itself switch credentials.
+		{
+			const { KeyGateTuiSession, buildEntryViews } = await import("../src/tui.ts");
+			const files = scenario("cross-window-login", loginPool(poolKeys));
+			const credential = { type: "api_key", key: LOGIN_KEY };
+			const writer = loginMock(credential);
+			const reader = loginMock(credential);
+			await start(writer);
+			await start(reader);
+			const session = new KeyGateTuiSession(reader.controller);
+			const rows = () => buildEntryViews(session.refresh(reader.ctx), "fireworks", Date.now());
+			await fail(writer, "412 Account is suspended");
+			await fail(writer, "402 Payment Required");
+			const first = rows();
+			check("shared TUI: imports login and pool benches without changing the installed credential",
+				first[0]?.reason === "412 account suspended" && first[1]?.reason === "402 credits depleted" &&
+				session.snapshot.pools[0]?.exhaustedCount === 2 && reader.setCalls.length === 0);
+			await turn(reader);
+			check("shared activation: skips externally exhausted login and A", rtOf(reader).installed?.name === "B");
+			await writer.controller.enableExhausted(writer.ctx, "fireworks", "A");
+			await writer.controller.pinEntry(writer.ctx, "fireworks", "A");
+			await fail(writer, "412 Account is suspended");
+			check("shared TUI: newer reason replaces cached reason", rows()[1]?.reason === "412 account suspended");
+			await writer.controller.enableExhausted(writer.ctx, "fireworks");
+			check("shared TUI: external re-enable removes both benches", rows().every((row) => row.state === "live"));
+			await turn(reader);
+			check("shared activation: re-enabled login takes priority again", rtOf(reader).installed?.name === "__stored_login__");
+			const foreign = benchedState(LOGIN_KEY_2);
+			foreign.providers.fireworks.exhausted.A = { at: 5, reason: "other credential", pool: "keys", fingerprint: keyFingerprint("replacement") };
+			writeFileSync(files.stateFile, JSON.stringify(foreign));
+			check("shared TUI: a differently fingerprinted record cannot bench the old value or be erased by refresh",
+				rows().every((row) => row.state === "live") && !!readState(files.stateFile).providers.fireworks.exhausted.A);
+		}
+
+		{
+			const files = scenario("unsaved-login", loginPool(poolKeys));
+			const mock = loginMock({ type: "api_key", key: LOGIN_KEY });
+			await start(mock);
+			writeFileSync(`${files.stateFile}.lock`, `${process.pid}\n`);
+			await fail(mock, "412 Account is suspended");
+			rmSync(`${files.stateFile}.lock`);
+			check("shared sync: discovery keeps unsaved login exhaustion after a failed write",
+				poolOf(mock)?.exhaustedCount === 1 && rtOf(mock).storedLogin?.exhausted?.status === 412);
+		}
+
+		{
+			scenario("shared-pinned", loginPool(poolKeys));
+			const reader = loginMock({ type: "api_key", key: LOGIN_KEY });
+			const writer = loginMock({ type: "api_key", key: LOGIN_KEY });
+			for (const mock of [reader, writer]) {
+				await start(mock);
+				await mock.controller.pinEntry(mock.ctx, "fireworks", "A");
+			}
+			await fail(writer, "402 Payment Required");
+			await turn(reader);
+			check("shared activation: an exhausted pin cannot transfer to B and bypass a live login",
+				!rtOf(reader).pinned && rtOf(reader).installed?.name === "__stored_login__");
+		}
+
 		// 14.1: funded /login key is in effect, with no overlay at all.
 		{
 			const files = scenario("login-first", loginPool(poolKeys));
@@ -3366,6 +3425,91 @@ try {
 		const startSession = (mock) => mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
 		const request = (mock) => mock.call("before_provider_request", { type: "before_provider_request", payload: {} }, mock.ctx);
 		const fail = (mock, text) => mock.call("message_end", errorMessage("fireworks", text), mock.ctx);
+
+		const fireworksMock = () => makeMock({ providers: { fireworks: defaultProvider("fireworks") }, activeProvider: "fireworks" });
+		const sharedKeys = ["A", "B", "C"].map((name) => ({ name, value: `fixture-${name}` }));
+		{
+			const files = scenario("cross-window-selection", keysPool(sharedKeys));
+			const writer = fireworksMock(), reader = fireworksMock(), rotating = fireworksMock();
+			for (const mock of [writer, reader, rotating]) await startSession(mock);
+			await writer.controller.pinEntry(writer.ctx, "fireworks", "B");
+			await fail(writer, "402 Payment Required");
+			check("shared pin: cannot pin a newly exhausted key", !(await reader.controller.pinEntry(reader.ctx, "fireworks", "B")).ok);
+			await fail(rotating, "402 Payment Required");
+			const rt = rotating.controller.getRuntimes().get("fireworks");
+			check("shared failover: skip another tab's exhausted B while rotating away from A", rt.installed?.name === "C");
+			const saved = readState(files.stateFile);
+			writeFileSync(files.stateFile, "not JSON");
+			rotating.controller.discoverProviders(rotating.ctx);
+			check("shared sync: unreadable state never acts like an external clear", rt.keys[0].exhausted?.status === 402);
+			writeFileSync(files.stateFile, JSON.stringify(saved));
+			await writer.controller.enableExhausted(writer.ctx, "fireworks", "A");
+			await rotating.call("before_agent_start", {}, rotating.ctx);
+			check("shared re-enable clears persistent failure cooldown, not local selection",
+				rt.keys[0].exhausted === undefined && rt.keys[0].cooldownUntil === 0 && rt.installed?.name === "C");
+		}
+		{
+			const files = scenario("cross-window-activation", keysPool(sharedKeys));
+			const writer = fireworksMock(), reader = fireworksMock();
+			await startSession(writer);
+			await startSession(reader);
+			await fail(writer, "402 Payment Required");
+			await reader.call("before_agent_start", {}, reader.ctx);
+			check("shared activation: drop externally exhausted installed A without opening TUI", reader.setCalls.at(-1)?.apiKey === "fixture-B");
+			writeFileSync(`${files.stateFile}.lock`, `${process.pid}\n`);
+			await fail(reader, "412 Account is suspended");
+			rmSync(`${files.stateFile}.lock`);
+			reader.controller.discoverProviders(reader.ctx);
+			check("shared sync: a failed state write keeps the local bench", reader.controller.getRuntimes().get("fireworks").keys[1].exhausted?.status === 412);
+		}
+		{
+			const files = scenario("response-before-overlap", keysPool(sharedKeys));
+			const mock = fireworksMock();
+			await startSession(mock);
+			await request(mock);
+			await mock.call("after_provider_response", { status: 402, headers: {} }, mock.ctx);
+			await mock.controller.pinEntry(mock.ctx, "fireworks", "B");
+			await request(mock);
+			await fail(mock, "402 Payment Required");
+			const rt = mock.controller.getRuntimes().get("fireworks");
+			check("unconsumed response A followed by request B: no guessed failure or rotation",
+				rt.installed?.name === "B" && rt.keys.every((key) => !key.exhausted && !key.failures) && !readState(files.stateFile).providers.fireworks.exhausted);
+			await mock.call("turn_end", {}, mock.ctx);
+			await request(mock);
+			await fail(mock, "412 Account is suspended");
+			check("response ambiguity expires at turn end", rt.keys[1].exhausted?.status === 412 && rt.installed?.name === "C");
+		}
+		{
+			const files = scenario("partial-removal", keysPool(sharedKeys.slice(0, 1), { useStoredLoginFirst: false }));
+			const mock = fireworksMock();
+			await startSession(mock);
+			const remove = mock.registry.runtime.removeRuntimeApiKey.bind(mock.registry.runtime);
+			mock.registry.runtime.removeRuntimeApiKey = async (id) => {
+				await remove(id);
+				throw new Error("credential synchronization failed after deletion");
+			};
+			await fail(mock, "402 Payment Required");
+			const rt = mock.controller.getRuntimes().get("fireworks");
+			check("late removal error: no longer claims the removed override", !rt.injecting && rt.installed === undefined);
+			await request(mock);
+			await fail(mock, "412 Account is suspended");
+			await mock.call("session_shutdown", {}, mock.ctx);
+			check("late removal error: fallback cannot overwrite A or cause a redundant cleanup",
+				readState(files.stateFile).providers.fireworks.exhausted.A.status === 402 && mock.removeCalls.length === 1);
+		}
+
+		{
+			scenario("shared-last-lease", { leases: true, providers: [{ name: "fireworks", keys: sharedKeys.slice(0, 1) }] });
+			const reader = fireworksMock();
+			await startSession(reader);
+			const rt = reader.controller.getRuntimes().get("fireworks");
+			const { markExhausted } = await import("../src/state.ts");
+			check("shared activation: initially owns A", rt.claimedName === "A");
+			markExhausted("fireworks", "A", { at: Date.now(), pool: "keys", status: 402, reason: "402 credits depleted" });
+			await reader.call("before_agent_start", {}, reader.ctx);
+			check("shared activation: releases the last lease when all keys become exhausted",
+				rt.installed === undefined && rt.claimedName === undefined);
+		}
 
 		// #1: overlapping requests must fail conservatively instead of charging a guessed key.
 		{

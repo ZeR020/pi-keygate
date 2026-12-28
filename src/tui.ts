@@ -348,7 +348,7 @@ export function buildEntryViews(snapshot: TuiSnapshot, providerId: string, now: 
 				kind: runtime.kind,
 				value: entry.value ?? "",
 				credential: entry.credential,
-				exhausted: entry.exhausted ?? persisted[entry.name],
+				exhausted: entry.exhausted,
 				benchUntil: Math.max(entry.cooldownUntil || 0, entry.overloadedUntil || 0, entry.quotaExhaustedUntil || 0),
 				active: !onLogin && runtime.installed?.name === entry.name,
 				pinned: !onLogin && runtime.pinned === true && runtime.installed?.name === entry.name,
@@ -376,7 +376,7 @@ export function buildEntryViews(snapshot: TuiSnapshot, providerId: string, now: 
 					now,
 				}),
 				readOnly: true,
-				hint: login.exhausted !== undefined ? "Benched · [r] re-enable" : "Used first · auth.json",
+				hint: login.exhausted !== undefined ? "[r] re-enable" : "Used first · auth.json",
 			},
 			...rows,
 		];
@@ -1770,7 +1770,8 @@ function entryStatus(entry: EntryView, width: number): { text: string; pieces: P
 	const signal = entrySignal(entry);
 	if (entry.readOnly === true) {
 		// pi's /login key: the status word, then what it is doing and how to change that.
-		const hint = cleanText(entry.hint ?? "");
+		const reason = entry.state === "exhausted" ? entry.reason : "";
+		const hint = cleanText([reason, entry.hint].filter(Boolean).join(" · "));
 		const room = width - visibleWidth(signal.text) - 3;
 		if (hint === "" || room < 2) return signal;
 		const shown = fitText(hint, room);
