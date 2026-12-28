@@ -471,7 +471,7 @@ export function readBucket(
 		remaining === undefined &&
 		resetAt === undefined &&
 		!unlimited &&
-		!exhausted
+		exhausted === undefined
 	) {
 		return undefined;
 	}
@@ -729,16 +729,27 @@ export function mergeSnapshots(
 	now: number,
 ): QuotaSnapshot {
 	if (!previous) return next;
-	// Newest first, so the list opens with what the latest reading actually saw
-	// (the order the config declares); buckets the newer reading could not see are
-	// appended in their old order. A same-id bucket is replaced, source and all —
-	// the newer reading IS its source now. A bucket only `previous` holds keeps
-	// its own `source`, which is how a reader tells it was not re-read, and its
-	// numbers are therefore older than `fetchedAt`.
+	// Keep the order the newer reading reported, then append older-only buckets. A same-id
+	// bucket is chosen by its own observation instant, never merely by which snapshot was
+	// passed later: an older shared reading can carry extra buckets but must not overwrite a
+	// newer bucket, and a newer narrow header reading must not erase older endpoint buckets.
+	const observedAtOf = (bucket: QuotaBucket, snapshot: QuotaSnapshot, fallback: number): number =>
+		typeof bucket.observedAt === "number" && Number.isFinite(bucket.observedAt)
+			? bucket.observedAt
+			: typeof snapshot.fetchedAt === "number" && Number.isFinite(snapshot.fetchedAt)
+				? snapshot.fetchedAt
+				: fallback;
 	const merged = new Map<string, QuotaBucket>();
 	for (const bucket of next.buckets) merged.set(bucket.id, bucket);
 	for (const bucket of previous.buckets) {
-		if (!merged.has(bucket.id)) merged.set(bucket.id, bucket);
+		const existing = merged.get(bucket.id);
+		if (!existing) {
+			merged.set(bucket.id, bucket);
+			continue;
+		}
+		const previousAt = observedAtOf(bucket, previous, now);
+		const nextAt = observedAtOf(existing, next, now);
+		if (previousAt > nextAt) merged.set(bucket.id, bucket);
 	}
 	// A newer reading that declined to name a primary must not erase the one the
 	// pool declared earlier; `primaryBucket` would otherwise fall back positionally
@@ -747,7 +758,7 @@ export function mergeSnapshots(
 	return {
 		buckets: [...merged.values()],
 		...(primary !== undefined ? { primary } : {}),
-		source: next.source,
+		source: next.fetchedAt >= previous.fetchedAt ? next.source : previous.source,
 		fetchedAt: Math.max(previous.fetchedAt, now),
 	};
 }
@@ -823,7 +834,7 @@ export function formatRemaining(ms: number | undefined): string {
 
 /** Format a concrete number with a unit, e.g. "$12.40", "82%", "1.2k reqs". */
 export function formatAmount(value: number | undefined, unit: string): string {
-	if (value === undefined) return "—";
+	if (typeof value !== "number" || !Number.isFinite(value)) return "—";
 	if (unit === "usd") return `$${value.toFixed(2)}`;
 	if (unit === "percent" || unit === "ratio") return `${Math.round(value)}%`;
 	if (value >= 1000) return `${(value / 1000).toFixed(value >= 10_000 ? 0 : 1)}k`;
@@ -871,9 +882,11 @@ export function renderToken(
 	now: number,
 ): string | undefined {
 	if (token === "count") return String(snapshot.buckets.length);
-	const [head, field] = token.includes(".")
-		? [token.slice(0, token.indexOf(".")), token.slice(token.indexOf(".") + 1)]
-		: [token, ""];
+	// The field separator is the LAST dot: field names never contain a dot, so a bucket
+	// id that itself contains dots (from a hand-built snapshot) still parses cleanly.
+	const lastDot = token.lastIndexOf(".");
+	const head = lastDot >= 0 ? token.slice(0, lastDot) : token;
+	const field = lastDot >= 0 ? token.slice(lastDot + 1) : "";
 	const bucket = head === "primary" ? primaryBucket(snapshot) : bucketById(snapshot, head);
 	if (!bucket) return undefined;
 	switch (field) {

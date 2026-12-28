@@ -623,13 +623,11 @@ try {
 	);
 
 	// #5 lock acquisition failure never performs an unlocked config write.
-	const lockDir = join(lockAgentDir, "extensions", ".pi-keygate-leases");
-	mkdirSync(lockDir, { recursive: true });
 	const lockConfigFile = join(root, "locked-config.json");
 	const lockSeed = JSON.stringify({ providers: [], notifications: "all" }, null, 2) + "\n";
 	writeFileSync(lockConfigFile, lockSeed, "utf8");
 	process.env.PI_KEYGATE_CONFIG = lockConfigFile;
-	const heldLock = join(lockDir, "config.lock");
+	const heldLock = `${lockConfigFile}.lock`;
 	writeFileSync(heldLock, `${process.pid}\n`, "utf8");
 	const lockedResult = writeBackSettings({ notifications: "quiet" });
 	check(
@@ -657,11 +655,12 @@ try {
 		const seed = JSON.stringify({ providers: [], notifications: "all" }, null, 2) + "\n";
 		writeFileSync(file, seed, "utf8");
 		process.env.PI_KEYGATE_CONFIG = file;
-		writeFileSync(heldLock, payload, { mode: 0o600 });
+		const fileLock = `${file}.lock`;
+		writeFileSync(fileLock, payload, { mode: 0o600 });
 		const old = new Date(Date.now() - 10_000);
-		fs.utimesSync(heldLock, old, old);
+		fs.utimesSync(fileLock, old, old);
 		const result = writeBackSettings({ notifications: "quiet" });
-		const lockAfter = existsSync(heldLock) ? readFileSync(heldLock, "utf8") : "missing";
+		const lockAfter = existsSync(fileLock) ? readFileSync(fileLock, "utf8") : "missing";
 		check(
 			`config ${kind} owner with expired mtime is ${recoverable ? "recovered" : "refused without takeover"}`,
 			recoverable
@@ -669,7 +668,7 @@ try {
 				: "error" in result && /locked/i.test(result.error) && readFileSync(file, "utf8") === seed && lockAfter === payload,
 			JSON.stringify({ result, lockAfter, changed: readFileSync(file, "utf8") !== seed }),
 		);
-		rmSync(heldLock, { force: true });
+		rmSync(fileLock, { force: true });
 	}
 	// Wave 8 #7: a stale observation must never delete a replacement live lock.
 	{
@@ -677,18 +676,19 @@ try {
 		const raceSeed = JSON.stringify({ providers: [], notifications: "all" }, null, 2) + "\n";
 		writeFileSync(raceConfig, raceSeed, "utf8");
 		process.env.PI_KEYGATE_CONFIG = raceConfig;
-		writeFileSync(heldLock, "99999999\n", { mode: 0o600 });
+		const raceLock = `${raceConfig}.lock`;
+		writeFileSync(raceLock, "99999999\n", { mode: 0o600 });
 		const old = new Date(Date.now() - 10_000);
-		fs.utimesSync(heldLock, old, old);
+		fs.utimesSync(raceLock, old, old);
 		const originalStat = fs.statSync;
 		const otherPid = process.ppid;
 		let hooked = false;
 		fs.statSync = (target, ...args) => {
-			if (target === heldLock && !hooked) {
+			if (target === raceLock && !hooked) {
 				hooked = true;
 				const stale = originalStat(target, ...args);
-				fs.rmSync(heldLock, { force: true });
-				fs.writeFileSync(heldLock, `${otherPid}\n`, { mode: 0o600 });
+				fs.rmSync(raceLock, { force: true });
+				fs.writeFileSync(raceLock, `${otherPid}\n`, { mode: 0o600 });
 				return stale;
 			}
 			return originalStat(target, ...args);
@@ -704,10 +704,10 @@ try {
 		check(
 			"config stale-lock takeover preserves a newly acquired replacement lock",
 			hooked && "error" in raced && /locked/i.test(raced.error) && readFileSync(raceConfig, "utf8") === raceSeed &&
-				existsSync(heldLock) && readFileSync(heldLock, "utf8") === `${otherPid}\n` && !existsSync(`${heldLock}.reclaim`),
-			JSON.stringify({ hooked, raced, lock: existsSync(heldLock) ? readFileSync(heldLock, "utf8") : "missing" }),
+				existsSync(raceLock) && readFileSync(raceLock, "utf8") === `${otherPid}\n` && !existsSync(`${raceLock}.reclaim`),
+			JSON.stringify({ hooked, raced, lock: existsSync(raceLock) ? readFileSync(raceLock, "utf8") : "missing" }),
 		);
-		rmSync(heldLock, { force: true });
+		rmSync(raceLock, { force: true });
 	}
 	// #14 atomic writer uses a unique exclusive 0600 temp file and never reuses predictable paths.
 	const tempConfig = join(root, "temp-hardening.json");
@@ -1362,6 +1362,316 @@ try {
 				provider: schema.$defs.provider.properties.useStoredLoginFirst,
 				branches,
 			}),
+		);
+	}
+	// -----------------------------------------------------------------------
+	// Storage review regressions (fix/storage)
+	// -----------------------------------------------------------------------
+	{
+		// H1: a stale same-account refresh must not overwrite a newer credential on disk.
+		const h1bFile = join(root, "h1-stale-refresh.json");
+		const h1Old = { type: "oauth", access: "old-access", refresh: "old-refresh", expires: 100, accountId: "acct-h1" };
+		const h1DiskNewer = { type: "oauth", access: "disk-access-newer", refresh: "disk-refresh-newer", expires: 300, accountId: "acct-h1" };
+		const h1IncomingStale = { type: "oauth", access: "stale-access", refresh: "stale-refresh", expires: 200, accountId: "acct-h1" };
+		writeFileSync(
+			h1bFile,
+			JSON.stringify({ providers: [{ name: "openai", accounts: [{ name: "work", credential: h1DiskNewer }] }] }, null, 2) + "\n",
+			"utf8",
+		);
+		process.env.PI_KEYGATE_CONFIG = h1bFile;
+		const h1Stale = writeBackCredentials(new Map([["openai\u0000work", h1IncomingStale]]), {
+			expected: new Map([["openai\u0000work", h1Old]]),
+		});
+		const h1DiskAfter = JSON.parse(readFileSync(h1bFile, "utf8")).providers[0].accounts[0].credential;
+		check(
+			"H1 storage: a stale same-account refresh cannot overwrite a newer credential on disk",
+			"conflict" in h1Stale && h1Stale.conflict === true && h1DiskAfter.expires === 300 && h1DiskAfter.access === "disk-access-newer" &&
+				!/stale-access|disk-access|stale-refresh|disk-refresh/.test(h1Stale.error),
+			JSON.stringify({ h1Stale, h1DiskAfter }),
+		);
+		const h1StaleNoExpected = writeBackCredentials(new Map([["openai\u0000work", h1IncomingStale]]), { expected: new Map() });
+		check(
+			"H1 storage: the stale check also applies when no expectation was recorded",
+			"conflict" in h1StaleNoExpected && JSON.parse(readFileSync(h1bFile, "utf8")).providers[0].accounts[0].credential.expires === 300,
+			JSON.stringify(h1StaleNoExpected),
+		);
+		const h1NewerIncoming = { ...h1DiskNewer, access: "newer-access", refresh: "newer-refresh", expires: 400 };
+		const h1Newer = writeBackCredentials(new Map([["openai\u0000work", h1NewerIncoming]]), {
+			expected: new Map([["openai\u0000work", h1Old]]),
+		});
+		check(
+			"H1 storage: a newer refresh is still accepted",
+			"updated" in h1Newer && JSON.parse(readFileSync(h1bFile, "utf8")).providers[0].accounts[0].credential.expires === 400,
+			JSON.stringify(h1Newer),
+		);
+
+		// H2: the config lock follows PI_KEYGATE_CONFIG, not the agent profile directory.
+		const h2Agent = join(root, "h2-agent");
+		const h2LegacyLeaseDir = join(h2Agent, "extensions", ".pi-keygate-leases");
+		mkdirSync(h2LegacyLeaseDir, { recursive: true });
+		const h2File = join(root, "h2-lock.json");
+		writeFileSync(h2File, JSON.stringify({ providers: [], notifications: "all" }, null, 2) + "\n", "utf8");
+		process.env.PI_KEYGATE_CONFIG = h2File;
+		process.env.PI_CODING_AGENT_DIR = h2Agent;
+		writeFileSync(join(h2LegacyLeaseDir, "config.lock"), `${process.pid}\n`, "utf8");
+		const h2Write = writeBackSettings({ notifications: "quiet" });
+		check(
+			"H2 storage: a lock in the old agent-dir location does not block a write to its own config",
+			"updated" in h2Write && JSON.parse(readFileSync(h2File, "utf8")).notifications === "quiet" && !existsSync(join(h2LegacyLeaseDir, "config.lock.reclaim")),
+			JSON.stringify(h2Write),
+		);
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+
+		// H6: relative @credential paths resolve from the config directory, not process.cwd().
+		const h6Dir = join(root, "h6-config-dir");
+		const h6Cwd = join(root, "h6-working-dir");
+		mkdirSync(h6Dir, { recursive: true });
+		mkdirSync(h6Cwd, { recursive: true });
+		const h6Secret = "OpaqueFileCredential-6f2a";
+		writeFileSync(join(h6Dir, "creds.json"), JSON.stringify({ type: "oauth", access: h6Secret, refresh: "h6-refresh", expires: 100 }), "utf8");
+		writeFileSync(
+			join(h6Cwd, "creds.json"),
+			JSON.stringify({ type: "oauth", access: "DecoyWorkingDirCredential", refresh: "decoy-refresh", expires: 100 }),
+			"utf8",
+		);
+		const h6File = join(h6Dir, "config.json");
+		writeFileSync(
+			h6File,
+			JSON.stringify({ providers: [{ name: "openai", accounts: [{ name: "work", credential: "@creds.json" }] }] }),
+			"utf8",
+		);
+		process.env.PI_KEYGATE_CONFIG = h6File;
+		const h6PreviousCwd = process.cwd();
+		let h6Loaded;
+		try {
+			process.chdir(h6Cwd);
+			h6Loaded = loadConfig();
+		} finally {
+			process.chdir(h6PreviousCwd);
+		}
+		check(
+			"H6 storage: a relative @credential resolves from the config directory, not process.cwd()",
+			h6Loaded.providers[0]?.accounts?.[0]?.credential?.access === h6Secret,
+			JSON.stringify(h6Loaded.providers[0]?.accounts),
+		);
+
+		// M8: literal `$` in raw/imported keys survives a reload byte-for-byte.
+		const m8File = join(root, "m8-dollar-key.json");
+		process.env.PI_KEYGATE_CONFIG = m8File;
+		const m8PreviousSecret = process.env.KG_M8_SECRET;
+		process.env.KG_M8_SECRET = "EXPANDED-ENV-VALUE";
+		try {
+			const literalKey = "opaque-$KG_M8_SECRET-key$1-9f3a";
+			const m8Bulk = writeBackBulkKeys("pool", [{ name: "dollar", value: literalKey }]);
+			const m8Disk = JSON.parse(readFileSync(m8File, "utf8")).providers[0].keys[0].value;
+			const m8Loaded = loadConfig().providers[0]?.keys?.[0]?.value;
+			const m8UpdatedValue = literalKey + "-2";
+			const m8Update = writeBackPoolEntry("pool", "update", { name: "dollar", value: m8UpdatedValue });
+			const m8LoadedUpdated = loadConfig().providers[0]?.keys?.[0]?.value;
+			const m8AddedValue = "another-opaque$token-4b7c";
+			const m8Add = writeBackPoolEntry("pool", "add", { name: "second", value: m8AddedValue });
+			const m8LoadedAdded = loadConfig().providers[0]?.keys?.find((entry) => entry.name === "second")?.value;
+			check(
+				"M8 storage: imported raw keys escape '$' on disk and round-trip exactly through loadConfig",
+				"updated" in m8Bulk && m8Bulk.updated === 1 &&
+					m8Disk === "opaque-$$KG_M8_SECRET-key$$1-9f3a" &&
+					m8Loaded === literalKey &&
+					"updated" in m8Update && m8Update.updated === 1 && m8LoadedUpdated === m8UpdatedValue &&
+					"updated" in m8Add && m8Add.updated === 1 && m8LoadedAdded === m8AddedValue,
+				JSON.stringify({ m8Bulk, m8Disk, m8Loaded, m8Update, m8LoadedUpdated, m8Add, m8LoadedAdded }),
+			);
+		} finally {
+			if (m8PreviousSecret === undefined) delete process.env.KG_M8_SECRET;
+			else process.env.KG_M8_SECRET = m8PreviousSecret;
+		}
+
+		// M9: malformed nested config values never leak secret text into warnings.
+		const m9Secret = "OpaqueNestedSecret-4c1d";
+		const m9File = join(root, "m9-warning-secret.json");
+		writeFileSync(
+			m9File,
+			JSON.stringify({
+				notifications: { token: m9Secret },
+				providers: [
+					{
+						name: "p",
+						keys: [{ name: "k", value: "opaque-key-aaaa" }],
+						strategy: { Authorization: m9Secret },
+						quota: {
+							from: [{ token: m9Secret }],
+							endpoint: {
+								url: "https://usage.example/v1",
+								method: "POST",
+								onerror: { maxRetries: 1, retryUsing: [{ header: m9Secret }] },
+							},
+							quotas: [{ id: "w", usedPct: "pct" }],
+						},
+					},
+				],
+			}),
+			"utf8",
+		);
+		process.env.PI_KEYGATE_CONFIG = m9File;
+		const m9Loaded = loadConfig();
+		check(
+			"M9 storage: malformed nested secret values never reach configuration warnings",
+			(m9Loaded.warnings ?? []).length > 0 && !JSON.stringify(m9Loaded.warnings ?? []).includes(m9Secret),
+			JSON.stringify(m9Loaded.warnings),
+		);
+
+		// L2: write-back only touches the canonical first provider block.
+		const l2File = join(root, "l2-duplicate-provider.json");
+		const l2Old = { type: "oauth", access: "old-access", refresh: "old-refresh", expires: 100, accountId: "acct-l2" };
+		const l2New = { ...l2Old, access: "new-access", refresh: "new-refresh", expires: 200 };
+		writeFileSync(
+			l2File,
+			JSON.stringify(
+				{
+					providers: [
+						{ name: "openai", accounts: [{ name: "work", credential: l2Old }] },
+						{ name: "openai", accounts: [{ name: "work", credential: l2Old }] },
+					],
+				},
+				null,
+				2,
+			),
+			"utf8",
+		);
+		process.env.PI_KEYGATE_CONFIG = l2File;
+		const l2Result = writeBackCredentials(new Map([["openai\u0000work", l2New]]), {
+			expected: new Map([["openai\u0000work", l2Old]]),
+		});
+		const l2Disk = JSON.parse(readFileSync(l2File, "utf8"));
+		check(
+			"L2 storage: credential write-back updates only the canonical first provider block",
+			"updated" in l2Result && l2Result.updated === 1 &&
+				l2Disk.providers[0].accounts[0].credential.access === "new-access" &&
+				l2Disk.providers[1].accounts[0].credential.access === "old-access",
+			JSON.stringify({ l2Result, l2Disk }),
+		);
+
+		// L4: valid legacy booleans are silent; invalid non-booleans warn.
+		const l4File = join(root, "l4-rotate-warning.json");
+		writeFileSync(
+			l4File,
+			JSON.stringify({ providers: [{ name: "ok", keys: [{ name: "k", value: "opaque-key-bbbb" }], rotateOnQuota: false }] }),
+			"utf8",
+		);
+		process.env.PI_KEYGATE_CONFIG = l4File;
+		const l4Valid = loadConfig();
+		check(
+			"L4 storage: a valid boolean rotateOnQuota emits no invalid-type warning",
+			l4Valid.providers[0]?.triggers?.quota === false && !(l4Valid.warnings ?? []).some((warning) => /must be true or false/.test(warning)),
+			JSON.stringify(l4Valid.warnings),
+		);
+		writeFileSync(
+			l4File,
+			JSON.stringify({ providers: [{ name: "bad", keys: [{ name: "k", value: "opaque-key-bbbb" }], rotateOnQuota: "yes" }] }),
+			"utf8",
+		);
+		const l4Invalid = loadConfig();
+		check(
+			"L4 storage: a non-boolean rotateOnQuota warns and is ignored",
+			(l4Invalid.warnings ?? []).some((warning) => /rotateOnQuota.*must be true or false/.test(warning)) &&
+				l4Invalid.providers[0]?.triggers?.quota === undefined,
+			JSON.stringify(l4Invalid.warnings),
+		);
+
+		// L5: runtime rejects empty key names, empty refresh tokens and fractional expiry;
+		// schema requires endpoint/headers whenever the matching source is selected.
+		const l5File = join(root, "l5-schema-runtime.json");
+		writeFileSync(
+			l5File,
+			JSON.stringify({
+				providers: [
+					{
+						name: "keyspool",
+						keys: [
+							{ name: "", value: "opaque-key-cccc" },
+							{ name: "good", value: "opaque-key-dddd" },
+						],
+					},
+					{
+						name: "oauthpool",
+						accounts: [
+							{ name: "empty-refresh", credential: { type: "oauth", access: "a", refresh: "", expires: 1 } },
+							{ name: "fractional", credential: { type: "oauth", access: "a", refresh: "r", expires: 1.5 } },
+							{ name: "good", credential: { type: "oauth", access: "a", refresh: "r", expires: 1 } },
+						],
+					},
+				],
+			}),
+			"utf8",
+		);
+		process.env.PI_KEYGATE_CONFIG = l5File;
+		const l5Loaded = loadConfig();
+		const l5Keys = l5Loaded.providers.find((pool) => pool.name === "keyspool")?.keys ?? [];
+		const l5Accounts = l5Loaded.providers.find((pool) => pool.name === "oauthpool")?.accounts ?? [];
+		check(
+			"L5 storage: runtime rejects empty key names, empty refresh tokens and fractional expiry",
+			l5Keys.length === 1 && l5Keys[0].name === "good" && l5Accounts.length === 1 && l5Accounts[0].name === "good",
+			JSON.stringify({ l5Keys, l5Accounts }),
+		);
+		const l5Schema = JSON.parse(readFileSync(new URL("../schema.json", import.meta.url), "utf8"));
+		const l5QuotaSchema = l5Schema.$defs.quotaConfig;
+		const l5Rules = l5QuotaSchema.allOf ?? [];
+		const l5EndpointRule = l5Rules.find((rule) => rule?.then?.required?.includes("endpoint"));
+		const l5HeadersRule = l5Rules.find((rule) => rule?.then?.required?.includes("headers"));
+		check(
+			"L5 storage: schema requires endpoint/headers when the corresponding quota source is selected",
+			Boolean(
+				l5EndpointRule &&
+					l5HeadersRule &&
+					JSON.stringify(l5EndpointRule.if).includes('"endpoint"') &&
+					JSON.stringify(l5HeadersRule.if).includes('"headers"'),
+			),
+			JSON.stringify(l5QuotaSchema.allOf),
+		);
+
+		// L6: dotted bucket ids are rejected instead of becoming silently unaddressable.
+		const l6File = join(root, "l6-dotted-bucket.json");
+		writeFileSync(
+			l6File,
+			JSON.stringify({
+				providers: [
+					{
+						name: "p",
+						keys: [{ name: "k", value: "opaque-key-eeee" }],
+						quota: {
+							from: "headers",
+							headers: { used_pct: "x-used-pct" },
+							quotas: [
+								{ id: "a.b", primary: true, usedPct: "used_pct" },
+								{ id: "good", usedPct: "used_pct" },
+							],
+						},
+					},
+				],
+			}),
+			"utf8",
+		);
+		process.env.PI_KEYGATE_CONFIG = l6File;
+		const l6Loaded = loadConfig();
+		const l6Quotas = l6Loaded.providers[0]?.quota?.quotas ?? [];
+		check(
+			"L6 storage: a dotted bucket id is rejected with a warning",
+			l6Quotas.length === 1 && l6Quotas[0].id === "good" && !l6Quotas.some((bucket) => bucket.primary) &&
+				(l6Loaded.warnings ?? []).some((warning) => /contains a dot/.test(warning)),
+			JSON.stringify({ l6Quotas, warnings: l6Loaded.warnings }),
+		);
+
+		// L7: labeled bulk import allocates names in linear time.
+		const l7Count = 10_000;
+		const l7Lines = Array.from({ length: l7Count }, (_, index) => `label=opaque-bulk-${String(index).padStart(6, "0")}`).join("\n");
+		const l7Started = Date.now();
+		const l7Parsed = parseBulkKeys(l7Lines, []);
+		const l7Elapsed = Date.now() - l7Started;
+		check(
+			"L7 storage: labeled bulk import allocates unique names linearly (no quadratic name-set rebuild)",
+			l7Parsed.added.length === l7Count &&
+				new Set(l7Parsed.added.map((entry) => entry.name)).size === l7Count &&
+				l7Elapsed < 1000,
+			`${l7Elapsed}ms for ${l7Parsed.added.length}`,
 		);
 	}
 } finally {

@@ -258,6 +258,36 @@
         "status": { "type": "string" },
         "footer": { "type": "boolean", "default": false }
       },
+      "allOf": [
+        {
+          "if": {
+            "anyOf": [
+              { "required": ["from"], "properties": { "from": { "const": "endpoint" } } },
+              {
+                "required": ["from"],
+                "properties": {
+                  "from": { "type": "array", "contains": { "const": "endpoint" } }
+                }
+              }
+            ]
+          },
+          "then": { "required": ["endpoint"] }
+        },
+        {
+          "if": {
+            "anyOf": [
+              { "required": ["from"], "properties": { "from": { "const": "headers" } } },
+              {
+                "required": ["from"],
+                "properties": {
+                  "from": { "type": "array", "contains": { "const": "headers" } }
+                }
+              }
+            ]
+          },
+          "then": { "required": ["headers"] }
+        }
+      ],
       "required": ["from", "quotas"],
       "additionalProperties": false
     },
@@ -295,7 +325,7 @@
     "quotaBucketConfig": {
       "type": "object",
       "properties": {
-        "id": { "type": "string", "minLength": 1 },
+        "id": { "type": "string", "minLength": 1, "pattern": "^[^.]+$" },
         "primary": { "type": "boolean", "default": false },
         "kind": { "type": "string", "enum": ["window", "balance", "count"], "default": "window" },
         "unit": { "type": "string", "enum": ["percent", "ratio", "requests", "tokens", "usd", "credits", "count"] },

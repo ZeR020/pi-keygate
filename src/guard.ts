@@ -13,25 +13,43 @@ const INCOMPLETE_GUARD_GRACE_MS = 5_000;
 export type ReclaimGuardOwnership = { file: string; payload: string; dev: number; ino: number };
 type FileSnapshot = { stat: fs.Stats; payload: string };
 
-function snapshotFile(file: string): FileSnapshot | undefined {
-	try {
-		return { stat: fs.statSync(file), payload: fs.readFileSync(file, "utf-8") };
-	} catch {
-		return undefined;
-	}
-}
-
 function sameSnapshot(a: FileSnapshot, b: FileSnapshot): boolean {
 	return a.stat.dev === b.stat.dev && a.stat.ino === b.stat.ino && a.stat.size === b.stat.size &&
 		a.stat.mtimeMs === b.stat.mtimeMs && a.payload === b.payload;
 }
 
-/** undefined = missing; null = changed while observed, so fail closed. */
+type SnapshotRead =
+	| { status: "present"; snapshot: FileSnapshot }
+	| { status: "missing" }
+	| { status: "error" };
+
+function errnoCode(error: unknown): string | undefined {
+	return (error as NodeJS.ErrnoException | undefined)?.code;
+}
+
+/** Distinguish a missing file (ENOENT) from an unreadable one (EIO/EACCES): only missing is safe to ignore. */
+function readSnapshot(file: string): SnapshotRead {
+	let stat: fs.Stats;
+	try {
+		stat = fs.statSync(file);
+	} catch (error) {
+		return errnoCode(error) === "ENOENT" ? { status: "missing" } : { status: "error" };
+	}
+	try {
+		return { status: "present", snapshot: { stat, payload: fs.readFileSync(file, "utf-8") } };
+	} catch (error) {
+		return errnoCode(error) === "ENOENT" ? { status: "missing" } : { status: "error" };
+	}
+}
+
+/** undefined = missing; null = changed while observed or unreadable, so fail closed. */
 function stableSnapshot(file: string): FileSnapshot | null | undefined {
-	const first = snapshotFile(file);
-	if (!first) return undefined;
-	const second = snapshotFile(file);
-	return second && sameSnapshot(first, second) ? first : null;
+	const first = readSnapshot(file);
+	if (first.status === "missing") return undefined;
+	if (first.status === "error") return null;
+	const second = readSnapshot(file);
+	if (second.status !== "present" || !sameSnapshot(first.snapshot, second.snapshot)) return null;
+	return first.snapshot;
 }
 
 function ownerPid(payload: string): number | undefined {
@@ -48,7 +66,8 @@ function pidAlive(pid: number): boolean {
 		process.kill(pid, 0);
 		return true;
 	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "EPERM";
+		// Only ESRCH proves the process is gone; any other error (EPERM, EIO, ...) fails closed as alive.
+		return errnoCode(error) !== "ESRCH";
 	}
 }
 
@@ -121,8 +140,10 @@ export function releaseReclaimGuard(file: string, ownership: ReclaimGuardOwnersh
 	const base = `${path.resolve(file)}.reclaim`;
 	if (path.dirname(ownership.file) !== path.dirname(base) ||
 		!path.basename(ownership.file).startsWith(`${path.basename(base)}.`)) return;
-	const current = snapshotFile(ownership.file);
-	if (!current || current.payload !== ownership.payload || current.stat.dev !== ownership.dev || current.stat.ino !== ownership.ino) {
+	const current = readSnapshot(ownership.file);
+	if (current.status !== "present") return;
+	const snapshot = current.snapshot;
+	if (snapshot.payload !== ownership.payload || snapshot.stat.dev !== ownership.dev || snapshot.stat.ino !== ownership.ino) {
 		return;
 	}
 	try {
@@ -139,8 +160,10 @@ export function releaseReclaimGuard(file: string, ownership: ReclaimGuardOwnersh
  * reclaim guard could be taken: a file nobody else owns cannot be stranded by removing it.
  */
 export function removeOwnedFile(file: string, ownership: { payload: string; dev: number; ino: number }): boolean {
-	const current = snapshotFile(file);
-	if (!current || current.payload !== ownership.payload || current.stat.dev !== ownership.dev || current.stat.ino !== ownership.ino) {
+	const current = readSnapshot(file);
+	if (current.status !== "present") return false;
+	const snapshot = current.snapshot;
+	if (snapshot.payload !== ownership.payload || snapshot.stat.dev !== ownership.dev || snapshot.stat.ino !== ownership.ino) {
 		return false;
 	}
 	try {
