@@ -5,6 +5,46 @@ Notable changes to **pi-keygate**.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] — 2026-12-28
+
+### Added
+
+- **Use `auth.json` first (`useStoredLoginFirst`, default on):** for API-key pools, uses pi's stored
+  `auth.json` key before rotating into the pool, benching it persistently on credit exhaustion by
+  fingerprint without copying the secret into `pi-keygate.json`.
+- **Clear active-source labels:** `Pools` rows, provider details, `/keygate status`, and rotation
+  notifications clearly distinguish `auth.json` from `pool: <name>`.
+- **`Show full keys` toggle (`showFullKeys`, default off):** reveals full API keys only inside the
+  local `/keygate` TUI and `/keygate status`; notifications, traces, errors, and typing inputs stay
+  masked.
+- **Inline rounded dialogs in `/keygate`:** import mode selection, bulk paste, `.txt` file path,
+  single-key entry, and removal confirmation now stay inside the same rounded shell.
+- **Provider-scoped `/keygate quota <provider> --all`:** probes only the requested pool.
+
+### Changed
+
+- Matching description columns across both **Global settings** and **Per-provider settings** cards,
+  with clearer hints and adaptive vertical spacing.
+- Fixed bullet mask while typing API keys (no rolling last-4 reveal across keystrokes).
+- Config write locks now sit beside `PI_KEYGATE_CONFIG`; relative `@file` OAuth credential paths
+  resolve relative to the config directory.
+- Quote-aware CLI argument parsing and completions for entry names containing spaces.
+
+### Fixed
+
+- Exhausting `auth.json` when `key-1` was previously active (`currentIndex === 0`) now switches to
+  `key-1` instead of reporting the pool exhausted.
+- Empty `keys: []` pools now track and bench `auth.json` when exhausted.
+- Overlapping requests fail conservatively instead of charging a failure to a newer credential.
+- Hardened OAuth identity matching, drift attribution, reload reconciliation, shutdown capture for
+  rotated opaque refresh tokens, and foreign runtime overlay preservation.
+- Closed credential-disclosure paths in invalid quota `authFrom`, static secret headers, cleanup
+  trace logs, malformed config warnings, POST body env values, and cached quota origins.
+- Fixed stale lock/lease/cache races, prototype-safe state validation, retired quota probes across
+  retry sleeps and reload, `wait` cooldown handling, mixed-case `Global` pool trigger collisions,
+  and `auth.json` quota-row error attribution.
+- `schema.json` now disallows `endpoint.body` on `GET` requests or without `method: "POST"`.
+
 ## [0.1.0] — 2026-12-27
 
 Initial release of `pi-keygate`.
