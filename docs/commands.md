@@ -70,6 +70,10 @@ The completion menu fills subcommands, configured pool names, entry names (for `
 `remove`, `enable`), trigger names/values, notification levels, strategies valid for the pool, and
 `--all` for `quota`/`enable`. Suggestions stop once the command is complete.
 
+A name or path that contains spaces is one word when it is quoted (`"work west"`); completions
+insert such names quoted. Unquoted extra words are refused with a usage warning — they are never
+truncated, so `/keygate add <provider> work west` can never land on an entry called `work`.
+
 ### `account`
 
 Switches a pool to a specific credential for either pool kind. Accepts exact name, unique
