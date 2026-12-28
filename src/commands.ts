@@ -34,7 +34,7 @@ import type {
 	ProviderConfig,
 	TriggerPolicy,
 } from "./types.ts";
-import { STORED_LOGIN_LABEL, STORED_LOGIN_NAME, STORED_LOGIN_SHORT } from "./types.ts";
+import { STORED_LOGIN_ALIASES, STORED_LOGIN_LABEL, STORED_LOGIN_NAME, STORED_LOGIN_SHORT } from "./types.ts";
 import { promptMaskedKey } from "./tui.ts";
 
 // ---------------------------------------------------------------------------
@@ -439,7 +439,8 @@ export function commandCompletions(
 		if (done.length === 1) {
 			const candidates = [
 				{ name: "global", description: "global trigger defaults" },
-				...pools.map((pool) => ({
+				// A pool literally named `global` cannot be addressed: the name selects the global defaults.
+				...pools.filter((pool) => pool.name !== "global").map((pool) => ({
 					name: pool.name,
 					description: pool.kind === "oauth" ? "oauth pool" : "keys pool",
 				})),
@@ -655,7 +656,13 @@ function authSource(ctx: ExtensionContext, providerId: string): string {
 	}
 }
 
-type PoolEntryInput = { name: string; value?: string; credential?: OAuthCredential };
+type PoolEntryInput = {
+	name: string;
+	value?: string;
+	credential?: OAuthCredential;
+	/** The credential this call planned against; an account update verifies it under the write lock. */
+	expected?: OAuthCredential | undefined;
+};
 
 interface CommitOutcome {
 	ok: boolean;
@@ -670,8 +677,9 @@ async function commitPoolEntry(
 	poolName: string,
 	action: "add" | "update",
 	entry: PoolEntryInput,
+	opts?: { identityPath?: string | undefined },
 ): Promise<CommitOutcome> {
-	const result = writeBackPoolEntry(poolName, action, entry);
+	const result = writeBackPoolEntry(poolName, action, entry, opts);
 	if ("error" in result) return { ok: false, error: result.error };
 	if (result.updated > 0) await controller.reloadAll(ctx);
 	return { ok: true, updated: result.updated };
@@ -734,16 +742,17 @@ async function handleStatus(
 	const now = Date.now();
 	for (const [provider, rt] of runtimes) {
 		if (providerId && provider !== providerId) continue;
-		const current =
-			rt.installed?.name === STORED_LOGIN_NAME ? undefined : rt.currentIndex >= 0 ? rt.keys[rt.currentIndex] : undefined;
+		// `installed` is the credential in effect; `currentIndex` is only the last selection
+		// (a rotation anchor), and must never read as active on its own.
+		const current = rt.keys.find((key) => key.name === rt.installed?.name);
 		const source = authSource(ctx, provider);
 		const login = rt.storedLogin;
 		const onLogin = login !== undefined && rt.installed?.name === STORED_LOGIN_NAME;
-		const installed = rt.kind === "oauth" ? rt.installed !== undefined : source === "runtime";
+		const installed = rt.installed !== undefined;
 		// For a keys pool the source line says in words where the key in use comes from.
 		const sourceLabel =
 			rt.kind === "keys" ? (onLogin ? STORED_LOGIN_LABEL : installed ? "pool (pi-keygate.json)" : source) : source;
-		const activeName = onLogin ? STORED_LOGIN_SHORT : (rt.installed?.name ?? current?.name);
+		const activeName = onLogin ? STORED_LOGIN_SHORT : current?.name;
 		const strategySuffix = rt.strategy !== "failover" ? `, strategy: ${rt.strategy}` : "";
 		const pinnedSuffix = rt.pinned ? ", pinned" : "";
 		lines.push("");
@@ -799,7 +808,7 @@ async function handleStatus(
 				`    ${marker} ${key.name}${identity}  uses=${key.uses} fails=${key.failures} ${status}${available}${lease}`,
 			);
 		}
-		const reading = onLogin ? login?.quota : rt.keys[rt.currentIndex]?.quota;
+		const reading = onLogin ? login?.quota : current?.quota;
 		if (reading) {
 			const primary = primaryBucket(reading);
 			const usage =
@@ -847,7 +856,8 @@ async function handleAccount(
 		return;
 	}
 	if (!label) {
-		const active = rt.currentIndex >= 0 ? rt.keys[rt.currentIndex]?.name : undefined;
+		// The credential in effect, not the last selection.
+		const active = rt.installed?.name === STORED_LOGIN_NAME ? STORED_LOGIN_SHORT : rt.installed?.name;
 		notify(
 			ctx,
 			`${found.providerId} (${rt.kind}) — active: ${active ?? "(none)"}\n` +
@@ -1036,10 +1046,17 @@ async function handleOAuthAdd(
 				}
 			}
 		}
-		const updated = await commitPoolEntry(ctx, controller, poolName, "update", {
-			name: target.name,
-			credential,
-		});
+		const updated = await commitPoolEntry(
+			ctx,
+			controller,
+			poolName,
+			"update",
+			// The guard proves this write still targets the credential the plan was made against:
+			// disk holding `expected` is this write, and anything else must be the same account
+			// (read through this pool's `identityPath`).
+			{ name: target.name, credential, expected: target.credential },
+			{ identityPath },
+		);
 		if (!updated.ok) {
 			notify(ctx, `could not update ${configPath()} — ${updated.error}.`, "warning");
 			return;
@@ -1067,10 +1084,14 @@ async function handleOAuthAdd(
 				return;
 			}
 		}
-		const added = await commitPoolEntry(ctx, controller, poolName, "add", {
-			name: generated.name,
-			credential,
-		});
+		const added = await commitPoolEntry(
+			ctx,
+			controller,
+			poolName,
+			"add",
+			{ name: generated.name, credential },
+			{ identityPath },
+		);
 		if (!added.ok) {
 			notify(ctx, `could not update ${configPath()} — ${added.error}.`, "warning");
 			return;
@@ -1224,6 +1245,25 @@ async function handleEnable(
 	}
 	const labelArg = parsed.args[1];
 	const name = labelArg === "--all" ? undefined : labelArg;
+	if (name !== undefined && STORED_LOGIN_ALIASES.includes(name)) {
+		// The controller reads these names as pi's /login key. When the pool really holds an
+		// entry with that name, re-enabling by name would hit the wrong credential.
+		const found = controller.findPool(ctx, wanted);
+		const entries = found
+			? found.pool.kind === "oauth"
+				? (found.pool.accounts ?? [])
+				: (found.pool.keys ?? [])
+			: [];
+		if (entries.some((entry) => entry.name === name)) {
+			notify(
+				ctx,
+				`"${name}" is also a pool key in ${found?.pool.name}: that name reaches pi's /login key, so nothing was re-enabled. ` +
+					`Use /keygate enable ${wanted} --all (every exhausted entry, this one included) or rename the pool key.`,
+				"warning",
+			);
+			return;
+		}
+	}
 	const result = await controller.enableExhausted(ctx, wanted, name);
 	if (!result.ok) {
 		notify(ctx, `could not re-enable entries in ${wanted}: ${result.error ?? "unknown error"}.`, "warning");
@@ -1250,6 +1290,15 @@ async function handleTriggers(
 	const config = controller.getConfig();
 	const globalTriggers: TriggerPolicy = config?.triggers ?? DEFAULT_TRIGGERS;
 	const first = args[0];
+	if (first?.toLowerCase() === "global" && config?.providers.some((pool) => pool.name === "global")) {
+		// The name addresses the global defaults; a pool carrying it can never be reached here,
+		// so say what this command did and did not change.
+		notify(
+			ctx,
+			'a pool named "global" exists: this command edits the global defaults, never that pool — its own overrides can only be set in pi-keygate.json.',
+			"warning",
+		);
+	}
 	if (!first) {
 		const lines = [
 			`global: ${TRIGGER_KEYS.map((key) => `${key}=${onOff(globalTriggers[key])}`).join(" ")}`,
@@ -1391,9 +1440,12 @@ async function handleRemove(
 		);
 		return;
 	}
+	const isLast = entries.length === 1;
 	const confirmed = await ctx.ui.confirm(
 		`Remove ${matched.entry.name} from ${found.pool.name}?`,
-		"The credential is deleted from keygate.json. keygate keeps managing this provider, so pi keeps using the pool's credential for it.",
+		isLast
+			? "The credential is deleted from pi-keygate.json. This is the pool's last entry — after removal keygate has nothing to install for this provider, so pi uses its own credential again."
+			: "The credential is deleted from pi-keygate.json. keygate keeps managing this provider, so pi keeps using the pool's credential for it.",
 	);
 	if (!confirmed) {
 		notify(ctx, "nothing removed.", "info");
@@ -1404,7 +1456,11 @@ async function handleRemove(
 		notify(ctx, `could not remove ${matched.entry.name}: ${result.error ?? "unknown error"}.`, "warning");
 		return;
 	}
-	notify(ctx, `removed ${result.name ?? matched.entry.name} from ${found.pool.name}.`, "info");
+	notify(
+		ctx,
+		`removed ${result.name ?? matched.entry.name} from ${found.pool.name}.${isLast ? " The pool is empty now — pi uses its own credential for this provider." : ""}`,
+		"info",
+	);
 }
 
 async function handleStrategy(
@@ -1582,17 +1638,34 @@ async function handleQuota(
 			`  ${rt.providerId} (${rt.kind})` +
 				(rt.quotaError ? ` — last probe failed: ${sanitizeErrorText(rt.quotaError)}` : ""),
 		);
-		const rows: QuotaRow[] = rt.keys.map((key, index) => ({
-			name: key.name,
-			active: index === rt.currentIndex,
-			snapshot: key.quota,
-			error: (() => {
-				const raw =
-					controller.quotaErrorFor?.(rt.providerId, key.name) ??
-					(key.quota === undefined ? rt.quotaError : undefined);
-				return raw === undefined ? undefined : sanitizeErrorText(raw);
-			})(),
-		}));
+		const login = rt.storedLogin;
+		const onLogin = login !== undefined && rt.installed?.name === STORED_LOGIN_NAME;
+		const rows: QuotaRow[] = [
+			// pi's own /login key is not a pool entry, but while it is in effect its reading is
+			// the one that counts, so it is listed and marked.
+			...(onLogin
+				? [
+						{
+							name: STORED_LOGIN_LABEL,
+							active: true,
+							snapshot: login?.quota,
+							error: login?.quota === undefined && rt.quotaError !== undefined ? sanitizeErrorText(rt.quotaError) : undefined,
+						},
+					]
+				: []),
+			// `installed` is the credential in effect; `currentIndex` is only the last selection.
+			...rt.keys.map((key) => ({
+				name: key.name,
+				active: rt.installed?.name === key.name,
+				snapshot: key.quota,
+				error: (() => {
+					const raw =
+						controller.quotaErrorFor?.(rt.providerId, key.name) ??
+						(key.quota === undefined ? rt.quotaError : undefined);
+					return raw === undefined ? undefined : sanitizeErrorText(raw);
+				})(),
+			})),
+		];
 		if (rows.some((row) => row.snapshot === undefined)) missing = true;
 		// Rank only when at least two rows carry a rankable reading; otherwise keep
 		// the pool's config order (see compareQuotaUrgency/isRankableBucket).
