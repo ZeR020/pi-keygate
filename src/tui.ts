@@ -506,6 +506,11 @@ export interface TriggerRow {
 }
 
 export function triggerRows(snapshot: TuiSnapshot, view: TuiViewState): TriggerRow[] {
+	return triggerRowsFor(snapshot, providerPools(snapshot)[view.triggersProvider]);
+}
+
+/** The same rows for one named pool (or none): what a queued action re-reads its row from. */
+function triggerRowsFor(snapshot: TuiSnapshot, pool: ProviderConfig | undefined): TriggerRow[] {
 	const globals = snapshot.config.triggers;
 	const rows: TriggerRow[] = TRIGGER_KEYS.map((key) => ({
 		scope: "global",
@@ -516,7 +521,6 @@ export function triggerRows(snapshot: TuiSnapshot, view: TuiViewState): TriggerR
 		override: undefined,
 		effective: globals[key] === true,
 	}));
-	const pool = providerPools(snapshot)[view.triggersProvider];
 	if (!pool) return rows;
 	for (const key of TRIGGER_KEYS) {
 		const override = pool.triggers?.[key];
@@ -577,6 +581,11 @@ export function strategyOptions(pool?: { kind?: PoolKind; quota?: unknown }): Ro
 }
 
 export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): SettingsRow[] {
+	return settingsRowsFor(snapshot, providerPools(snapshot)[view.settingsProvider]);
+}
+
+/** The same rows for one named pool (or none): what a queued action re-reads its row from. */
+function settingsRowsFor(snapshot: TuiSnapshot, pool: ProviderConfig | undefined): SettingsRow[] {
 	const config = snapshot.config;
 	// Shown exactly, never rounded: an editor that shows `2 s` for 1500 ms misreports the config.
 	const seconds = (ms: number) => `${ms / 1000} s`;
@@ -650,7 +659,6 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 		action: { type: "toggle-global-show-full-keys" },
 	});
 
-	const pool = providerPools(snapshot)[view.settingsProvider];
 	if (!pool) return rows;
 
 	const strategy = pool.strategy ?? "failover";
@@ -3625,8 +3633,22 @@ export class KeyGateTuiComponent implements Component {
 		}
 	}
 
-	private async applyTrigger(row: TriggerRow): Promise<void> {
+	private async applyTrigger(pressed: TriggerRow): Promise<void> {
 		const controller = this.session.controller;
+		// The row was read when the key was pressed. Actions are queued, and the one before
+		// this one has already saved and refreshed by now, so the row is read again here: two
+		// quick Enters are two toggles, not the same toggle twice. It is looked up by what it
+		// names — not by the selection — so moving between the presses changes nothing.
+		const snapshot = this.session.snapshot;
+		const pool =
+			pressed.scope === "provider"
+				? providerPools(snapshot).find((candidate) => candidate.name === pressed.provider)
+				: undefined;
+		const row = triggerRowsFor(snapshot, pool).find(
+			(candidate) => candidate.scope === pressed.scope && candidate.key === pressed.key,
+		);
+		// The pool this was pressed on is gone.
+		if (!row) return;
 		const global = row.scope === "global";
 		// The name `global` in any case selects the global defaults (the CLI dispatcher lowercases
 		// the operand), so a pool that happens to carry that name cannot be addressed: only the
@@ -3720,9 +3742,21 @@ export class KeyGateTuiComponent implements Component {
 		if (ch !== undefined && /^[0-9]$/.test(ch)) editing.buffer += ch;
 	}
 
-	private async applySetting(row: SettingsRow, providerName: string | undefined): Promise<void> {
+	private async applySetting(pressed: SettingsRow, providerName: string | undefined): Promise<void> {
 		const controller = this.session.controller;
-		const config = this.session.snapshot.config;
+		// The row was read when the key was pressed. Actions are queued, and the one before
+		// this one has already saved and refreshed by now, so the row is read again here: two
+		// quick Enters are two toggles, not the same toggle twice. It is looked up by what it
+		// names — not by the selection — so moving between the presses changes nothing.
+		const snapshot = this.session.snapshot;
+		const pool =
+			providerName === undefined ? undefined : providerPools(snapshot).find((candidate) => candidate.name === providerName);
+		const row = settingsRowsFor(snapshot, pool).find(
+			(candidate) => candidate.section === pressed.section && candidate.id === pressed.id,
+		);
+		// The pool, or the row itself, is gone.
+		if (!row) return;
+		const config = snapshot.config;
 		const fail = (error: string | undefined, fallback: string) => this.setStatus("error", error ?? fallback);
 		const saved = (text: string) => this.setStatus("success", text);
 
@@ -3755,7 +3789,6 @@ export class KeyGateTuiComponent implements Component {
 			}
 			case "cycle-provider-leases": {
 				if (!providerName) return;
-				const pool = providerPools(this.session.snapshot).find((candidate) => candidate.name === providerName);
 				const next = cycleTriggerOverride(pool?.leases);
 				if (next === undefined) {
 					if (await this.clearProviderLeaseOverride(providerName)) saved(`${providerName} leases → Inherit.`);
@@ -3793,7 +3826,6 @@ export class KeyGateTuiComponent implements Component {
 			}
 			case "cycle-provider-login-first": {
 				if (!providerName) return;
-				const pool = providerPools(this.session.snapshot).find((candidate) => candidate.name === providerName);
 				const next = cycleTriggerOverride(pool?.useStoredLoginFirst);
 				const result = await controller.setProviderSetting(this.ctx, providerName, { useStoredLoginFirst: next });
 				if (!result.ok) fail(result.error, "Could not save the setting.");
@@ -3805,6 +3837,11 @@ export class KeyGateTuiComponent implements Component {
 				const result = await controller.setGlobalSetting(this.ctx, { showFullKeys: next });
 				if (!result.ok) fail(result.error, "Could not save the setting.");
 				else saved(`Show full keys → ${next ? "ON" : "OFF"}.`);
+				return;
+			}
+			case "none": {
+				// It was actionable when the key was pressed; an earlier queued action changed that.
+				this.setStatus("info", row.action.reason);
 				return;
 			}
 			default:

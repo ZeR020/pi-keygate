@@ -32,10 +32,9 @@
 //
 //   One caveat: `config.ts` is the only module here that pulls pi's SDK in, so a
 //   broken or version-skewed install of `@earendil-works/pi-coding-agent` makes
-//   the IMPORT fail before any assertion can run. That case is reported as a
-//   SKIPPED section — loudly, and only for module-resolution errors — because a
-//   green summary over 60 phantom failures would be worse than an honest skip.
-//
+//   the IMPORT fail before any assertion can run. Every section that then cannot
+//   run is named as SKIPPED, the summary says the run is INCOMPLETE, and the run
+//   exits non-zero (2): a suite that could not run most of itself is not green.
 // Run: node test/unit-quota.mjs
 // =============================================================================
 
@@ -75,11 +74,12 @@ const { compareQuotaUrgency, pickNextKey, pickStrategyNext } = await import("../
 // config.ts is the only module this file needs that pulls pi's SDK in, and this
 // is a plain `node` process. If THAT import fails for an environment reason — a
 // version-skewed install of @earendil-works/pi-coding-agent whose dist imports a
-// name the hoisted @earendil-works/pi-codemode does not ship — the parser cases
-// below have nothing to run against, so they are skipped with a line that says
-// why, rather than reported as dozens of phantom failures. Any OTHER import
-// failure is a real regression (a syntax error in config.ts, a bad import path)
-// and is allowed to fail this run, so the guard cannot hide one.
+// name the hoisted @earendil-works/pi-codemode does not ship, or a package that is
+// not installed at all — the sections below that need it have nothing to run
+// against, so each one is skipped with a line that says why, rather than reported
+// as dozens of phantom failures. Any OTHER import failure is a real regression (a
+// syntax error in config.ts, an import path inside the repo that does not resolve)
+// and fails this run, so the guard cannot hide one.
 let normalizeQuota;
 let normalizeStrategy;
 let configImportError;
@@ -87,11 +87,19 @@ try {
 	({ normalizeQuota, normalizeStrategy } = await import("../src/config.ts"));
 } catch (error) {
 	const message = error instanceof Error ? error.message : String(error);
-	if (!/does not provide an export named|ERR_MODULE_NOT_FOUND|Cannot find (module|package)/.test(message)) {
+	if (!/does not provide an export named|Cannot find package|Cannot find module '.*node_modules/.test(message)) {
 		throw error;
 	}
 	configImportError = message;
 }
+
+/** Sections that could not run because config.ts did not import, in the order they were skipped. */
+const skipped = [];
+/** Name one skipped section — on its own line and in the summary — so a weaker run never reads as a full one. */
+const skip = (label) => {
+	skipped.push(label);
+	console.log(`SKIP  ${label} — config.ts could not be imported in this environment: ${configImportError}`);
+};
 
 let checks = 0;
 let failures = 0;
@@ -968,6 +976,49 @@ check(
 		!exhaustedAndUnlimited[1].includes("EXHAUSTED"),
 	JSON.stringify(exhaustedAndUnlimited),
 );
+// The footer and the table used to read `bucket.exhausted` directly, so a reading written
+// by an older keygate — or built by hand — that says 100% used WITHOUT a verdict field
+// rendered as a plain 100%, while selection and enforcement already treated it as spent
+// through isBucketSpent(). Every surface now asks the one predicate.
+{
+	const spent = snapOf({ id: "a", kind: "window", unit: "percent", usedPct: 100, resetAt: NOW + MINUTE });
+	const spentFooter = formatQuotaFooter(spent, "{{primary.usedPct}}% {{primary.exhausted}}", NOW);
+	check(
+		"footer: a bucket spent by the shared predicate shows exhausted without an explicit flag",
+		spentFooter === "100% exhausted",
+		JSON.stringify(spentFooter),
+	);
+	const spentRow = formatQuotaTable([{ name: "p", active: false, snapshot: spent }], NOW)[0];
+	check(
+		"table: a bucket spent by the shared predicate shows EXHAUSTED without an explicit flag",
+		spentRow.includes("100%") && spentRow.includes("EXHAUSTED"),
+		JSON.stringify(spentRow),
+	);
+	const notSpent = snapOf({ id: "a", kind: "window", unit: "percent", usedPct: 99.4, resetAt: NOW + MINUTE });
+	const notSpentRow = formatQuotaTable([{ name: "p", active: false, snapshot: notSpent }], NOW)[0];
+	check(
+		"footer/table: a bucket below 100% is still not spent",
+		formatQuotaFooter(notSpent, "x{{primary.exhausted}}", NOW) === "x" && !notSpentRow.includes("EXHAUSTED"),
+		JSON.stringify({ footer: formatQuotaFooter(notSpent, "x{{primary.exhausted}}", NOW), row: notSpentRow }),
+	);
+	const declaredNot = snapOf({ id: "a", kind: "window", unit: "percent", usedPct: 100, exhausted: false, resetAt: NOW + MINUTE });
+	const declaredNotRow = formatQuotaTable([{ name: "p", active: false, snapshot: declaredNot }], NOW)[0];
+	check(
+		"footer/table: an explicit exhausted:false still overrides the derived verdict",
+		formatQuotaFooter(declaredNot, "x{{primary.exhausted}}", NOW) === "x" && !declaredNotRow.includes("EXHAUSTED"),
+		JSON.stringify({ footer: formatQuotaFooter(declaredNot, "x{{primary.exhausted}}", NOW), row: declaredNotRow }),
+	);
+	const unlimited = snapOf({ id: "a", kind: "window", unit: "percent", usedPct: 100, unlimited: true, resetAt: NOW + MINUTE });
+	const unlimitedRow = formatQuotaTable([{ name: "p", active: false, snapshot: unlimited }], NOW)[0];
+	check(
+		"footer/table: unlimited outranks numeric exhaustion here too",
+		formatQuotaFooter(unlimited, "x{{primary.exhausted}}", NOW) === "x" &&
+			unlimitedRow.includes("unlimited") &&
+			!unlimitedRow.includes("EXHAUSTED"),
+		JSON.stringify({ footer: formatQuotaFooter(unlimited, "x{{primary.exhausted}}", NOW), row: unlimitedRow }),
+	);
+}
+
 // `QuotaRow.stale` and its `(stale)` suffix are GONE: a reading is described by
 // what it reports, not by an age the row cannot act on. What is left to pin is the
 // absence, and the strongest form of it is that a caller still passing the removed
@@ -1642,7 +1693,7 @@ const balanceSnap = (remaining) => ({
 // Guarded as a block, not per assertion: a skipped section has to be visible in
 // the summary, and the assertions themselves cannot be weakened into no-ops.
 if (configImportError !== undefined) {
-	console.log(`SKIP  9. config.ts section — config.ts could not be imported in this environment: ${configImportError}`);
+	skip("9. config.ts");
 } else {
 	// The tokenharbor recipe: one request, two buckets sharing one 7-day window.
 	const tokenharborRaw = {
@@ -1869,6 +1920,63 @@ if (configImportError !== undefined) {
 		check("config: a negative ttl falls back to the default (unset)", cfg?.endpoint?.ttlMs === undefined);
 		check("config: both endpoint bounds warn", warnings.length === 2, String(warnings.length));
 	}
+	// --- schema.json and the loader must agree on which numbers are valid. An editor
+	// validates the file against the schema, so a number the loader accepts without a
+	// warning must not be flagged there as the wrong type.
+	{
+		const fsm = await import("node:fs");
+		const endpointSchema = JSON.parse(fsm.readFileSync(new URL("../schema.json", import.meta.url), "utf8")).$defs.quotaEndpointConfig.properties;
+		const { cfg, warnings } = norm(
+			{
+				from: "endpoint",
+				endpoint: {
+					url: "https://x.example/usage",
+					timeoutMs: 1500.5,
+					ttlMs: 1000.25,
+					concurrency: 2.5,
+					onerror: { maxRetries: 2.5, retryUsing: ["wait"], maxWaitMs: 1500.5 },
+				},
+				quotas: [{ id: "a", usedPct: "p" }],
+			},
+			"tokenharbor",
+		);
+		check(
+			"config: fractional endpoint numbers are accepted — timeout and TTL as written, the rest floored",
+			warnings.length === 0 &&
+				cfg?.endpoint?.timeoutMs === 1500.5 &&
+				cfg?.endpoint?.ttlMs === 1000.25 &&
+				cfg?.endpoint?.concurrency === 2 &&
+				cfg?.endpoint?.onerror?.maxRetries === 2 &&
+				cfg?.endpoint?.onerror?.maxWaitMs === 1500,
+			JSON.stringify({ endpoint: cfg?.endpoint, warnings }),
+		);
+		const halfTimeout = norm(
+			{ from: "endpoint", endpoint: { url: "https://x.example/usage", timeoutMs: 0.5 }, quotas: [{ id: "a", usedPct: "p" }] },
+			"tokenharbor",
+		);
+		check(
+			"config: a timeout below 1 ms is still a timeout",
+			halfTimeout.warnings.length === 0 && halfTimeout.cfg?.endpoint?.timeoutMs === 0.5,
+			JSON.stringify(halfTimeout),
+		);
+		const numeric = {
+			timeoutMs: endpointSchema.timeoutMs,
+			ttlMs: endpointSchema.ttlMs,
+			concurrency: endpointSchema.concurrency,
+			maxRetries: endpointSchema.onerror.properties.maxRetries,
+			maxWaitMs: endpointSchema.onerror.properties.maxWaitMs,
+		};
+		check(
+			"schema: every endpoint number the loader takes as a fraction is typed number, not integer",
+			Object.values(numeric).every((field) => field.type === "number"),
+			JSON.stringify(Object.fromEntries(Object.entries(numeric).map(([name, field]) => [name, field.type]))),
+		);
+		check(
+			"schema: the timeout's lower bound is 'above zero', which is what the loader checks",
+			endpointSchema.timeoutMs.exclusiveMinimum === 0 && endpointSchema.timeoutMs.minimum === undefined,
+			JSON.stringify(endpointSchema.timeoutMs),
+		);
+	}
 	{
 		const { cfg, warnings } = norm({
 			from: "endpoint",
@@ -1997,9 +2105,7 @@ if (configImportError !== undefined) {
 // Custom fields are read through a CONFIG, so this half is guarded like section
 // 9: without config.ts there is no `normalizeQuota` to build one with.
 if (configImportError !== undefined) {
-	console.log(
-		`SKIP  10. custom fields — config.ts could not be imported in this environment: ${configImportError}`,
-	);
+	skip("10. custom fields");
 } else {
 	// The declaration is FLAT: `requests` sits beside `usedPct`, not inside a
 	// nested `fields` wrapper. The loader collects every key it does not read
@@ -2777,6 +2883,8 @@ if (configImportError === undefined) {
 	const sliver = withConcurrency(0.4);
 	check("concurrency: a fraction below 1 is serial", sliver.cfg?.endpoint?.concurrency === 1 && concurrencyWarnings(sliver).length === 0);
 	check("concurrency: 32 itself is accepted unchanged", withConcurrency(32).cfg?.endpoint?.concurrency === 32 && concurrencyWarnings(withConcurrency(32)).length === 0);
+} else {
+	skip("11. endpoint.concurrency");
 }
 
 {
@@ -2857,6 +2965,8 @@ if (configImportError === undefined) {
 	check("onerror config: a negative maxWaitMs falls back to the default with a warning", onerrorOf({ maxWaitMs: -5 }).cfg?.endpoint?.onerror?.maxWaitMs === undefined && onerrorWarnings(onerrorOf({ maxWaitMs: -5 })).length === 1);
 	const notObject = onerrorOf("wait");
 	check("onerror config: a non-object is ignored with a warning, and the endpoint survives", notObject.cfg?.endpoint?.url === "https://x.example/usage" && notObject.cfg.endpoint.onerror === undefined && onerrorWarnings(notObject).length === 1);
+} else {
+	skip("onerror config");
 }
 
 {
@@ -3167,6 +3277,114 @@ if (configImportError === undefined) {
 		check("claim: no usable directory means unavailable (the caller proceeds)", broken.claim("p", "e", 1000) === "unavailable");
 		check("cache: no usable directory means save false, load null, prune silent", broken.save(rec()) === false && broken.load("tokenharbor", "k 1", ORIGIN, IDENTITY, NOW) === null && (broken.prune(Date.now()), true));
 
+		// --- stale writers: a claimant that outlived its claim must never take the record backwards
+		{
+			const T = Date.now();
+			const reading = (usedPct, fetchedAt) => ({
+				buckets: [{ id: "free", kind: "window", unit: "percent", usedPct }],
+				primary: "free",
+				source: "endpoint",
+				fetchedAt,
+			});
+			const race = (over) => ({
+				v: 2,
+				providerId: "tokenharbor",
+				entry: "race",
+				origin: ORIGIN,
+				...IDENTITY,
+				attemptedAt: T,
+				...over,
+			});
+			const storedPct = (entry = "race") => store.load("tokenharbor", entry, ORIGIN, IDENTITY, T + 1000)?.snapshot?.buckets[0]?.usedPct;
+			const lockPath = (entry) => `${store.recordFile("tokenharbor", entry)}.save-lock`;
+			const staleA = new QuotaCacheStore(dir, { pid: process.pid });
+			const freshB = new QuotaCacheStore(dir, { pid: other.pid });
+			const expired = new Date(T - 60_000);
+
+			check("stale write: A claims the entry", staleA.claim("tokenharbor", "race", 1000) === "acquired");
+			fsm.utimesSync(staleA.claimFile("tokenharbor", "race"), expired, expired);
+			check("stale write: B takes over the claim A no longer holds", freshB.claim("tokenharbor", "race", 1000) === "acquired");
+			check("stale write: B saves the newer reading (90)", freshB.save(race({ snapshot: reading(90, T - 2000), attemptedAt: T - 2000 })) === true);
+			// A completes late: its attempt is the newest by the clock, its reading is the oldest.
+			check("stale write: A's older reading (10) is refused", staleA.save(race({ snapshot: reading(10, T - 10_000), attemptedAt: T })) === false);
+			check(
+				"stale write: the newer reading (90) is still what is stored",
+				storedPct() === 90,
+				JSON.stringify({ stored: storedPct() }),
+			);
+			check(
+				"stale write: a reading fetched later still replaces the stored one",
+				staleA.save(race({ snapshot: reading(95, T - 1000), attemptedAt: T + 1 })) === true && storedPct() === 95,
+				JSON.stringify({ stored: storedPct() }),
+			);
+			check(
+				"stale write: the same reading fetched at the same instant is not stale",
+				freshB.save(race({ snapshot: reading(95, T - 1000), attemptedAt: T + 2 })) === true && storedPct() === 95,
+				JSON.stringify({ stored: storedPct() }),
+			);
+			check("stale write: an older attempt with no reading is refused", staleA.save(race({ snapshot: undefined, attemptedAt: T - 5000, error: "HTTP 500" })) === false);
+			const newerFailure = freshB.save(race({ snapshot: undefined, attemptedAt: T + 3, error: "HTTP 503" }));
+			const readBack = store.load("tokenharbor", "race", ORIGIN, IDENTITY, T + 1000);
+			check(
+				"stale write: a newer attempt with no reading is written",
+				newerFailure === true && readBack?.attemptedAt === T + 3 && readBack?.error === "HTTP 503",
+				JSON.stringify(readBack),
+			);
+			// A record no reader believes (corrupt, or stamped by a clock that runs ahead) holds nothing back.
+			fsm.writeFileSync(store.recordFile("tokenharbor", "corrupt"), "{nope");
+			check(
+				"stale write: an unreadable record is replaced, not compared",
+				store.save(race({ entry: "corrupt", snapshot: reading(1, T - 9000), attemptedAt: T - 9000 })) === true && storedPct("corrupt") === 1,
+				JSON.stringify({ stored: storedPct("corrupt") }),
+			);
+			store.save(race({ entry: "skewed", snapshot: reading(50, T + 10 * MINUTE), attemptedAt: T + 10 * MINUTE }));
+			check(
+				"stale write: a record stamped in the future cannot hold a save back",
+				store.save(race({ entry: "skewed", snapshot: reading(60, T - 1000), attemptedAt: T - 1000 })) === true && storedPct("skewed") === 60,
+				JSON.stringify({ stored: storedPct("skewed") }),
+			);
+
+			// --- the save lock: the read and the write of one record are one step
+			check(
+				"save lock: a save leaves no lock behind",
+				freshB.save(race({ entry: "locked", snapshot: reading(1, T - 3000), attemptedAt: T - 3000 })) === true && !fsm.existsSync(lockPath("locked")),
+			);
+			fsm.writeFileSync(lockPath("locked"), `${process.pid}\n`);
+			const untouched = fsm.readFileSync(store.recordFile("tokenharbor", "locked"), "utf8");
+			check(
+				"save lock: a saver whose lock a live process holds declines and writes nothing",
+				freshB.save(race({ entry: "locked", snapshot: reading(2, T - 2000), attemptedAt: T - 2000 })) === false &&
+					fsm.readFileSync(store.recordFile("tokenharbor", "locked"), "utf8") === untouched &&
+					fsm.existsSync(lockPath("locked")),
+				JSON.stringify({ stored: storedPct("locked") }),
+			);
+			fsm.writeFileSync(lockPath("locked"), `${dead}\n`);
+			check(
+				"save lock: a lock whose owner is dead is taken over",
+				freshB.save(race({ entry: "locked", snapshot: reading(2, T - 2000), attemptedAt: T - 2000 })) === true && storedPct("locked") === 2,
+				JSON.stringify({ stored: storedPct("locked") }),
+			);
+
+
+			// Staleness is only meaningful within one identity: a record for another credential or
+			// configuration is not knowledge this record could be stale against, and no reader of
+			// this identity would ever be handed it.
+			const rotated = (over) => race({ entry: "rotated", ...over });
+			const rotatedPct = () => store.load("tokenharbor", "rotated", ORIGIN, IDENTITY, T + 1000)?.snapshot?.buckets[0]?.usedPct;
+			check(
+				"stale write: a record for another credential/config is replaced, never compared",
+				store.save(rotated({ credential: "d".repeat(32), config: "e".repeat(32), snapshot: reading(90, T - 1000), attemptedAt: T - 1000 })) === true &&
+					store.save(rotated({ snapshot: reading(60, T - 5000), attemptedAt: T })) === true &&
+					rotatedPct() === 60,
+				JSON.stringify({ stored: rotatedPct() }),
+			);
+			check(
+				"stale write: within one identity the older reading is still refused",
+				store.save(rotated({ snapshot: reading(70, T - 6000), attemptedAt: T + 1 })) === false && rotatedPct() === 60,
+				JSON.stringify({ stored: rotatedPct() }),
+			);
+		}
+
 		// --- prune
 		const DAY = 24 * HOUR;
 		const age = (name, ageMs, content = "x") => {
@@ -3184,6 +3402,9 @@ if (configImportError === undefined) {
 		const deadClaim = age("pz.dead.quota-claim", 1000, dead + "\n");
 		const liveClaim = age("pz.live.quota-claim", 1000, other.pid + "\n");
 		const emptyClaim = age("pz.empty.quota-claim", 1000, "");
+		const deadSaveLock = age("pz.dead.quota-cache.json.save-lock", 1000, dead + "\n");
+		const liveSaveLock = age("pz.live.quota-cache.json.save-lock", 1000, other.pid + "\n");
+		const foreignLock = age("pz.k.save-lock", 1000, dead + "\n");
 		const lease = age("pz.k.lease", 40 * DAY, "1\n");
 		const pruner = new QuotaCacheStore(dir);
 		pruner.prune(Date.now());
@@ -3192,6 +3413,8 @@ if (configImportError === undefined) {
 		check("prune: another module's temp file is never touched", !gone(foreignTmp));
 		check("prune: cache files untouched for 30 days go", gone(oldRecord) && !gone(freshRecord));
 		check("prune: a claim whose owner is dead goes, a live one stays", gone(deadClaim) && !gone(liveClaim));
+		check("prune: a save lock whose owner is dead goes, a live one stays", gone(deadSaveLock) && !gone(liveSaveLock));
+		check("prune: another component's lock file is never touched", !gone(foreignLock));
 		check("prune: an empty claim younger than a minute may still be being written", !gone(emptyClaim));
 		check("prune: a lease is never touched", !gone(lease));
 		const stray = age("pz.k.quota-cache.json.3.abc.tmp", 2 * HOUR);
@@ -3203,12 +3426,14 @@ if (configImportError === undefined) {
 		other.kill();
 		fsm.rmSync(dir, { recursive: true, force: true });
 	}
+} else {
+	skip("shared cache (save, load, claim, prune)");
 }
 
 // ---------------------------------------------------------------------------
 // #3 credential-bearing quota transport/URL errors are sanitized before caching/display
 // ---------------------------------------------------------------------------
-{
+if (configImportError === undefined) {
 	const secretKey = "sk-super-secret-live";
 	const cfg = {
 		...tokenharborCfg,
@@ -3237,6 +3462,8 @@ if (configImportError === undefined) {
 		cleanError("auth failed for sk-secret-123456")?.includes("sk-secret") === false,
 		String(cleanError("auth failed for sk-secret-123456")),
 	);
+} else {
+	skip("#3 credential-bearing error sanitization");
 }
 
 
@@ -3538,6 +3765,8 @@ if (configImportError === undefined) {
 		} finally {
 			fsm.rmSync(dir, { recursive: true, force: true });
 		}
+	} else {
+		skip("L4 cache write");
 	}
 }
 // M4: an in-flight probe is never adopted by the configuration that replaced it
@@ -3633,6 +3862,8 @@ if (configImportError === undefined) {
 	} finally {
 		fsm.rmSync(dir, { recursive: true, force: true });
 	}
+} else {
+	skip("M4 cache identity");
 }
 
 // M5: the bench cap counts from the observation that established exhaustion
@@ -3726,7 +3957,7 @@ if (configImportError === undefined) {
 // ---------------------------------------------------------------------------
 // Storage review regressions (fix/storage)
 // ---------------------------------------------------------------------------
-{
+if (configImportError === undefined) {
 	// H3: a probe retired during retry sleep must not send a second request.
 	const retryCfg = {
 		...tokenharborCfg,
@@ -3834,6 +4065,63 @@ if (configImportError === undefined) {
 		);
 	}
 
+	// H4: a credential written into the URL itself — userinfo, or a query parameter whose
+	// name says it carries one — needs the same safeguards as a static header, with
+	// authFrom: "none" and no interpolation anywhere.
+	{
+		const urlBase = { providerId: "p", poolKind: "keys", entry: { name: "e", value: "" } };
+		const urlCfg = (url) => ({
+			from: "endpoint",
+			endpoint: { url, authFrom: "none" },
+			quotas: [{ id: "w", usedPct: "pct" }],
+		});
+		const urlSecret = "OpaqueUrlSecret-4b1e";
+		const credentialUrls = [
+			["userinfo user:password", `https://user:${urlSecret}@usage.example/v1`],
+			["userinfo user only", `https://${urlSecret}@usage.example/v1`],
+			["api_key", `https://usage.example/v1?api_key=${urlSecret}`],
+			["apikey", `https://usage.example/v1?apikey=${urlSecret}`],
+			["api-key", `https://usage.example/v1?api-key=${urlSecret}`],
+			["apiKey", `https://usage.example/v1?apiKey=${urlSecret}`],
+			["key", `https://usage.example/v1?key=${urlSecret}`],
+			["token", `https://usage.example/v1?token=${urlSecret}`],
+			["access_token", `https://usage.example/v1?access_token=${urlSecret}`],
+			["accessToken", `https://usage.example/v1?accessToken=${urlSecret}`],
+			["auth", `https://usage.example/v1?auth=${urlSecret}`],
+			["secret", `https://usage.example/v1?secret=${urlSecret}`],
+			["password", `https://usage.example/v1?password=${urlSecret}`],
+			["client_secret", `https://usage.example/v1?page=2&client_secret=${urlSecret}`],
+			["clientSecret", `https://usage.example/v1?clientSecret=${urlSecret}`],
+			["authToken", `https://usage.example/v1?authToken=${urlSecret}`],
+			["xApiKey", `https://usage.example/v1?xApiKey=${urlSecret}`],
+			["bearerToken", `https://usage.example/v1?page=2&bearerToken=${urlSecret}`],
+		];
+		for (const [label, url] of credentialUrls) {
+			const https = buildRequest({ ...urlBase, cfg: urlCfg(url) }, {});
+			const http = buildRequest({ ...urlBase, cfg: urlCfg(url.replace("https://", "http://")) }, {});
+			check(
+				`H4 probe: a credential in the URL (${label}) triggers HTTPS and manual redirect safeguards`,
+				https?.credentialBearing === true && https?.init.redirect === "manual" && http === undefined,
+				JSON.stringify({ label, https: https?.init, http }),
+			);
+		}
+		const plainHttps = buildRequest({ ...urlBase, cfg: urlCfg("https://usage.example/v1?page=2&limit=10&keyword=abc&monkey=1&tokenizer=x&keyboard=qwerty") }, {});
+		const plainHttp = buildRequest({ ...urlBase, cfg: urlCfg("http://usage.example/v1?page=2&limit=10") }, {});
+		check(
+			"H4 probe: an ordinary query string is not a credential (no safeguards)",
+			plainHttps?.credentialBearing === false &&
+				plainHttps?.init.redirect === "follow" &&
+				plainHttp?.credentialBearing === false &&
+				plainHttp?.init.redirect === "follow",
+			JSON.stringify({ plainHttps: plainHttps?.init, plainHttp: plainHttp?.init }),
+		);
+		const loopback = buildRequest({ ...urlBase, cfg: urlCfg(`http://127.0.0.1:9/v1?api_key=${urlSecret}`) }, {});
+		check(
+			"H4 probe: a URL credential on loopback http stays allowed, with manual redirects",
+			loopback?.credentialBearing === true && loopback?.init.redirect === "manual",
+			JSON.stringify({ loopback: loopback?.init }),
+		);
+	}
 	// H5: env values in POST bodies and arbitrary credential fields are redacted from errors.
 	{
 		const bodySecret = "OpaqueBodySecret-9f3a";
@@ -4195,10 +4483,171 @@ if (configImportError === undefined) {
 			JSON.stringify({ hugeCalls: hugeCalls.length, canceled, hugeError: hugeResult.error, textError: hugeTextResult.error }),
 		);
 	}
+} else {
+	skip("storage review regressions (fix/storage)");
 }
 
-console.log(
-	`\n${checks - failures}/${checks} quota checks pass` +
-		(configImportError === undefined ? "" : " (sections 9 and 10, config.ts, were SKIPPED — see above)"),
-);
+// ---------------------------------------------------------------------------
+// The skip report itself — run on a copy whose config.ts cannot resolve a package
+// ---------------------------------------------------------------------------
+// This is the one case in which sections are skipped, and what it must never do is report
+// success. The copy is the whole suite, so it runs with KEYGATE_QUOTA_NO_SELF_TEST=1 to
+// stop this block from recursing. Add a label here the moment a section starts being guarded.
+if (process.env.KEYGATE_QUOTA_NO_SELF_TEST !== "1") {
+	const EXPECTED_SKIPS = [
+		"9. config.ts",
+		"10. custom fields",
+		"11. endpoint.concurrency",
+		"onerror config",
+		"shared cache (save, load, claim, prune)",
+		"#3 credential-bearing error sanitization",
+		"L4 cache write",
+		"M4 cache identity",
+		"storage review regressions (fix/storage)",
+	];
+	const copy = async (stubImport) => {
+		const fsm = await import("node:fs");
+		const osm = await import("node:os");
+		const pathm = await import("node:path");
+		const { spawnSync } = await import("node:child_process");
+		const dir = fsm.mkdtempSync(pathm.join(osm.tmpdir(), "kg-quota-skipreport-"));
+		fsm.cpSync(new URL("../src", import.meta.url), pathm.join(dir, "src"), { recursive: true });
+		fsm.cpSync(new URL("../schema.json", import.meta.url), pathm.join(dir, "schema.json"));
+		fsm.mkdirSync(pathm.join(dir, "test"));
+		fsm.cpSync(new URL("./unit-quota.mjs", import.meta.url), pathm.join(dir, "test", "unit-quota.mjs"));
+		const configTs = pathm.join(dir, "src", "config.ts");
+		// The cause goes in front of the real module, so it fails to link before anything else runs.
+		fsm.writeFileSync(configTs, `${stubImport}\n${fsm.readFileSync(configTs, "utf-8")}`);
+		const child = spawnSync(process.execPath, [pathm.join(dir, "test", "unit-quota.mjs")], {
+			env: { ...process.env, KEYGATE_QUOTA_NO_SELF_TEST: "1" },
+			encoding: "utf-8",
+		});
+		fsm.rmSync(dir, { recursive: true, force: true });
+		return { status: child.status, output: `${child.stdout ?? ""}${child.stderr ?? ""}` };
+	};
+
+	// An installed package that is not there: the environment cause the guard exists for.
+	const unresolvedPackage = await copy(`import "__keygate_no_such_package__";`);
+	const skipLines = unresolvedPackage.output
+		.split("\n")
+		.filter((line) => line.startsWith("SKIP  "))
+		.map((line) => (line.slice(6).split(" — ")[0] ?? "").trim());
+	check(
+		"skip report: every section that could not run is named — not just 9 and 10",
+		JSON.stringify(skipLines) === JSON.stringify(EXPECTED_SKIPS),
+		JSON.stringify({ skipLines, tail: unresolvedPackage.output.slice(-400) }),
+	);
+	check(
+		"skip report: the summary counts the skipped sections and the run does not pass",
+		unresolvedPackage.status === 2 &&
+			/^\d+\/\d+ quota checks pass$/m.test(unresolvedPackage.output) &&
+			unresolvedPackage.output.includes(`INCOMPLETE — ${EXPECTED_SKIPS.length} section(s) SKIPPED: ${EXPECTED_SKIPS.join(", ")}`),
+		JSON.stringify({ status: unresolvedPackage.status, tail: unresolvedPackage.output.slice(-400) }),
+	);
+
+	// A relative import inside the repo that does not resolve is keygate's own bug, not the
+	// environment's: it fails the run instead of hiding behind the skip.
+	const brokenImport = await copy(`import "./__does-not-resolve__.ts";`);
+	check(
+		"skip report: a broken import path in config.ts fails the run instead of skipping",
+		brokenImport.status === 1 && !brokenImport.output.includes("SKIP  ") && /config\.ts/.test(brokenImport.output),
+		JSON.stringify({ status: brokenImport.status, tail: brokenImport.output.slice(-400) }),
+	);
+}
+
+// ---------------------------------------------------------------------------
+// schema.json — shape and wording; neither needs config.ts, so neither can be skipped
+// ---------------------------------------------------------------------------
+{
+	const fsm = await import("node:fs");
+	const schema = JSON.parse(fsm.readFileSync(new URL("../schema.json", import.meta.url), "utf8"));
+
+	check("schema: declares Draft 2020-12", schema.$schema === "https://json-schema.org/draft/2020-12/schema", schema.$schema);
+	// A hand-edited schema breaks silently: a misspelt keyword is ignored by every validator,
+	// and a dangling $ref turns the whole document invalid. Walk it the way a validator would.
+	const KEYWORDS = new Set([
+		"$schema", "$id", "$defs", "$ref", "title", "description", "default", "type", "properties", "required",
+		"additionalProperties", "items", "minItems", "uniqueItems", "oneOf", "anyOf", "allOf", "if", "then",
+		"contains", "const", "enum", "minimum", "exclusiveMinimum", "maximum", "minLength", "pattern", "format",
+	]);
+	const TYPES = new Set(["object", "array", "string", "number", "integer", "boolean", "null"]);
+	const problems = [];
+	const visit = (node, at, root = schema, sink = problems) => {
+		if (typeof node === "boolean") return;
+		if (typeof node !== "object" || node === null || Array.isArray(node)) {
+			sink.push(`${at}: not a schema`);
+			return;
+		}
+		for (const [keyword, value] of Object.entries(node)) {
+			if (!KEYWORDS.has(keyword)) {
+				sink.push(`${at}: unknown keyword "${keyword}"`);
+				continue;
+			}
+			if (keyword === "$ref") {
+				const target = /^#\/\$defs\/([A-Za-z0-9_]+)$/.exec(String(value));
+				if (!target || root.$defs[target[1]] === undefined) sink.push(`${at}: unresolved $ref ${String(value)}`);
+			} else if (keyword === "type") {
+				const types = typeof value === "string" ? [value] : value;
+				if (!Array.isArray(types) || types.length === 0 || !types.every((type) => TYPES.has(type))) {
+					sink.push(`${at}: bad type ${JSON.stringify(value)}`);
+				}
+			} else if (keyword === "required") {
+				if (!Array.isArray(value) || !value.every((name) => typeof name === "string")) sink.push(`${at}: required must be an array of names`);
+			} else if (keyword === "enum" || keyword === "oneOf" || keyword === "anyOf" || keyword === "allOf") {
+				if (!Array.isArray(value) || value.length === 0) sink.push(`${at}: ${keyword} must be a non-empty array`);
+				else if (keyword !== "enum") value.forEach((sub, index) => visit(sub, `${at}/${keyword}/${index}`, root, sink));
+			} else if (keyword === "properties" || keyword === "$defs") {
+				if (typeof value !== "object" || value === null || Array.isArray(value)) sink.push(`${at}: ${keyword} must be an object`);
+				else for (const [name, sub] of Object.entries(value)) visit(sub, `${at}/${keyword}/${name}`, root, sink);
+			} else if (keyword === "items" || keyword === "additionalProperties" || keyword === "if" || keyword === "then" || keyword === "contains") {
+				visit(value, `${at}/${keyword}`, root, sink);
+			} else if (keyword === "minimum" || keyword === "exclusiveMinimum" || keyword === "maximum" || keyword === "minLength" || keyword === "minItems") {
+				if (typeof value !== "number" || !Number.isFinite(value)) sink.push(`${at}: ${keyword} must be a number`);
+			} else if (keyword === "pattern") {
+				try {
+					new RegExp(value);
+				} catch {
+					sink.push(`${at}: pattern does not compile`);
+				}
+			}
+		}
+	};
+	visit(schema, "#");
+	check("schema: every keyword is Draft 2020-12 and every $ref resolves", problems.length === 0, problems.join("; "));
+	// That walk would be worthless if it stopped at the first level, so it is run against a
+	// document whose defects are all nested: each one must be reported.
+	const nested = {
+		$defs: {
+			sample: {
+				requird: ["a"],
+				properties: { a: { type: "strng", minLength: "3", pattern: "(" }, b: { $ref: "#/$defs/absent" } },
+			},
+		},
+	};
+	const nestedProblems = [];
+	visit(nested, "#", nested, nestedProblems);
+	check(
+		"schema: the walk reports defects nested inside $defs and properties",
+		["requird", "strng", "minLength", "pattern", "absent"].every((needle) => nestedProblems.some((problem) => problem.includes(needle))),
+		nestedProblems.join("; "),
+	);
+
+	// Two ways a credential is kept current, and they are not interchangeable: keygate
+	// writes refreshed tokens back into an inline object and nowhere else.
+	const description = String(schema.$defs.accountCredential.description ?? "");
+	check(
+		"schema: the credential description separates automatic write-back from external references",
+		/only an inline object\b[^.]*\bautomatic refresh write-back/i.test(description) &&
+			/\bstring\b[^.]*\bread once\b[^.]*\bnever rewritten\b/i.test(description) &&
+			/\$ENV[^.]*@file|@file[^.]*\$ENV/.test(description),
+		description,
+	);
+}
+
+console.log(`\n${checks - failures}/${checks} quota checks pass`);
+if (skipped.length > 0) {
+	console.log(`INCOMPLETE — ${skipped.length} section(s) SKIPPED: ${skipped.join(", ")}`);
+}
+// 1 = checks failed, 2 = sections could not run. Either way this run is not green.
 if (failures > 0) process.exit(1);
+if (skipped.length > 0) process.exit(2);

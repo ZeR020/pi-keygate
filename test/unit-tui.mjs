@@ -1095,6 +1095,123 @@ try {
 		);
 	}
 
+// ---------------------------------------------------------------------------
+// 7b. Queued actions read their row when they RUN, not when the key was pressed
+// ---------------------------------------------------------------------------
+{
+	const local = createController();
+	const session = new KeyGateTuiSession(local);
+	const { component } = mount(session, createCtx());
+	component.handleInput("\t");
+	component.handleInput("\r");
+	component.handleInput("\r");
+	await component.flush();
+	check(
+		"queued: two rapid Enters on a global trigger toggle it ON → OFF → ON",
+		JSON.stringify(local.calls.setTrigger) === JSON.stringify([["global", "quota", false], ["global", "quota", true]]) &&
+			session.snapshot.config.triggers.quota === true,
+		JSON.stringify(local.calls.setTrigger),
+	);
+
+	for (let i = 0; i < 4; i += 1) component.handleInput("\u001b[B");
+	component.handleInput("\r");
+	component.handleInput("\r");
+	component.handleInput("\r");
+	await component.flush();
+	check(
+		"queued: three rapid Enters on a provider override cycle inherit → ON → OFF → inherit",
+		JSON.stringify(local.calls.setTrigger.slice(2)) ===
+			JSON.stringify([
+				["fireworks", "quota", true],
+				["fireworks", "quota", false],
+				["fireworks", "quota", undefined],
+			]),
+		JSON.stringify(local.calls.setTrigger.slice(2)),
+	);
+
+	// Moving between the presses: each action still acts on the row it was pressed on.
+	component.handleInput("\u001b[A");
+	component.handleInput("\r");
+	component.handleInput("\u001b[A");
+	component.handleInput("\r");
+	await component.flush();
+	const perRow = local.calls.setTrigger.slice(5);
+	check(
+		"queued: an action acts on the row it was pressed on, not on the selection at run time",
+		JSON.stringify(perRow) === JSON.stringify([["global", "refreshFailed", false], ["global", "authError", false]]),
+		JSON.stringify(perRow),
+	);
+}
+
+{
+	const local = createController();
+	// A controller that answers with a fresh config object after each save, the way one that
+	// reloaded from disk does: a queued action holding the previous object would be stale.
+	let config = local.getConfig();
+	local.setGlobalSetting = async (_ctx, patch) => {
+		local.calls.setGlobalSetting.push(patch);
+		config = { ...config, ...patch };
+		return { ok: true, updated: 1 };
+	};
+	local.getConfig = () => config;
+	const session = new KeyGateTuiSession(local);
+	const { component } = mount(session, createCtx());
+	component.handleInput("\u001b[Z");
+	for (let i = 0; i < 4; i += 1) component.handleInput("\u001b[B"); // global leases
+	component.handleInput("\r");
+	component.handleInput("\r");
+	await component.flush();
+	check(
+		"queued: two rapid Enters on a global setting toggle it ON → OFF → ON",
+		JSON.stringify(local.calls.setGlobalSetting) === JSON.stringify([{ leases: false }, { leases: true }]),
+		JSON.stringify(local.calls.setGlobalSetting),
+	);
+
+	for (let i = 0; i < 3; i += 1) component.handleInput("\u001b[B"); // provider strategy
+	component.handleInput("\r");
+	component.handleInput("\r");
+	await component.flush();
+	check(
+		"queued: two rapid Enters on the strategy row advance twice from the current value",
+		JSON.stringify(local.calls.setProviderSetting) ===
+			JSON.stringify([
+				["fireworks", { strategy: "round-robin" }],
+				["fireworks", { strategy: "random" }],
+			]),
+		JSON.stringify(local.calls.setProviderSetting),
+	);
+
+	for (let i = 0; i < 2; i += 1) component.handleInput("\u001b[B"); // provider takeover OAuth
+	component.handleInput("\r");
+	component.handleInput("\r");
+	await component.flush();
+	check(
+		"queued: two rapid Enters on a provider toggle flip it OFF → ON → OFF",
+		JSON.stringify(local.calls.setProviderSetting.slice(2)) ===
+			JSON.stringify([
+				["fireworks", { takeoverOAuth: true }],
+				["fireworks", { takeoverOAuth: false }],
+			]),
+		JSON.stringify(local.calls.setProviderSetting.slice(2)),
+	);
+
+	// Row 9 under fireworks is "Takeover OAuth"; openai has no such row, so the same row 9 is
+	// its quota footer.
+	component.handleInput("\u001b[C");
+	component.handleInput("\r");
+	component.handleInput("\r");
+	await component.flush();
+	check(
+		"queued: two rapid Enters on the quota footer row flip OFF → ON → OFF",
+		JSON.stringify(local.calls.setProviderSetting.slice(4)) ===
+			JSON.stringify([
+				["openai", { quotaFooter: true }],
+				["openai", { quotaFooter: false }],
+			]),
+		JSON.stringify(local.calls.setProviderSetting.slice(4)),
+	);
+}
+
 	// ------------------------------------------------------------------------
 	// 8. Settings edge cases and the mount loop
 	// ------------------------------------------------------------------------

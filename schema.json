@@ -210,7 +210,7 @@
       "additionalProperties": true
     },
     "accountCredential": {
-      "description": "An OAuth credential object, or a string holding one: @file, $VAR, or inline JSON. A credential held in a string is read once and never rewritten by automatic refresh write-back — use an object (or $ENV / @file) for an entry that should be kept current.",
+      "description": "An OAuth credential object, or a string holding one: @file, $VAR, or inline JSON. Only an inline object is kept current by automatic refresh write-back. A credential held in a string is read once and never rewritten by keygate; to keep one current without keygate rewriting it, point the string at a $ENV variable or an @file you update yourself.",
       "oneOf": [
         { "$ref": "#/$defs/oauthCredential" },
         {
@@ -311,18 +311,18 @@
         "authPrefix": { "type": "string", "default": "Bearer " },
         "headers": { "type": "object", "additionalProperties": { "type": "string" } },
         "body": { "description": "Request body; only sent with method \"POST\"." },
-        "timeoutMs": { "type": "integer", "minimum": 1, "maximum": 60000, "default": 10000 },
+        "timeoutMs": { "type": "number", "exclusiveMinimum": 0, "maximum": 60000, "default": 10000, "description": "Hard cap on one attempt, in milliseconds. A fraction is used as written; above the maximum it is clamped." },
         "onerror": {
           "type": "object",
           "properties": {
-            "maxRetries": { "type": "integer", "minimum": 0, "maximum": 8, "default": 0 },
+            "maxRetries": { "type": "number", "minimum": 0, "maximum": 8, "default": 0, "description": "Attempts after a failed one. A fraction is floored; above the maximum it is clamped." },
             "retryUsing": { "type": "array", "items": { "type": "string", "minLength": 1 } },
-            "maxWaitMs": { "type": "integer", "minimum": 0, "maximum": 300000, "default": 60000 }
+            "maxWaitMs": { "type": "number", "minimum": 0, "maximum": 300000, "default": 60000, "description": "The most one probe may spend sleeping in total, in milliseconds. A fraction is floored; above the maximum it is clamped." }
           },
           "additionalProperties": false
         },
-        "concurrency": { "type": "integer", "minimum": 0, "maximum": 32, "default": 8 },
-        "ttlMs": { "type": "integer", "minimum": 0, "default": 60000 }
+        "concurrency": { "type": "number", "minimum": 0, "maximum": 32, "default": 8, "description": "How many entries of the pool one pass probes at the same time; 0 or 1 is serial. A fraction is floored; above the maximum it is clamped." },
+        "ttlMs": { "type": "number", "minimum": 0, "default": 60000, "description": "How long a reading stays fresh, in milliseconds. A fraction is used as written." }
       },
       "if": { "required": ["body"] },
       "then": { "required": ["method"], "properties": { "method": { "const": "POST" } } },

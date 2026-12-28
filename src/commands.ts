@@ -21,8 +21,10 @@ import {
 	formatAmount,
 	formatQuotaTable,
 	formatRemaining,
+	isBucketSpent,
 	isRankableBucket,
 	primaryBucket,
+	quotaHasSource,
 	sanitizeErrorText,
 	type QuotaRow,
 } from "./quota.ts";
@@ -516,7 +518,16 @@ export function commandCompletions(
 		return null;
 	}
 	if (done.length > 2) return null;
-	if (done.length === 1) return items(poolItems(sub));
+	if (done.length === 1) {
+		// `quota --all` without a provider is valid too: it probes every pool that declares an endpoint.
+		if (sub === "quota" && "--all".startsWith(current)) {
+			return items([
+				...poolItems(sub),
+				{ value: "quota --all", label: "--all", description: "probe every pool's entries for fresh readings" },
+			]);
+		}
+		return items(poolItems(sub));
+	}
 
 	const pool = findPoolByLabel(pools, done[1] ?? "");
 	if (!pool) return null;
@@ -829,7 +840,7 @@ async function handleStatus(
 					? ""
 					: `, resets in ${formatRemaining(primary.resetAt - now)}`;
 			lines.push(
-				`    quota: ${usage}${bucket}${resets}, ${reading.source}${primary?.exhausted ? ", EXHAUSTED" : ""}`,
+				`    quota: ${usage}${bucket}${resets}, ${reading.source}${isBucketSpent(primary) ? ", EXHAUSTED" : ""}`,
 			);
 		}
 	}
@@ -1673,8 +1684,12 @@ async function handleQuota(
 			})(),
 		}));
 		// `--all` probes pool keys only — pi's auth.json key is never sent to a quota endpoint —
-		// so a pool key without a reading is the only kind another `--all` can still fetch.
-		if (keyRows.some((row) => row.snapshot === undefined)) missing = true;
+		// and it probes through an endpoint, so a pool that declares none has nothing it can
+		// answer for. Only a pool key without a reading in a pool with an endpoint source is
+		// something another `--all` can fetch; anything else must not make the hint promise it.
+		if (rt.quota !== undefined && quotaHasSource(rt.quota, "endpoint") && keyRows.some((row) => row.snapshot === undefined)) {
+			missing = true;
+		}
 		const rows: QuotaRow[] = [
 			// pi's own /login key is not a pool entry, but while it is in effect its reading is
 			// the one that counts, so it is listed and marked. It carries no error of its own:

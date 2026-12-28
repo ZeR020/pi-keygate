@@ -118,6 +118,28 @@ function headerCarriesSecret(name: string, value: unknown): boolean {
 	return /^(?:bearer|basic|token)\s+\S+/i.test(value.trim());
 }
 
+/** Query parameter names that conventionally carry a credential, even with authFrom: "none". */
+const SENSITIVE_QUERY_NAME =
+	/(?:^|[-_.])(?:api[-_.]?key|access[-_.]?token|refresh[-_.]?token|id[-_.]?token|key|token|auth|secret|password|credential)(?:$|[-_.])/i;
+/** The same words as one part of a camelCase name, which the pattern above sees as one word. */
+const SENSITIVE_QUERY_WORD = /^(?:key|token|auth|secret|password|credential)$/i;
+
+/**
+ * Whether a resolved URL already carries a credential: userinfo, or a query parameter whose
+ * name says it is one. The value is never inspected — a literal secret in the address has no
+ * token to recognize, so the name decides.
+ */
+function urlCarriesSecret(url: URL): boolean {
+	if (url.username !== "" || url.password !== "") return true;
+	for (const name of url.searchParams.keys()) {
+		if (SENSITIVE_QUERY_NAME.test(name)) return true;
+		// "clientSecret" and "authToken" have no separator to bound the word. Split a camelCase
+		// name into its words instead; "monkey", "keyword" and "tokenizer" stay single words.
+		if (name.split(/[-_.]|(?<=[A-Za-z0-9])(?=[A-Z][a-z])/).some((word) => SENSITIVE_QUERY_WORD.test(word))) return true;
+	}
+	return false;
+}
+
 /** Whether `url` may carry a credential: https, or plain http to loopback only. */
 function credentialSafe(url: URL): boolean {
 	if (url.protocol === "https:") return true;
@@ -183,19 +205,20 @@ export function planRequest(
 	}
 	const url = interpolate(endpoint.url, scope);
 
-	const credentialBearing =
-		credential !== undefined ||
-		mentionsSecret(endpoint.url) ||
-		Object.entries(endpoint.headers ?? {}).some(
-			([name, value]) => mentionsSecret(value) || headerCarriesSecret(name, value),
-		) ||
-		(method === "POST" && mentionsSecret(endpoint.body));
 	let target: URL;
 	try {
 		target = new URL(url);
 	} catch {
 		return { ok: false, error: "quota endpoint url is not an absolute http(s) address — nothing was sent" };
 	}
+	const credentialBearing =
+		credential !== undefined ||
+		mentionsSecret(endpoint.url) ||
+		urlCarriesSecret(target) ||
+		Object.entries(endpoint.headers ?? {}).some(
+			([name, value]) => mentionsSecret(value) || headerCarriesSecret(name, value),
+		) ||
+		(method === "POST" && mentionsSecret(endpoint.body));
 	if (credentialBearing && !credentialSafe(target)) {
 		return {
 			ok: false,

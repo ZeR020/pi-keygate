@@ -13,22 +13,27 @@ permissions:
 
 jobs:
   verify:
-    # Gate the publish on a green typecheck. A broken release should fail here
-    # rather than after the version is immutable on the registry.
+    # Gate the publish on the whole verification suite. A broken release should fail
+    # here rather than after the version is immutable on the registry.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
         with:
           node-version: "24"
-          # No registry-url here: this job only typechecks, it never publishes, so
+          # No registry-url here: this job only verifies, it never publishes, so
           # it has no use for npm auth.
           package-manager-cache: false
       - run: npm ci
-      # npm's own script shells out to `bun`, which is not on the runner, so
-      # invoke tsc directly here. Without the install above, `npx tsc` resolves
-      # the deprecated `tsc` stub on the registry rather than TypeScript.
-      - run: npx tsc --noEmit -p tsconfig.json
+      # The package's own scripts, so what is verified here is exactly what
+      # `npm run ...` runs on a developer's machine. tsc comes from the install
+      # above — the package's own devDependency, never a registry lookalike.
+      - run: npm run typecheck
+      - run: npm test
+      # Point pi's own agent directory at a scratch path, so nothing the SDK
+      # touches while the probe runs can reach a real one.
+      - run: PI_CODING_AGENT_DIR=/tmp/pi-publish-probe npm run test:probe
+      - run: npm pack --dry-run --json
       # The tag is the release version. Publishing a mismatched version would
       # burn the tag, because npm versions are immutable.
       #
