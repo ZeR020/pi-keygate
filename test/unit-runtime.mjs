@@ -115,7 +115,11 @@ function makeMock(opts = {}) {
 				if (opts.beforeModify) opts.beforeModify(providerId);
 				const current = clone(stored.get(providerId));
 				const next = await fn(current);
-				if (next !== undefined) stored.set(providerId, clone(next));
+				if (next !== undefined) {
+					stored.set(providerId, clone(next));
+					// A hook that stands in for a credential replacement immediately after the write.
+					if (opts.afterModify) opts.afterModify(providerId);
+				}
 				events.push({ type: "modified", providerId });
 				return clone(next);
 			},
@@ -3288,7 +3292,9 @@ try {
 				};
 				store.save(newerRecord);
 				const claimFile = store.claimFile("fireworks", "A");
-				writeFileSync(claimFile, `${process.pid}\n`, { mode: 0o600 });
+				// The claim now belongs to another live process; release must leave it alone.
+				const otherPid = process.ppid !== process.pid ? process.ppid : process.pid + 1;
+				writeFileSync(claimFile, `${otherPid}\n`, { mode: 0o600 });
 				releaseFirst();
 				await refreshPromise;
 				const persistedRaw = JSON.parse(readFileSync(store.recordFile("fireworks", "A"), "utf8"));
@@ -3300,7 +3306,7 @@ try {
 					Date.now(),
 				);
 				check(
-					"polish: quota worker retired by reload dispatches no queued entry and leaves newer cache/claim intact",
+					"polish: quota worker retired by reload dispatches no queued entry and leaves newer cache and another process's claim intact",
 					requests.length === 1 &&
 						persisted?.snapshot?.buckets?.[0]?.usedPct === 55 &&
 						persisted?.error === "newer-record-sentinel" &&
@@ -3424,10 +3430,10 @@ try {
 			);
 		}
 
-		// #3: opaque rotated refresh tokens are persisted through the proven active fallback,
-		// while the overwrite tripwire still refuses a conflicting identity.
+		// v0.2.1 #1: an unattributable opaque replacement is never assigned to the active
+		// slot merely because installed.owned was previously true.
 		{
-			const files = scenario("v02-active-fallback-persist", {
+			const files = scenario("v021-unattributable-shutdown", {
 				providers: [
 					{
 						name: "openai",
@@ -3445,6 +3451,7 @@ try {
 			});
 			await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
 			const runtime = mock.controller.getRuntimes().get("openai");
+			const configBeforeShutdown = readFileSync(files.configFile, "utf8");
 			mock.setStored(
 				"openai",
 				makeOAuth({ access: "opaque-a-rotated", refresh: "r-a-rotated", expires: 9_000_000_000_900 }),
@@ -3453,23 +3460,27 @@ try {
 			await mock.call("session_shutdown", { type: "session_shutdown" }, mock.ctx);
 			const accounts = readConfig(files.configFile).providers[0].accounts;
 			check(
-				"#3: shutdown persists an opaque rotated refresh token through the proven active fallback",
+				"#3: shutdown refuses an unattributable opaque replacement even when owned was true",
 				ownedBefore === true &&
-					accounts[0].credential.access === "opaque-a-rotated" &&
-					accounts[0].credential.refresh === "r-a-rotated" &&
-					accounts[0].credential.expires === 9_000_000_000_900 &&
+					accounts[0].credential.access === "opaque-a" &&
+					accounts[0].credential.refresh === "r-a" &&
+					accounts[0].credential.expires === 9_000_000_000_000 &&
 					accounts[1].credential.access === "opaque-b" &&
 					accounts[1].credential.refresh === "r-b" &&
-					!mock.notifications.some((entry) => /not saving/.test(entry.message)),
+					mock.stored.get("openai")?.refresh === "r-a-rotated" &&
+					readFileSync(files.configFile, "utf8") === configBeforeShutdown &&
+					mock.notifications.some((entry) => entry.kind === "warning" && /no pool account matches|not saving/.test(entry.message)) &&
+					!JSON.stringify(mock.notifications).includes("r-a-rotated"),
 				JSON.stringify({
 					owned: ownedBefore,
 					accounts: accounts.map((account) => [account.name, account.credential.access, account.credential.refresh]),
+					configChanged: readFileSync(files.configFile, "utf8") !== configBeforeShutdown,
 					notifications: mock.notifications,
 				}),
 			);
 		}
 		{
-			const files = scenario("v02-active-fallback-tripwire", {
+			const files = scenario("v021-drift-refuses-replacement", {
 				providers: [
 					{
 						name: "openai",
@@ -3522,11 +3533,12 @@ try {
 			await mock.call("session_shutdown", { type: "session_shutdown" }, mock.ctx);
 			const accounts = readConfig(files.configFile).providers[0].accounts;
 			check(
-				"#3: active fallback still runs the overwrite tripwire and refuses a different identity",
+				"#3: drift reconciliation refuses a conflicting replacement before capturing",
 				accounts[0].credential.access === "opaque-a" &&
 					accounts[0].credential.refresh === "r-a" &&
 					accounts[0].credential.clientId === "client-old" &&
-					mock.notifications.some((entry) => entry.kind === "warning" && /refused to save/.test(entry.message)),
+					mock.notifications.some((entry) => entry.kind === "warning" && /no pool account matches/.test(entry.message)) &&
+					!mock.notifications.some((entry) => /refused to save/.test(entry.message)),
 				JSON.stringify({
 					accounts: accounts.map((account) => [account.name, account.credential.access, account.credential.clientId]),
 					notifications: mock.notifications,
@@ -3714,6 +3726,207 @@ try {
 						quota: runtime?.keys[0]?.quota?.buckets[0]?.usedPct,
 						other: other?.keys[0]?.quota,
 					}),
+				);
+			} finally {
+				globalThis.fetch = originalFetch;
+			}
+		}
+	}
+
+	// -----------------------------------------------------------------------
+	// 18. v0.2.1 core review fixes
+	// -----------------------------------------------------------------------
+	{
+		const oauthRegistry = () => ({ openai: defaultProvider("openai", { apiKey: {}, oauth: {} }) });
+		const startSession = (mock) => mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const account = (name, overrides = {}) => ({
+			name,
+			credential: makeOAuth({
+				accountId: name,
+				access: `opaque-${name.toLowerCase()}`,
+				refresh: `r-${name.toLowerCase()}`,
+				expires: 9_000_000_000_000,
+				...overrides,
+			}),
+		});
+
+		// #1: stale installed.owned must not overwrite account A with an unmatched external login at shutdown.
+		{
+			const files = scenario("v021-stale-owned-shutdown", {
+				providers: [{ name: "openai", accounts: [account("A"), account("B")] }],
+			});
+			const mock = makeMock({
+				providers: oauthRegistry(),
+				stored: { openai: makeOAuth(account("A").credential) },
+				activeProvider: "openai",
+			});
+			await startSession(mock);
+			const runtime = mock.controller.getRuntimes().get("openai");
+			const ownedBefore = runtime?.installed?.owned;
+			const configBeforeShutdown = readFileSync(files.configFile, "utf8");
+			mock.setStored(
+				"openai",
+				makeOAuth({ access: "external-live", refresh: "external-refresh", expires: 9_000_000_000_999 }),
+			);
+			await mock.call("session_shutdown", { type: "session_shutdown" }, mock.ctx);
+			const accounts = readConfig(files.configFile).providers[0].accounts;
+			check(
+				"v021 stale-owned shutdown: unmatched external login never overwrites account A",
+				ownedBefore === true &&
+					accounts[0].credential.access === "opaque-a" &&
+					accounts[0].credential.refresh === "r-a" &&
+					accounts[1].credential.access === "opaque-b" &&
+					accounts[1].credential.refresh === "r-b" &&
+					mock.stored.get("openai")?.refresh === "external-refresh" &&
+					readFileSync(files.configFile, "utf8") === configBeforeShutdown &&
+					!JSON.stringify(mock.notifications).includes("external-refresh") &&
+					!JSON.stringify(mock.notifications).includes("external-live"),
+				JSON.stringify({
+					ownedBefore,
+					accounts: accounts.map((entry) => [entry.name, entry.credential.access, entry.credential.refresh]),
+					configChanged: readFileSync(files.configFile, "utf8") !== configBeforeShutdown,
+					notifications: mock.notifications,
+				}),
+			);
+		}
+
+		// #1: immediate post-modify() capture must not alias a changed, unattributable replacement to A.
+		{
+			const files = scenario("v021-post-modify-replacement", {
+				providers: [{ name: "openai", accounts: [account("A"), account("B")] }],
+			});
+			let mock;
+			mock = makeMock({
+				providers: oauthRegistry(),
+				stored: {},
+				activeProvider: "openai",
+				afterModify(providerId) {
+					if (providerId === "openai") {
+						mock.setStored(
+							providerId,
+							makeOAuth({
+								access: "replacement-access",
+								refresh: "replacement-refresh",
+								expires: 9_000_000_000_999,
+							}),
+						);
+					}
+				},
+			});
+			await startSession(mock);
+			const runtime = mock.controller.getRuntimes().get("openai");
+			const accounts = readConfig(files.configFile).providers[0].accounts;
+			check(
+				"v021 post-modify replacement: changed unattributable credential does not overwrite installed A",
+				runtime?.installed?.name === "A" &&
+					accounts[0].credential.access === "opaque-a" &&
+					accounts[0].credential.refresh === "r-a" &&
+					accounts[1].credential.access === "opaque-b" &&
+					mock.stored.get("openai")?.refresh === "replacement-refresh" &&
+					mock.storeCalls.modifies === 1 &&
+					mock.notifications.some((entry) => entry.kind === "warning" && /not saving|does not match/.test(entry.message)) &&
+					!JSON.stringify(mock.notifications).includes("replacement-refresh") &&
+					!JSON.stringify(mock.notifications).includes("replacement-access"),
+				JSON.stringify({
+					installed: runtime?.installed,
+					accounts: accounts.map((entry) => [entry.name, entry.credential.access, entry.credential.refresh]),
+					account: accounts[0].credential,
+					storedRefresh: mock.stored.get("openai")?.refresh,
+					modifies: mock.storeCalls.modifies,
+					notifications: mock.notifications,
+				}),
+			);
+		}
+
+		// #2: consecutive pre-dispatch refresh failures charge the installed account and rotate cleanly.
+		{
+			scenario("v021-refresh-failures", {
+				providers: [{ name: "openai", accounts: [account("A"), account("B"), account("C")] }],
+			});
+			const mock = makeMock({
+				providers: oauthRegistry(),
+				stored: { openai: makeOAuth(account("A").credential) },
+				activeProvider: "openai",
+			});
+			await startSession(mock);
+			const runtime = mock.controller.getRuntimes().get("openai");
+			await mock.call("before_provider_request", { type: "before_provider_request", payload: {} }, mock.ctx);
+			await mock.call("after_provider_response", { type: "after_provider_response", status: 200, headers: {} }, mock.ctx);
+			await mock.call("message_end", successMessage("openai"), mock.ctx);
+			await mock.call("message_end", errorMessage("openai", "OAuth refresh failed: invalid_grant"), mock.ctx);
+			const afterFirst = {
+				installed: runtime?.installed?.name,
+				keys: runtime?.keys.map((key) => [key.name, key.failures]),
+			};
+			await mock.call("message_end", errorMessage("openai", "OAuth refresh failed: invalid_grant"), mock.ctx);
+			const keys = runtime?.keys.map((key) => [key.name, key.failures]);
+			check(
+				"v021 pre-dispatch refresh failures: A success -> A failure -> B failure rotates to C (A=1, B=1, C=0)",
+				afterFirst.installed === "B" &&
+					JSON.stringify(afterFirst.keys) === JSON.stringify([["A", 1], ["B", 0], ["C", 0]]) &&
+					runtime?.installed?.name === "C" &&
+					JSON.stringify(keys) === JSON.stringify([["A", 1], ["B", 1], ["C", 0]]),
+				JSON.stringify({ afterFirst, installed: runtime?.installed, keys }),
+			);
+		}
+
+		// #4: a quota worker retired by reload still releases its own claim.
+		{
+			const POOL_A = "opaque-pool-key-claim-a";
+			const endpoint = (url) => ({ url, authFrom: "key", concurrency: 1, timeoutMs: 5_000 });
+			const provider = (url) => ({
+				name: "fireworks",
+				keys: [{ name: "A", value: POOL_A }],
+				quota: {
+					from: ["endpoint"],
+					endpoint: endpoint(url),
+					quotas: [{ id: "w", primary: true, usedPct: "p" }],
+				},
+			});
+			const files = scenario("v021-quota-claim-release", {
+				providers: [provider("https://quota-claim-old.example.test/usage")],
+			});
+			const mock = makeMock({ providers: { fireworks: defaultProvider("fireworks") }, activeProvider: "fireworks" });
+			await mock.controller.prepare(mock.ctx);
+			const originalFetch = globalThis.fetch;
+			let releaseProbe;
+			let probeStarted;
+			const seen = new Promise((resolve) => {
+				probeStarted = resolve;
+			});
+			globalThis.fetch = async () => {
+				await new Promise((resolve) => {
+					releaseProbe = resolve;
+					probeStarted();
+				});
+				return {
+					ok: true,
+					status: 200,
+					headers: { get: () => null },
+					json: async () => ({ p: 30 }),
+					text: async () => JSON.stringify({ p: 30 }),
+				};
+			};
+			try {
+				const refreshPromise = mock.controller.refreshQuota(mock.ctx, { force: true, all: true });
+				await seen;
+				const { leaseDir } = await import("../src/config.ts");
+				const { QuotaCacheStore } = await import("../src/quota-cache.ts");
+				const store = new QuotaCacheStore(leaseDir());
+				const claimFile = store.claimFile("fireworks", "A");
+				const claimedByUs =
+					existsSync(claimFile) && readFileSync(claimFile, "utf8").trim() === String(process.pid);
+				writeFileSync(
+					files.configFile,
+					JSON.stringify({ providers: [provider("https://quota-claim-new.example.test/usage")] }, null, 2),
+				);
+				await mock.controller.reloadAll(mock.ctx);
+				releaseProbe();
+				await refreshPromise;
+				check(
+					"v021 quota claim release: a worker retired by reload releases its own claim",
+					claimedByUs && !existsSync(claimFile),
+					JSON.stringify({ claimedByUs, claimStill: existsSync(claimFile) }),
 				);
 			} finally {
 				globalThis.fetch = originalFetch;

@@ -204,6 +204,30 @@ table("isOAuthCredential", [
 		leakedInstall.ok ? "ok" : leakedInstall.error,
 	);
 	check("captureCredential returns undefined instead of throwing", (await captureCredential(throwing, "openai")) === undefined);
+{
+	// v0.2.1 #3: arbitrary store exceptions can quote the existing credential, an incoming
+	// id_token, or malformed auth.json contents; the returned error must be fixed and silent.
+	const EXISTING_SECRET = "opaque-existing-store-secret-51e2";
+	const ID_TOKEN = "opaque-incoming-id-token-72f9";
+	const MALFORMED_EXCERPT = '{"openai":{"type":"oauth","access":"malformed-json-secret-93ab"';
+	const secretStore = {
+		read: async () => ({ type: "oauth", access: EXISTING_SECRET, refresh: "opaque-existing-refresh", expires: FAR_FUTURE }),
+		modify: async () => {
+			throw new Error(
+				`failed to parse auth.json: ${MALFORMED_EXCERPT} (existing=${EXISTING_SECRET}, id_token=${ID_TOKEN})`,
+			);
+		},
+	};
+	const secretInstall = await installCredential(secretStore, "openai", { ...VALID, id_token: ID_TOKEN });
+	check(
+		"v021 #3 installCredential returns a fixed error for store exceptions hiding existing secret, id_token, or malformed auth.json",
+		secretInstall.ok === false &&
+			typeof secretInstall.error === "string" &&
+			secretInstall.error.length > 0 &&
+			!/opaque-existing|opaque-incoming|malformed-json|auth\.json|id_token|existing=/.test(secretInstall.error),
+		secretInstall.ok ? "ok" : secretInstall.error,
+	);
+}
 }
 
 {
