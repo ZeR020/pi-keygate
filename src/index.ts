@@ -698,7 +698,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	const generations = new Map<string, number>();
 	/** Per provider: the credential each request still in flight went out with (FIFO). */
 	const inFlight = new Map<string, RequestIdentity[]>();
-	/** Per provider: the credential that served the latest answered request. */
+	/** Per provider: the credential that served the latest answered response, until message_end consumes it. */
 	const lastServed = new Map<string, RequestIdentity>();
 	/** Per provider: overlapping requests cannot be attributed safely without request IDs. */
 	const ambiguousRequests = new Set<string>();
@@ -1007,14 +1007,17 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 
 	/**
 	 * Which credential the request a `message_end` describes was sent with: the latest
-	 * unanswered one, else the one the last response came from. Undefined is "no request
-	 * was observed", not "no credential".
+	 * genuinely unanswered request in flight, else the response whose message_end has not
+	 * consumed it yet. A historical lastServed is never reused for a newer pre-dispatch
+	 * failure. Undefined is "no request was observed", not "no credential".
 	 */
 	function servedRequest(providerId: string): RequestIdentity | undefined {
 		const pending = inFlight.get(providerId);
 		const latest = pending?.[pending.length - 1];
 		if (latest) return latest;
-		return lastServed.get(providerId);
+		const answered = lastServed.get(providerId);
+		if (answered !== undefined) lastServed.delete(providerId);
+		return answered;
 	}
 
 	function forgetRequests(): void {
@@ -1539,9 +1542,14 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			identityPath: rt.identityPath,
 		});
 		const picked =
-			attribution.kind === "match" || attribution.kind === "active-fallback"
+			attribution.kind === "match"
 				? rt.keys[attribution.index]
-				: undefined;
+				: attribution.kind === "active-fallback" &&
+						entry?.credential !== undefined &&
+						sameCredential(entry.credential, live) &&
+						rt.keys[attribution.index] === entry
+					? rt.keys[attribution.index]
+					: undefined;
 		if (!picked) {
 			const where =
 				attribution.kind === "ambiguous"
@@ -1721,8 +1729,12 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	async function releaseAccount(providerId: string, rt: ProviderRuntime): Promise<void> {
 		if (!storeApi) return;
 		const stored = await readCredential(storeApi, providerId);
-		await captureAccount(rt, installedEntry(rt), true, stored);
-		await captureDrift(rt, stored);
+		const previous = installedEntry(rt);
+		// Reconcile first: an unmatched external login must not be written into the old slot.
+		const drift = await captureDrift(rt, stored);
+		if (drift.kind !== "unmatched") {
+			await captureAccount(rt, previous ?? installedEntry(rt), true, stored);
+		}
 		markReleased(rt);
 		const detail =
 			stored.kind === "oauth"
@@ -1811,7 +1823,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				driftUnknownReported.add(warnKey);
 				notify(
 					uiCtx,
-					`🔑 keygate: not saving pi's current ${rt.providerId} login — it matches more than one pool account (${attribution.names.join(", ")}) via ${attribution.via}. Nothing was written; set "identityPath" to disambiguate.`,
+					`🔑 keygate: not saving pi's current ${rt.providerId} login — it ambiguously matches more than one pool account (${attribution.names.join(", ")}) via ${attribution.via}. Nothing was written; set "identityPath" to disambiguate.`,
 					"warning",
 				);
 			}
@@ -2730,7 +2742,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 							cache.store.save(next);
 						}
 					} finally {
-						if (claimed && poolCurrent()) cache?.store.release(rt.providerId, entry.name);
+						if (claimed) cache?.store.release(rt.providerId, entry.name);
 					}
 					if (!result.snapshot) {
 						failures[position] = result.error ?? "no reading";
@@ -2854,6 +2866,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		}
 		if (msg.stopReason !== "error") {
 			const okProvider = msgProvider ?? servingProviderId(ctx);
+			if (okProvider) lastServed.delete(okProvider);
 			const okRuntime = okProvider ? runtimes.get(okProvider) : undefined;
 			if (okRuntime) {
 				okRuntime.pendingContinue = false;

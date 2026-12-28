@@ -13,7 +13,6 @@ import { execSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { sanitizeErrorText } from "./quota.ts";
 import type { OAuthCredential } from "./types.ts";
 
 export type { OAuthCredential };
@@ -304,9 +303,14 @@ export async function installCredential(
 		});
 		return { ok: true, installed: !kept };
 	} catch (error) {
+		const message = error instanceof Error ? error.message : "";
 		return {
 			ok: false,
-			error: sanitizeErrorText(error, [credential.access, credential.refresh]),
+			// Arbitrary store failures may quote the existing credential, an incoming id_token or
+			// malformed auth.json contents; only fixed, non-echoing text leaves this function.
+			error: /read-only/i.test(message)
+				? "pi's credential store is read-only"
+				: "could not write pi's credential store",
 		};
 	}
 }
