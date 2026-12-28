@@ -23,10 +23,10 @@
 // Nothing touches ~/.pi.
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import {
 	OAUTH_ACCOUNTS,
@@ -40,19 +40,33 @@ import {
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..");
-const FIXTURE = join(HERE, "fixture");
+/** The tracked fixture directory: extension sources only, never written to. */
+const SOURCES = join(HERE, "fixture");
+/**
+ * Every mutable file of one run — agent dir, keygate config and state, leases, quota cache,
+ * trace and logs — lives under a private root, so independent invocations of this suite
+ * (two shells, two workers) never overwrite each other's credentials, leases or trace.
+ * `KR_TEST_ROOT` pins it; otherwise a fresh temp directory is created per process. It is
+ * left in place when the run ends: it is what a failing case can be read from.
+ */
+const RUN_ROOT = process.env.KR_TEST_ROOT ?? mkdtempSync(join(tmpdir(), "pi-keygate-e2e-"));
+if (RUN_ROOT === SOURCES || RUN_ROOT.startsWith(`${SOURCES}/`)) {
+	console.error(`refusing to run inside the tracked fixture directory: ${RUN_ROOT}`);
+	process.exit(1);
+}
+const FIXTURE = join(RUN_ROOT, "fixture");
 const AGENT_DIR = join(FIXTURE, "agent");
 const PI_HOME = join(FIXTURE, "pi-home");
 const KEYGATE_CONFIG = join(PI_HOME, "pi-keygate.json");
 const KEYGATE_STATE = join(PI_HOME, "pi-keygate-state.json");
-const ARTIFACTS = join(HERE, "artifacts");
+const ARTIFACTS = join(RUN_ROOT, "artifacts");
 const TRACE = join(ARTIFACTS, "trace.log");
 const SERVER_LOG = join(ARTIFACTS, "server.log");
 const EXTENSION_ENTRY = join(ROOT, "src", "index.ts");
 /** The OAuth-only fixture provider, loaded in addition to the extension. */
-const OAUTH_PROVIDER = join(HERE, "fixture", "oauth-provider.ts");
+const OAUTH_PROVIDER = join(SOURCES, "oauth-provider.ts");
 /** The virtual/router fixture provider for router-model cases. */
-const ROUTER_PROVIDER = join(HERE, "fixture", "router-provider.ts");
+const ROUTER_PROVIDER = join(SOURCES, "router-provider.ts");
 /** Written by the fixture's refreshToken hook ("did pi refresh, and when"). */
 const OAUTH_LOG = join(ARTIFACTS, "oauth.log");
 /** The REAL user auth.json. The suite asserts this is byte-identical. */
@@ -184,6 +198,8 @@ async function freePort() {
 	});
 }
 const PI_TIMEOUT_MS = Number(process.env.KR_TEST_TIMEOUT ?? 120_000);
+/** How long the mid-session /login write waits after the first request before it lands. */
+const MID_SESSION_LOGIN_WRITE_DELAY_MS = 1_500;
 const BASELINE_KEY = "sk-models-json-baseline";
 
 const argv = process.argv.slice(2);
@@ -968,9 +984,12 @@ async function runPiRpc(prompts, extraEnv, opts = {}) {
 				}
 			}
 			if (finished) return;
-			if (opts.afterBoot) await opts.afterBoot();
+			const gate = opts.afterBoot === undefined ? undefined : await opts.afterBoot();
 			if (finished) return;
-			for (const prompt of prompts) {
+			for (const [index, prompt] of prompts.entries()) {
+				// A case may return a gate from afterBoot: prompt `index` must not be sent
+				// before whatever afterBoot started has landed (e.g. a mid-session /login write).
+				if (typeof gate === "function") await gate(index);
 				if (finished) return;
 				const before = events.length;
 				if (typeof prompt === "string") {
@@ -1298,15 +1317,24 @@ const cases = [
 		// The user runs /login with a different key while keygate has pool key A installed.
 		// Once the first turn is on pool key A, the user runs /login with a different key.
 		afterBoot: async () => {
-			void (async () => {
+			// The write cannot start before the first turn (it waits for that request to reach
+			// the server), so it runs beside the prompts. The second prompt must not be sent
+			// before it has landed: the returned gate is awaited before prompt 2.
+			const written = (async () => {
 				const deadline = Date.now() + 60_000;
 				while (Date.now() < deadline && chatHits(await serverRequestLog()).length < 1) await sleep(50);
+				// Deliberately slow: with a fixed pause instead of a gate, the second prompt
+				// would already be on its way and the case would only pass by timing luck.
+				await sleep(MID_SESSION_LOGIN_WRITE_DELAY_MS);
 				writeFileSync(
 					join(AGENT_DIR, "auth.json"),
 					JSON.stringify({ krtest: { type: "api_key", key: "opaque-login-key-2" } }, null, 2) + "\n",
 					"utf8",
 				);
 			})();
+			return async (index) => {
+				if (index === 1) await written;
+			};
 		},
 		prompts: ["Reply with exactly: PONG", "Reply with exactly: PONG"],
 		plan: { default: "ok", text: "PONG" },
@@ -2673,7 +2701,8 @@ async function main() {
 	console.log(`extension      ${EXTENSION_ENTRY}`);
 	console.log(`fake server    ${BASE}`);
 	console.log(`pi agent dir   ${AGENT_DIR}`);
-	console.log(`keygate cfg  ${KEYGATE_CONFIG}\n`);
+	console.log(`keygate cfg  ${KEYGATE_CONFIG}`);
+	console.log(`run root       ${RUN_ROOT} (private to this process; left in place)\n`);
 
 	const selected = filters.length ? cases.filter((c) => filters.some((f) => c.name.includes(f))) : cases;
 	if (selected.length === 0) {
@@ -2761,6 +2790,11 @@ async function main() {
 		};
 
 		const problems = [];
+		// A child killed by the timeout never finished its work: what it managed to write can
+		// satisfy every assertion by accident, so a timeout fails the case on its own.
+		for (const [index, run] of runs.entries()) {
+			if (run.pi.timedOut) problems.push(`pi timed out after ${PI_TIMEOUT_MS}ms (run ${index + 1} of ${runs.length})`);
+		}
 		let checks = [];
 		try {
 			checks = c.expect(ctx);

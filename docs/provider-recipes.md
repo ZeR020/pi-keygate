@@ -76,9 +76,11 @@ is needed; the endpoint reports percentages and never amounts, so a bar is the h
 the flag turning true do not always happen on the same request. Nothing here sets `kind` because
 both buckets are windows, which is the default.
 
-The endpoint is read-only, costs nothing, counts against no rate limit, and its answer may be
-cached for 15 seconds, so the default 60-second TTL already asks four times less often than the data
-changes. `reset_at` is `null` until the first `:free` request opens the window; that reads as "no
+The endpoint is read-only, costs nothing, and its answer may be cached for 15 seconds, so the default
+60-second TTL already asks four times less often than the data changes. It does edge-limit checks per
+address — about six a minute — which is why [quota.md](quota.md) recommends
+`"onerror": { "maxRetries": 3, "retryUsing": ["wait"] }` when several entries are read in one sweep.
+`reset_at` is `null` until the first `:free` request opens the window; that reads as "no reset
 reset instant yet" rather than as a failure.
 
 ## Anthropic (OAuth) — the endpoint

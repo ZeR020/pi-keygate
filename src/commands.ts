@@ -34,7 +34,7 @@ import type {
 	ProviderConfig,
 	TriggerPolicy,
 } from "./types.ts";
-import { STORED_LOGIN_LABEL, STORED_LOGIN_NAME, STORED_LOGIN_SHORT } from "./types.ts";
+import { STORED_LOGIN_ALIASES, STORED_LOGIN_LABEL, STORED_LOGIN_NAME, STORED_LOGIN_SHORT } from "./types.ts";
 import { promptMaskedKey } from "./tui.ts";
 
 // ---------------------------------------------------------------------------
@@ -80,19 +80,84 @@ export interface ParsedCommandArgs {
 	sub: Subcommand | "tui";
 	args: string[];
 	usage: string;
+	/** Set when the text cannot be read as a command; the dispatcher reports it and stops. */
+	error?: string;
 }
+
+/** Words already closed by whitespace, plus the word still open at the very end of the text. */
+interface ScannedArgs {
+	words: string[];
+	trailing?: { text: string; unterminated: boolean };
+}
+
+/**
+ * Split command text into words. A word wrapped in `"` or `'` stays one word, so a pool or
+ * entry name and a file path may contain spaces; inside quotes `\` escapes that quote or
+ * itself and is literal otherwise (Windows paths). Quotes inside an unquoted word are literal.
+ *
+ * Names may contain spaces (bulk import keeps `label=key` labels whole), and a name that
+ * arrived unquoted as two words must never be read as its first word alone — the handlers
+ * refuse extra words instead.
+ */
+function scanArgs(text: string): ScannedArgs {
+	const words: string[] = [];
+	let index = 0;
+	while (index < text.length) {
+		while (index < text.length && /\s/.test(text[index] as string)) index += 1;
+		if (index >= text.length) break;
+		let quote: '"' | "'" | undefined =
+			text[index] === '"' || text[index] === "'" ? (text[index] as '"' | "'") : undefined;
+		if (quote !== undefined) index += 1;
+		let word = "";
+		while (index < text.length) {
+			const char = text[index] as string;
+			if (quote !== undefined) {
+				const next = text[index + 1];
+				if (char === "\\" && (next === quote || next === "\\")) {
+					word += next;
+					index += 2;
+					continue;
+				}
+				if (char === quote) {
+					quote = undefined;
+					index += 1;
+					continue;
+				}
+				word += char;
+				index += 1;
+				continue;
+			}
+			if (/\s/.test(char)) break;
+			word += char;
+			index += 1;
+		}
+		if (quote !== undefined) return { words, trailing: { text: word, unterminated: true } };
+		if (index >= text.length) return { words, trailing: { text: word, unterminated: false } };
+		words.push(word);
+	}
+	return { words };
+}
+
+/** Quote a word for a completion value when it would otherwise read as two words. */
+function completionWord(value: string): string {
+	return /\s/.test(value) ? `"${value.replace(/[\\"]/g, (char) => `\\${char}`)}"` : value;
+}
+
+const UNTERMINATED_QUOTE = "unterminated quote";
 
 /** Parse the raw text after `/keygate`; a bare command selects the TUI. */
 export function parseCommandArgs(args: string): ParsedCommandArgs {
-	const tokens = String(args ?? "").trim().split(/\s+/).filter(Boolean);
+	const scan = scanArgs(String(args ?? ""));
+	const tokens = [...scan.words, ...(scan.trailing === undefined ? [] : [scan.trailing.text])];
+	const error = scan.trailing?.unterminated === true ? UNTERMINATED_QUOTE : undefined;
 	const first = tokens[0]?.toLowerCase() ?? "";
 	if (!first) return { sub: "tui", args: [], usage: USAGE.tui };
 	if (first === "--help" || first === "-h") return { sub: "help", args: [], usage: USAGE.help };
 	if (!(SUBCOMMANDS as readonly string[]).includes(first)) {
-		return { sub: "status", args: tokens, usage: USAGE.status };
+		return { sub: "status", args: tokens, usage: USAGE.status, ...(error === undefined ? {} : { error }) };
 	}
 	const sub = first as Subcommand;
-	return { sub, args: tokens.slice(1), usage: USAGE[sub] };
+	return { sub, args: tokens.slice(1), usage: USAGE[sub], ...(error === undefined ? {} : { error }) };
 }
 
 export const COMMAND_HELP = [
@@ -336,16 +401,15 @@ export function commandCompletions(
 	prefix: string,
 	pools: readonly ProviderConfig[],
 ): CommandCompletion[] | null {
-	const parts = prefix.split(/\s+/);
-	const typing = !/\s$/.test(prefix) && prefix.length > 0;
-	const done = (typing ? parts.slice(0, -1) : parts).filter(Boolean);
-	const current = (typing ? (parts[parts.length - 1] ?? "") : "").toLowerCase();
+	const scan = scanArgs(String(prefix ?? ""));
+	const done = scan.words;
+	const current = (scan.trailing?.text ?? "").toLowerCase();
 	const items = (matches: CommandCompletion[]) => (matches.length > 0 ? matches : null);
 	const poolItems = (sub: string): CommandCompletion[] =>
 		pools
 			.filter((pool) => pool.name.toLowerCase().startsWith(current))
 			.map((pool) => ({
-				value: `${sub} ${pool.name} `,
+				value: `${sub} ${completionWord(pool.name)} `,
 				label: pool.name,
 				description: pool.kind === "oauth" ? "oauth pool" : "keys pool",
 			}));
@@ -375,7 +439,8 @@ export function commandCompletions(
 		if (done.length === 1) {
 			const candidates = [
 				{ name: "global", description: "global trigger defaults" },
-				...pools.map((pool) => ({
+				// A pool literally named `global` cannot be addressed: the name selects the global defaults.
+				...pools.filter((pool) => pool.name !== "global").map((pool) => ({
 					name: pool.name,
 					description: pool.kind === "oauth" ? "oauth pool" : "keys pool",
 				})),
@@ -384,14 +449,14 @@ export function commandCompletions(
 				candidates
 					.filter((candidate) => candidate.name.toLowerCase().startsWith(current))
 					.map((candidate) => ({
-						value: `triggers ${candidate.name} `,
+						value: `triggers ${completionWord(candidate.name)} `,
 						label: candidate.name,
 						description: candidate.description,
 					})),
 			);
 		}
 		if (done.length === 2) {
-			const provider = done[1] ?? "";
+			const provider = completionWord(done[1] ?? "");
 			return items(
 				TRIGGER_KEYS.filter((key) => key.toLowerCase().startsWith(current)).map((key) => ({
 					value: `triggers ${provider} ${key} `,
@@ -424,12 +489,12 @@ export function commandCompletions(
 		const entries = pool.kind === "oauth" ? (pool.accounts ?? []) : (pool.keys ?? []);
 		const candidates = [
 			...entries.map((entry) => ({
-				value: `enable ${pool.name} ${entry.name}`,
+				value: `enable ${completionWord(pool.name)} ${completionWord(entry.name)}`,
 				label: entry.name,
 				description: pool.kind === "oauth" ? "existing account" : "existing key",
 			})),
 			{
-				value: `enable ${pool.name} --all`,
+				value: `enable ${completionWord(pool.name)} --all`,
 				label: "--all",
 				description: "re-enable every exhausted entry",
 			},
@@ -457,7 +522,7 @@ export function commandCompletions(
 		if (!"--all".startsWith(current)) return null;
 		return items([
 			{
-				value: `quota ${pool.name} --all`,
+				value: `quota ${completionWord(pool.name)} --all`,
 				label: "--all",
 				description: "probe every entry for fresh readings",
 			},
@@ -470,7 +535,7 @@ export function commandCompletions(
 				.filter((value) => !(value === "quota-first" && pool.quota === undefined))
 				.filter((value) => value.startsWith(current))
 				.map((value) => ({
-					value: `strategy ${pool.name} ${value}`,
+					value: `strategy ${completionWord(pool.name)} ${value}`,
 					label: value,
 					description: STRATEGY_DESCRIPTIONS[value],
 				})),
@@ -482,7 +547,7 @@ export function commandCompletions(
 		entries
 			.filter((entry) => entry.name.toLowerCase().startsWith(current))
 			.map((entry) => ({
-				value: `${sub} ${pool.name} ${entry.name}`,
+				value: `${sub} ${completionWord(pool.name)} ${completionWord(entry.name)}`,
 				label: entry.name,
 				description:
 					sub === "add" ? (pool.kind === "oauth" ? "existing account" : "existing key") : undefined,
@@ -519,8 +584,20 @@ function notify(
 	emit(ctx, `🔑 keygate: ${message}`, kind);
 }
 
-function usageWarning(ctx: ExtensionContext, parsed: ParsedCommandArgs): void {
-	notify(ctx, `usage — /keygate ${parsed.usage}`, "warning");
+function usageWarning(ctx: ExtensionContext, parsed: ParsedCommandArgs, detail?: string): void {
+	notify(ctx, `usage — /keygate ${parsed.usage}${detail === undefined ? "" : ` (${detail})`}`, "warning");
+}
+
+const SPACED_WORD_HINT = 'quote a name or path that contains spaces, e.g. "work west"';
+
+/**
+ * Refuse extra words instead of reading the first one as the name. Every command with
+ * operands gates on this: a name like `work west` must never land on an entry called `work`.
+ */
+function tooManyArgs(ctx: ExtensionContext, parsed: ParsedCommandArgs, max: number): boolean {
+	if (parsed.args.length <= max) return false;
+	usageWarning(ctx, parsed, `got ${parsed.args.length} arguments; ${SPACED_WORD_HINT}`);
+	return true;
 }
 
 function onOff(value: boolean): string {
@@ -579,7 +656,13 @@ function authSource(ctx: ExtensionContext, providerId: string): string {
 	}
 }
 
-type PoolEntryInput = { name: string; value?: string; credential?: OAuthCredential };
+type PoolEntryInput = {
+	name: string;
+	value?: string;
+	credential?: OAuthCredential;
+	/** The credential this call planned against; an account update verifies it under the write lock. */
+	expected?: OAuthCredential | undefined;
+};
 
 interface CommitOutcome {
 	ok: boolean;
@@ -594,8 +677,9 @@ async function commitPoolEntry(
 	poolName: string,
 	action: "add" | "update",
 	entry: PoolEntryInput,
+	opts?: { identityPath?: string | undefined },
 ): Promise<CommitOutcome> {
-	const result = writeBackPoolEntry(poolName, action, entry);
+	const result = writeBackPoolEntry(poolName, action, entry, opts);
 	if ("error" in result) return { ok: false, error: result.error };
 	if (result.updated > 0) await controller.reloadAll(ctx);
 	return { ok: true, updated: result.updated };
@@ -611,6 +695,7 @@ async function handleStatus(
 	controller: KeyGateController,
 ): Promise<void> {
 	const wanted = parsed.args[0];
+	if (tooManyArgs(ctx, parsed, 1)) return;
 	if (wanted?.startsWith("--")) {
 		usageWarning(ctx, parsed);
 		return;
@@ -657,16 +742,17 @@ async function handleStatus(
 	const now = Date.now();
 	for (const [provider, rt] of runtimes) {
 		if (providerId && provider !== providerId) continue;
-		const current =
-			rt.installed?.name === STORED_LOGIN_NAME ? undefined : rt.currentIndex >= 0 ? rt.keys[rt.currentIndex] : undefined;
+		// `installed` is the credential in effect; `currentIndex` is only the last selection
+		// (a rotation anchor), and must never read as active on its own.
+		const current = rt.keys.find((key) => key.name === rt.installed?.name);
 		const source = authSource(ctx, provider);
 		const login = rt.storedLogin;
 		const onLogin = login !== undefined && rt.installed?.name === STORED_LOGIN_NAME;
-		const installed = rt.kind === "oauth" ? rt.installed !== undefined : source === "runtime";
+		const installed = rt.installed !== undefined;
 		// For a keys pool the source line says in words where the key in use comes from.
 		const sourceLabel =
 			rt.kind === "keys" ? (onLogin ? STORED_LOGIN_LABEL : installed ? "pool (pi-keygate.json)" : source) : source;
-		const activeName = onLogin ? STORED_LOGIN_SHORT : (rt.installed?.name ?? current?.name);
+		const activeName = onLogin ? STORED_LOGIN_SHORT : current?.name;
 		const strategySuffix = rt.strategy !== "failover" ? `, strategy: ${rt.strategy}` : "";
 		const pinnedSuffix = rt.pinned ? ", pinned" : "";
 		lines.push("");
@@ -722,7 +808,7 @@ async function handleStatus(
 				`    ${marker} ${key.name}${identity}  uses=${key.uses} fails=${key.failures} ${status}${available}${lease}`,
 			);
 		}
-		const reading = onLogin ? login?.quota : rt.keys[rt.currentIndex]?.quota;
+		const reading = onLogin ? login?.quota : current?.quota;
 		if (reading) {
 			const primary = primaryBucket(reading);
 			const usage =
@@ -748,6 +834,7 @@ async function handleAccount(
 	controller: KeyGateController,
 ): Promise<void> {
 	const [wanted, label] = parsed.args;
+	if (tooManyArgs(ctx, parsed, 2)) return;
 	if (!wanted) {
 		usageWarning(ctx, parsed);
 		return;
@@ -769,7 +856,8 @@ async function handleAccount(
 		return;
 	}
 	if (!label) {
-		const active = rt.currentIndex >= 0 ? rt.keys[rt.currentIndex]?.name : undefined;
+		// The credential in effect, not the last selection.
+		const active = rt.installed?.name === STORED_LOGIN_NAME ? STORED_LOGIN_SHORT : rt.installed?.name;
 		notify(
 			ctx,
 			`${found.providerId} (${rt.kind}) — active: ${active ?? "(none)"}\n` +
@@ -830,8 +918,8 @@ async function handleKeysAdd(
 ): Promise<void> {
 	const requestedName = parsed.args[1]?.trim() || undefined;
 	// Never `ctx.ui.input` for a secret: it renders what is typed, so the key would sit on
-	// screen, in scrollback and in recordings. The masked prompt shows only the last four
-	// characters, and the whole line is the key — one containing `=` is never cut in two.
+	// screen, in scrollback and in recordings. The masked prompt shows nothing of the key
+	// while it is entered; the whole line is the key — one containing `=` is never cut in two.
 	const prompt = await promptMaskedKey(ctx, {
 		title: `API key for ${poolName}${requestedName ? `/${requestedName}` : ""}`,
 	});
@@ -958,10 +1046,17 @@ async function handleOAuthAdd(
 				}
 			}
 		}
-		const updated = await commitPoolEntry(ctx, controller, poolName, "update", {
-			name: target.name,
-			credential,
-		});
+		const updated = await commitPoolEntry(
+			ctx,
+			controller,
+			poolName,
+			"update",
+			// The guard proves this write still targets the credential the plan was made against:
+			// disk holding `expected` is this write, and anything else must be the same account
+			// (read through this pool's `identityPath`).
+			{ name: target.name, credential, expected: target.credential },
+			{ identityPath },
+		);
 		if (!updated.ok) {
 			notify(ctx, `could not update ${configPath()} — ${updated.error}.`, "warning");
 			return;
@@ -989,10 +1084,14 @@ async function handleOAuthAdd(
 				return;
 			}
 		}
-		const added = await commitPoolEntry(ctx, controller, poolName, "add", {
-			name: generated.name,
-			credential,
-		});
+		const added = await commitPoolEntry(
+			ctx,
+			controller,
+			poolName,
+			"add",
+			{ name: generated.name, credential },
+			{ identityPath },
+		);
 		if (!added.ok) {
 			notify(ctx, `could not update ${configPath()} — ${added.error}.`, "warning");
 			return;
@@ -1055,6 +1154,7 @@ async function handleAdd(
 	controller: KeyGateController,
 ): Promise<void> {
 	const wanted = parsed.args[0];
+	if (tooManyArgs(ctx, parsed, 2)) return;
 	if (!wanted) {
 		usageWarning(ctx, parsed);
 		return;
@@ -1086,7 +1186,12 @@ async function handleImport(
 	// `--raw` reads every line as one whole key (keeping `=` and `#`); without it the
 	// labeled parser reads `key` or `label=key` and skips `#` comments.
 	const raw = parsed.args.includes("--raw");
-	const [wanted, filePath] = parsed.args.filter((arg) => arg !== "--raw");
+	const operands = parsed.args.filter((arg) => arg !== "--raw");
+	if (operands.length > 2) {
+		usageWarning(ctx, parsed, `got ${operands.length} arguments; ${SPACED_WORD_HINT}`);
+		return;
+	}
+	const [wanted, filePath] = operands;
 	if (!wanted || !filePath) {
 		usageWarning(ctx, parsed);
 		return;
@@ -1133,12 +1238,32 @@ async function handleEnable(
 	controller: KeyGateController,
 ): Promise<void> {
 	const wanted = parsed.args[0];
-	if (!wanted || parsed.args.length > 2) {
+	if (tooManyArgs(ctx, parsed, 2)) return;
+	if (!wanted) {
 		usageWarning(ctx, parsed);
 		return;
 	}
 	const labelArg = parsed.args[1];
 	const name = labelArg === "--all" ? undefined : labelArg;
+	if (name !== undefined && STORED_LOGIN_ALIASES.includes(name)) {
+		// The controller reads these names as pi's /login key. When the pool really holds an
+		// entry with that name, re-enabling by name would hit the wrong credential.
+		const found = controller.findPool(ctx, wanted);
+		const entries = found
+			? found.pool.kind === "oauth"
+				? (found.pool.accounts ?? [])
+				: (found.pool.keys ?? [])
+			: [];
+		if (entries.some((entry) => entry.name === name)) {
+			notify(
+				ctx,
+				`"${name}" is also a pool key in ${found?.pool.name}: that name reaches pi's /login key, so nothing was re-enabled. ` +
+					`Use /keygate enable ${wanted} --all (every exhausted entry, this one included) or rename the pool key.`,
+				"warning",
+			);
+			return;
+		}
+	}
 	const result = await controller.enableExhausted(ctx, wanted, name);
 	if (!result.ok) {
 		notify(ctx, `could not re-enable entries in ${wanted}: ${result.error ?? "unknown error"}.`, "warning");
@@ -1165,6 +1290,15 @@ async function handleTriggers(
 	const config = controller.getConfig();
 	const globalTriggers: TriggerPolicy = config?.triggers ?? DEFAULT_TRIGGERS;
 	const first = args[0];
+	if (first?.toLowerCase() === "global" && config?.providers.some((pool) => pool.name === "global")) {
+		// The name addresses the global defaults; a pool carrying it can never be reached here,
+		// so say what this command did and did not change.
+		notify(
+			ctx,
+			'a pool named "global" exists: this command edits the global defaults, never that pool — its own overrides can only be set in pi-keygate.json.',
+			"warning",
+		);
+	}
 	if (!first) {
 		const lines = [
 			`global: ${TRIGGER_KEYS.map((key) => `${key}=${onOff(globalTriggers[key])}`).join(" ")}`,
@@ -1269,6 +1403,7 @@ async function handleRemove(
 	controller: KeyGateController,
 ): Promise<void> {
 	const [wanted, label] = parsed.args;
+	if (tooManyArgs(ctx, parsed, 2)) return;
 	if (!wanted) {
 		usageWarning(ctx, parsed);
 		return;
@@ -1305,9 +1440,12 @@ async function handleRemove(
 		);
 		return;
 	}
+	const isLast = entries.length === 1;
 	const confirmed = await ctx.ui.confirm(
 		`Remove ${matched.entry.name} from ${found.pool.name}?`,
-		"The credential is deleted from keygate.json. keygate keeps managing this provider, so pi keeps using the pool's credential for it.",
+		isLast
+			? "The credential is deleted from pi-keygate.json. This is the pool's last entry — after removal keygate has nothing to install for this provider, so pi uses its own credential again."
+			: "The credential is deleted from pi-keygate.json. keygate keeps managing this provider, so pi keeps using the pool's credential for it.",
 	);
 	if (!confirmed) {
 		notify(ctx, "nothing removed.", "info");
@@ -1318,7 +1456,11 @@ async function handleRemove(
 		notify(ctx, `could not remove ${matched.entry.name}: ${result.error ?? "unknown error"}.`, "warning");
 		return;
 	}
-	notify(ctx, `removed ${result.name ?? matched.entry.name} from ${found.pool.name}.`, "info");
+	notify(
+		ctx,
+		`removed ${result.name ?? matched.entry.name} from ${found.pool.name}.${isLast ? " The pool is empty now — pi uses its own credential for this provider." : ""}`,
+		"info",
+	);
 }
 
 async function handleStrategy(
@@ -1327,6 +1469,7 @@ async function handleStrategy(
 	controller: KeyGateController,
 ): Promise<void> {
 	const [wanted, tokenRaw] = parsed.args;
+	if (tooManyArgs(ctx, parsed, 2)) return;
 	if (!wanted) {
 		await controller.prepare(ctx);
 		const lines: string[] = [];
@@ -1444,7 +1587,12 @@ async function handleQuota(
 	controller: KeyGateController,
 ): Promise<void> {
 	const flags = parsed.args.filter((arg) => arg.startsWith("--"));
-	const wanted = parsed.args.find((arg) => !arg.startsWith("--"));
+	const operands = parsed.args.filter((arg) => !arg.startsWith("--"));
+	if (operands.length > 1) {
+		usageWarning(ctx, parsed, `got ${operands.length} arguments; ${SPACED_WORD_HINT}`);
+		return;
+	}
+	const wanted = operands[0];
 	if (flags.some((flag) => flag !== "--all")) {
 		usageWarning(ctx, parsed);
 		return;
@@ -1490,17 +1638,34 @@ async function handleQuota(
 			`  ${rt.providerId} (${rt.kind})` +
 				(rt.quotaError ? ` — last probe failed: ${sanitizeErrorText(rt.quotaError)}` : ""),
 		);
-		const rows: QuotaRow[] = rt.keys.map((key, index) => ({
-			name: key.name,
-			active: index === rt.currentIndex,
-			snapshot: key.quota,
-			error: (() => {
-				const raw =
-					controller.quotaErrorFor?.(rt.providerId, key.name) ??
-					(key.quota === undefined ? rt.quotaError : undefined);
-				return raw === undefined ? undefined : sanitizeErrorText(raw);
-			})(),
-		}));
+		const login = rt.storedLogin;
+		const onLogin = login !== undefined && rt.installed?.name === STORED_LOGIN_NAME;
+		const rows: QuotaRow[] = [
+			// pi's own /login key is not a pool entry, but while it is in effect its reading is
+			// the one that counts, so it is listed and marked.
+			...(onLogin
+				? [
+						{
+							name: STORED_LOGIN_LABEL,
+							active: true,
+							snapshot: login?.quota,
+							error: login?.quota === undefined && rt.quotaError !== undefined ? sanitizeErrorText(rt.quotaError) : undefined,
+						},
+					]
+				: []),
+			// `installed` is the credential in effect; `currentIndex` is only the last selection.
+			...rt.keys.map((key) => ({
+				name: key.name,
+				active: rt.installed?.name === key.name,
+				snapshot: key.quota,
+				error: (() => {
+					const raw =
+						controller.quotaErrorFor?.(rt.providerId, key.name) ??
+						(key.quota === undefined ? rt.quotaError : undefined);
+					return raw === undefined ? undefined : sanitizeErrorText(raw);
+				})(),
+			})),
+		];
 		if (rows.some((row) => row.snapshot === undefined)) missing = true;
 		// Rank only when at least two rows carry a rankable reading; otherwise keep
 		// the pool's config order (see compareQuotaUrgency/isRankableBucket).
@@ -1534,6 +1699,10 @@ export async function handleKeyGateCommand(
 	openTui?: OpenKeyGateTui,
 ): Promise<void> {
 	const parsed = parseCommandArgs(args);
+	if (parsed.error !== undefined) {
+		notify(ctx, `${parsed.error} — nothing was changed (usage — /keygate ${parsed.usage}; ${SPACED_WORD_HINT})`, "warning");
+		return;
+	}
 	switch (parsed.sub) {
 		case "tui":
 			if (openTui && ctx.mode === "tui" && ctx.hasUI !== false) {

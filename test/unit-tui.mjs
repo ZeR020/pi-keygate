@@ -20,6 +20,7 @@ const {
 	formatTriggerOverride,
 	openKeyGateTui,
 	renderTui,
+	parseSettingNumber,
 	settingsRows,
 } = await import("../src/tui.ts");
 let checks = 0;
@@ -41,6 +42,20 @@ const REFRESH_TOKEN = "tok-REFRESH-SECRET";
 const SECRETS = [KEY_ONE, KEY_TWO, KEY_THREE, KEY_FOUR, ACCESS_TOKEN, REFRESH_TOKEN];
 const leaked = (value) => SECRETS.some((secret) => String(value).includes(secret));
 
+/** Frame chrome around a masked row: borders, padding, the caret and the clip ellipsis. */
+const CHROME = /^[\s│╭╮╰╯─▏…]*$/;
+/**
+ * True when a masked row shows anything but its bullets: text after the mask (a rolling
+ * "last four" suffix), or — in a raw row, where the whole line is the key — text before it.
+ * Applied to every frame of a sequence, it is what a recording of that sequence would see.
+ * Labeled rows may show `label=` before the mask; that label is not the secret.
+ */
+const maskShows = (frame, labeled = false) =>
+	frame.split("\n").some((line) => {
+		const at = line.indexOf("•");
+		if (at === -1) return false;
+		return !CHROME.test(line.slice(at).replace(/^•+/, "")) || !(labeled || CHROME.test(line.slice(0, at)));
+	});
 const plainTheme = { fg: (_color, text) => text, bold: (text) => text };
 const ANSI = { accent: 36, muted: 90, success: 32, warning: 33, error: 31, dim: 2, text: 37, border: 90 };
 const ansiTheme = {
@@ -118,6 +133,7 @@ function createController() {
 		],
 		currentIndex: 1,
 		resumeIndex: 1,
+		installed: { name: "key-2", owned: true },
 		pinned: true,
 	});
 	runtimes.set("openai", {
@@ -132,6 +148,7 @@ function createController() {
 		currentIndex: 0,
 		resumeIndex: 0,
 		pinned: false,
+		installed: { name: "alice@example.com", owned: true },
 	});
 
 	const discovered = [
@@ -145,7 +162,7 @@ function createController() {
 			loggedIn: true,
 			liveCount: 1,
 			exhaustedCount: 0,
-			activeName: "alice@example.com",
+			activeName: "alice@example.com", activeSource: "pool",
 		},
 		{
 			providerId: "fireworks",
@@ -155,7 +172,7 @@ function createController() {
 			loggedIn: true,
 			liveCount: 3,
 			exhaustedCount: 1,
-			activeName: "key-2",
+			activeName: "key-2", activeSource: "pool", activeMasked: "••••2222",
 		},
 		{ providerId: "mistral", hasPool: false, authKind: "api_key", loggedIn: false, liveCount: 0, exhaustedCount: 0 },
 	];
@@ -1084,16 +1101,15 @@ try {
 		const { component } = mount(session, createCtx());
 		component.handleInput("\u001b[Z");
 		component.handleInput("\r");
-		component.handleInput("9");
-		component.handleInput("9");
+		for (const digit of "9007199254740993") component.handleInput(digit);
 		component.handleInput("\r");
 		await component.flush();
 		check(
-			"settings: out-of-range numbers are rejected with the allowed range",
+			"settings: numbers beyond the safe whole-number range are rejected, with the range",
 			local.calls.setGlobalSetting.length === 0 &&
 				session.view.editing === undefined &&
 				session.view.status?.tone === "error" &&
-				/0–10/.test(session.view.status.text),
+				/whole number, 0 or more/.test(session.view.status.text),
 			`${JSON.stringify(local.calls.setGlobalSetting)} | ${session.view.status?.text}`,
 		);
 	}
@@ -1359,15 +1375,17 @@ try {
 		const singleFrame = text(frame(dialogs["single-key"]));
 		const menuFrame = text(frame(dialogs["import-mode"]));
 		check(
-			"pasted lines preview as label=••••last4, while comments and short lines become bullets",
-			pasteFrame.includes("••••1111") &&
-				pasteFrame.includes("team-b=••••2222") &&
+			"pasted lines preview as a fixed mask with no key characters, while comments stay readable",
+			pasteFrame.includes("••••••••") &&
+				pasteFrame.includes("team-b=••••••••") &&
 				pasteFrame.includes("# comment") &&
 				!pasteFrame.includes("short") &&
-				singleFrame.includes("••••3333") &&
+				singleFrame.includes("••••••••") &&
 				!singleFrame.includes("team-c") &&
 				!leaked(pasteFrame) &&
-				!leaked(singleFrame),
+				!leaked(singleFrame) &&
+				!maskShows(pasteFrame, true) &&
+				!maskShows(singleFrame),
 			pasteFrame,
 		);
 		check(
@@ -1433,7 +1451,11 @@ try {
 			const { session: live, component } = opened(ctl);
 			component.handleInput("b");
 			component.handleInput("\r");
-			typed(component, "sk-typed-0001");
+			const typedFrames = [liveFrame(live)];
+			for (const ch of "sk-typed-0001") {
+				component.handleInput(ch);
+				typedFrames.push(liveFrame(live));
+			}
 			component.handleInput("\r");
 			component.handleInput(pasted("team-b=sk-paste-0002\r\n# note\r\n"));
 			component.handleInput("\u007f"); // backspace removes the pasted line break
@@ -1452,7 +1474,7 @@ try {
 			component.handleInput("\u0004");
 			await component.flush();
 			check(
-				"the paste card edits lines, imports with Ctrl+S and Ctrl+D, and never shows a raw key",
+				"the paste card edits lines, imports with Ctrl+S and Ctrl+D, and no frame sequence reveals a key",
 				buffer === "sk-typed-0001\nteam-b=sk-paste-0002\n# note" &&
 					backToMenu &&
 					reopened &&
@@ -1462,6 +1484,8 @@ try {
 							["fireworks", [{ name: "key-6", value: "sk-second-0003" }]],
 						]) &&
 					!leaked(whileEditing) &&
+					!typedFrames.some((frame) => maskShows(frame, true)) &&
+					!maskShows(whileEditing, true) &&
 					live.view.dialog === undefined &&
 					live.view.status?.tone === "success",
 				`${JSON.stringify(buffer)} | ${JSON.stringify(ctl.calls.addKeysBulk)} | ${live.view.status?.text}`,
@@ -1472,15 +1496,15 @@ try {
 			const ctl = createController();
 			const { session: live, component } = opened(ctl);
 			component.handleInput("n");
-			let exposed = false;
-			for (const ch of `label-1=${KEY_FOUR}`) {
+			const seen = [liveFrame(live)];
+			for (const ch of KEY_FOUR) {
 				component.handleInput(ch);
-				const shown = liveFrame(live);
-				// The preview shows the last four characters as typed, never more: anything
-				// beyond four characters of the key (`sk-live…`) would be a leak.
-				if (leaked(shown) || shown.includes("sk-live")) exposed = true;
+				seen.push(liveFrame(live));
 			}
-			const masked = liveFrame(live).includes("••••4444") && !liveFrame(live).includes("label-1");
+			// Checked on every frame of the sequence: a rolling "last four" preview hid
+			// nothing per frame, yet a recording of all frames rebuilt the whole key.
+			const exposed = leaked(text(seen)) || seen.some((frame) => maskShows(frame));
+			const masked = !exposed && liveFrame(live).includes("••••••••");
 			component.handleInput("\u001b");
 			const cancelled = live.view.dialog === undefined && ctl.calls.addKeysBulk.length === 0 && live.view.status?.text === "No key added.";
 			component.handleInput("n");
@@ -1491,15 +1515,21 @@ try {
 			component.handleInput(pasted("solo=sk-single-0009\nignored-second-line"));
 			component.handleInput("\r");
 			await component.flush();
+			// Stored: the runtime now knows the key, and only now may its last four show.
+			ctl.runtimes.get("fireworks").keys.push(keyState("key-5", "solo=sk-single-0009"));
+			live.refresh(createCtx());
+			const stored = liveFrame(live);
 			check(
-				"the single-key card masks every keystroke, cancels, and adds one key with Enter",
+				"the single-key card shows no key character while typing, and its last four only once added",
 				!exposed &&
 					masked &&
 					cancelled &&
 					empty &&
 					JSON.stringify(ctl.calls.addKeysBulk) ===
 						JSON.stringify([["fireworks", [{ name: "key-5", value: "solo=sk-single-0009" }]]]) &&
-					live.view.status?.tone === "success",
+					live.view.status?.tone === "success" &&
+					stored.includes("••••0009") &&
+					!seen.some((frame) => frame.includes("0009")),
 				`exposed=${exposed} masked=${masked} cancelled=${cancelled} empty=${empty} ${JSON.stringify(ctl.calls.addKeysBulk)} | ${live.view.status?.text}`,
 			);
 		}
@@ -1647,13 +1677,15 @@ try {
 			`${rawDialog} | ${JSON.stringify(bulk)} | ${session.view.status?.text}`,
 		);
 		check(
-			"L3: the raw preview shows only the last four characters of each line",
+			"L3: the raw preview shows a fixed mask for every line and no part of any of them",
 			!preview.includes("QUJD") &&
 				!preview.includes("ab=") &&
 				!preview.includes("not-a") &&
-				preview.includes("UA==") &&
-				preview.includes("mnop") &&
-				preview.includes("ment"),
+				!preview.includes("#not-a-comment") &&
+				!preview.includes("UA==") &&
+				!preview.includes("mnop") &&
+				preview.includes("••••••••") &&
+				!maskShows(preview),
 			preview,
 		);
 	}
@@ -1680,8 +1712,8 @@ try {
 			JSON.stringify(bulk),
 		);
 		check(
-			"L3: the single-key card never shows a key prefix as a label",
-			!preview.includes("QUJD") && !preview.includes("ignored") && preview.includes("UA=="),
+			"L3: the single-key card never shows a key prefix as a label or any part of the key",
+			!preview.includes("QUJD") && !preview.includes("ignored") && !preview.includes("UA==") && preview.includes("••••••••") && !maskShows(preview),
 			preview,
 		);
 	}
@@ -1904,6 +1936,258 @@ try {
 					["fireworks", { useStoredLoginFirst: undefined }],
 				]),
 			JSON.stringify(settingsController.calls.setProviderSetting),
+		);
+	}
+	// ------------------------------------------------------------------------
+	// M2–M8, L1–L3: usability — the credential in effect, the selected provider, primary actions
+	// ------------------------------------------------------------------------
+
+	{
+		// M2: nothing in effect, only a last selection: no surface may call it active.
+		const local = createController();
+		local.runtimes.get("fireworks").installed = undefined;
+		const session = new KeyGateTuiSession(local);
+		session.refresh(createCtx());
+		const stale = { ...session.snapshot.pools.find((item) => item.providerId === "fireworks"), activeName: "key-2", activeSource: undefined, activeMasked: undefined };
+		const frame = (view, pools = session.snapshot.pools) =>
+			text(renderTui({ ...session.snapshot, pools }, { ...session.view, ...view }, { width: 100, height: 40, theme: plainTheme }));
+		const list = frame({}, [stale, ...session.snapshot.pools.filter((item) => item.providerId !== "fireworks")]);
+		check(
+			"M2: a last selection alone never reads as an active source",
+			!list.includes("● key-2") && !list.includes("● pool: key-2") && list.includes("—"),
+			list,
+		);
+		const views = buildEntryViews(session.snapshot, "fireworks", session.snapshot.now);
+		const detail = frame({ poolsMode: "detail", detailProvider: "fireworks" });
+		check(
+			"M2: with nothing installed no detail row is marked active or pinned",
+			views.every((view) => view.active === false && view.pinned === false) && !detail.includes("● active"),
+			`${JSON.stringify(views.map((view) => [view.name, view.active, view.pinned]))}\n${detail}`,
+		);
+	}
+
+	{
+		// M3: two identically configured providers — only the selected-provider note tells them apart.
+		const local = createController();
+		local.config.providers.push({ name: "openai-codex", kind: "keys", keys: [{ name: "key-1", value: KEY_ONE }] });
+		const session = new KeyGateTuiSession(local);
+		session.refresh(createCtx());
+		const settingsFrame = (provider, width, height) =>
+			text(
+				renderTui(
+					session.snapshot,
+					{ ...session.view, tab: "settings", settingsProvider: provider, settingsSelected: 6 },
+					{ width, height, theme: plainTheme },
+				),
+			);
+		for (const [width, height] of [
+			[44, 24],
+			[80, 12],
+			[36, 24],
+		]) {
+			const fireworks = settingsFrame(0, width, height);
+			const codex = settingsFrame(2, width, height);
+			check(
+				`M3: the selected provider stays visible in the narrow settings view (${width}×${height})`,
+				fireworks.includes("fireworks") && codex.includes("openai-codex") && fireworks !== codex,
+				`${fireworks}\n=====\n${codex}`,
+			);
+		}
+	}
+
+	{
+		// M4: a pool literally named `global` must not receive the global defaults' writes.
+		const local = createController();
+		local.config.providers.push({ name: "global", kind: "keys", keys: [{ name: "key-1", value: KEY_ONE }] });
+		const session = new KeyGateTuiSession(local);
+		const { component } = mount(session, createCtx());
+		component.handleInput("\u001b[Z");
+		component.handleInput("\u001b[Z"); // triggers tab
+		component.handleInput("\u001b[C"); // provider: the pool named global
+		for (let i = 0; i < 4; i += 1) component.handleInput("\u001b[B"); // first per-provider row
+		const before = JSON.stringify(local.config.triggers);
+		component.handleInput("\r");
+		await component.flush();
+		check(
+			"M4: Enter on a pool named global never changes the global defaults",
+			local.calls.setTrigger.length === 0 && JSON.stringify(local.config.triggers) === before && /global/.test(session.view.status?.text ?? ""),
+			`${JSON.stringify(local.calls.setTrigger)} | ${session.view.status?.text}`,
+		);
+	}
+
+	{
+		// M5: importing into the mixed-case pool `Fireworks` lands on the provider pi resolved.
+		const base = createController();
+		base.config.providers[0].name = "Fireworks";
+		const runtime = base.runtimes.get("fireworks");
+		runtime.storedLogin = keyState("__stored_login__", "opaque-login-key");
+		const local = {
+			...base,
+			findPool: (_ctx, provider) => {
+				const pool = base.config.providers.find((candidate) => candidate.name === provider);
+				return pool ? { providerId: pool.name.toLowerCase(), pool } : undefined;
+			},
+		};
+		const session = new KeyGateTuiSession(local);
+		const { component } = mount(session, createCtx());
+		const frame = () => text(renderTui(session.snapshot, session.view, { width: 100, height: 40, theme: plainTheme }));
+		component.handleInput("\r"); // open the pool
+		component.handleInput("b");
+		component.handleInput("\r"); // paste
+		component.handleInput(pasted("sk-imported-0007"));
+		component.handleInput("\u0013");
+		await component.flush();
+		const after = frame();
+		check(
+			"M5: after an import the detail view opens the canonical provider id",
+			session.view.detailProvider === "fireworks" && after.includes("/login (auth.json)") && after.includes("● active"),
+			`${session.view.detailProvider}\n${after}`,
+		);
+	}
+
+	{
+		// M6: a host with fewer than 12 rows gets a frame that fits it.
+		const local = createController();
+		const session = new KeyGateTuiSession(local);
+		const { component } = mount(session, createCtx(), 8);
+		const lines = component.render(80);
+		const text8 = text(lines);
+		check(
+			"M6: an 8-row host gets at most 7 rows, with the tabs and the pool summary still on screen",
+			lines.length <= 7 && lines.length >= 5 && text8.includes("keygate") && text8.includes("pool") && lines.every((line) => visibleWidth(line) === 80),
+			`${lines.length} rows\n${text8}`,
+		);
+	}
+
+	{
+		// M7: the bulk-paste legend keeps its primary action and its escape hatch at narrow widths.
+		const local = createController();
+		const session = new KeyGateTuiSession(local);
+		session.refresh(createCtx());
+		const paste = (width) =>
+			text(
+				renderTui(
+					session.snapshot,
+					{ ...session.view, poolsMode: "detail", detailProvider: "fireworks", dialog: { kind: "bulk-paste", provider: "fireworks", buffer: "" } },
+					{ width, height: 24, theme: plainTheme },
+				),
+			);
+		for (const width of [36, 33]) {
+			const frame = paste(width);
+			check(
+				`M7: the paste legend keeps [Ctrl+S] Import and [Esc] Cancel at ${width} columns`,
+				frame.includes("[Ctrl+S] Import") && frame.includes("[Esc] Cancel"),
+				frame,
+			);
+		}
+		const tiny = paste(28);
+		check("M7: below that the primary action is still the chip that stays", tiny.includes("[Ctrl+S] Import"), tiny);
+	}
+
+	{
+		// M8: a pool key literally named `login` is not pi's /login key.
+		const local = createController();
+		const runtime = local.runtimes.get("fireworks");
+		runtime.storedLogin = keyState("__stored_login__", "opaque-login-key");
+		runtime.keys.push(
+			keyState("login", KEY_TWO, { lastStatus: "exhausted", exhausted: { at: NOW - 1_000, reason: "402 credits depleted", status: 402 } }),
+		);
+		const session = new KeyGateTuiSession(local);
+		const { component } = mount(session, createCtx());
+		component.handleInput("\r");
+		const entries = buildEntryViews(session.snapshot, "fireworks", session.snapshot.now);
+		const row = entries.findIndex((entry) => entry.name === "login");
+		while (session.view.detailSelected !== row) component.handleInput("\u001b[B");
+		const frame = text(renderTui(session.snapshot, session.view, { width: 100, height: 40, theme: plainTheme }));
+		component.handleInput("r");
+		await component.flush();
+		check(
+			"M8: r on a pool key named like pi's /login never re-enables pi's login key",
+			row >= 0 &&
+				frame.includes("named like pi's /login") &&
+				local.calls.enableExhausted.length === 0 &&
+				/named like pi's \/login/.test(session.view.status?.text ?? ""),
+			`${JSON.stringify(local.calls.enableExhausted)} | ${session.view.status?.text}\n${frame}`,
+		);
+	}
+
+	{
+		// L1: clearing an OFF override under an ON default reports what the default is.
+		const local = createController();
+		local.config.triggers = { quota: true, rateLimit: false, authError: true, refreshFailed: true };
+		local.config.providers[0].triggers = { quota: false };
+		const session = new KeyGateTuiSession(local);
+		const { component } = mount(session, createCtx());
+		component.handleInput("\u001b[Z");
+		component.handleInput("\u001b[Z");
+		for (let i = 0; i < 4; i += 1) component.handleInput("\u001b[B");
+		component.handleInput("\r");
+		await component.flush();
+		check(
+			"L1: clearing an OFF override under an ON default reports Inherit (ON)",
+			session.view.status?.text === "fireworks · Credit / quota exhausted → Inherit (ON)" &&
+				JSON.stringify(local.calls.setTrigger.at(-1)) === JSON.stringify(["fireworks", "quota", undefined]),
+			`${session.view.status?.text} | ${JSON.stringify(local.calls.setTrigger.at(-1))}`,
+		);
+	}
+
+	{
+		// L2: the settings editor covers every value the config accepts, and shows them exactly.
+		const local = createController();
+		local.config.maxRetries = 25;
+		local.config.cooldownMs = 1_500;
+		const session = new KeyGateTuiSession(local);
+		session.refresh(createCtx());
+		const rows = settingsRows(session.snapshot, { ...session.view, tab: "settings", settingsProvider: 0 });
+		const retries = rows.find((row) => row.id === "maxRetries");
+		const cooldown = rows.find((row) => row.id === "cooldownMs");
+		check(
+			"L2: valid configuration values are shown exactly, not rounded",
+			retries?.value === "25" && cooldown?.value === "1.5 s",
+			JSON.stringify([retries, cooldown]),
+		);
+		check(
+			"L2: the editor accepts every value the config accepts",
+			parseSettingNumber("0", cooldown.action) === 0 &&
+				parseSettingNumber("25", retries.action) === 25 &&
+				parseSettingNumber("9007199254740", cooldown.action) === 9_007_199_254_740_000 &&
+				parseSettingNumber("9007199254741", cooldown.action) === undefined &&
+				parseSettingNumber("9007199254740992", retries.action) === undefined,
+			JSON.stringify([cooldown.action, retries.action]),
+		);
+		const { component } = mount(new KeyGateTuiSession(local), createCtx());
+		component.handleInput("\u001b[Z");
+		component.handleInput("\u001b[B"); // cooldown
+		component.handleInput("\r");
+		component.handleInput("0");
+		component.handleInput("\r");
+		await component.flush();
+		check(
+			"L2: a zero-second cooldown saves as 0 ms",
+			JSON.stringify(local.calls.setGlobalSetting.at(-1)) === JSON.stringify({ cooldownMs: 0 }),
+			JSON.stringify(local.calls.setGlobalSetting),
+		);
+		local.config.providers[1].strategy = "quota-first";
+		const quotaFirst = settingsRows(session.snapshot, { ...session.view, tab: "settings", settingsProvider: 1 }).find(
+			(row) => row.id === "strategy",
+		);
+		check(
+			"the quota-first hint states the real order: soonest reset, then the fuller window",
+			quotaFirst?.hint === "Soonest reset, fuller window first",
+			JSON.stringify(quotaFirst),
+		);
+	}
+
+	{
+		// L3: a provider with a credential but no pool is not necessarily a /login.
+		const local = createController();
+		const session = new KeyGateTuiSession(local);
+		session.refresh(createCtx());
+		const list = text(renderTui(session.snapshot, session.view, { width: 100, height: 40, theme: plainTheme }));
+		check(
+			"L3: providers without a pool are grouped as having a credential, not as /login",
+			list.includes("Credential configured · no pool yet") && !list.includes("Logged in · no pool yet"),
+			list,
 		);
 	}
 } finally {

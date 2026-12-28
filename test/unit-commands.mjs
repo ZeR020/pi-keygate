@@ -26,6 +26,13 @@ const check = (label, ok, detail) => {
 	console.log(`${pass ? "PASS" : "FAIL"}  ${label}${!pass && detail !== undefined ? `  (${detail})` : ""}`);
 };
 const same = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
+/**
+ * The masked prompt's value line, across every frame of a sequence: it may show bullets and
+ * the caret and nothing else. A rolling "last four" suffix looked harmless per frame, yet a
+ * recording of all frames spelled out the key.
+ */
+const maskedValueLine = (frame) => frame.split("\n").find((line) => line.includes("▏")) ?? "";
+const maskShows = (frame) => !/^•*▏$/.test(maskedValueLine(frame));
 const eqCase = (label, actual, expected) => {
 	check(label, same(actual, expected), `got ${JSON.stringify(actual)} want ${JSON.stringify(expected)}`);
 };
@@ -63,6 +70,11 @@ const parseCases = [
 	["reload", "reload", [], "reload"],
 	["fireworks", "status", ["fireworks"], "status [provider]"],
 	["  STATUS   fireworks  ", "status", ["fireworks"], "status [provider]"],
+	["add fireworks \"work west\"", "add", ["fireworks", "work west"], "add <provider> [name]"],
+	["remove fireworks 'work west'", "remove", ["fireworks", "work west"], "remove <provider> <name|index>"],
+	["import fireworks \"my keys.txt\" --raw", "import", ["fireworks", "my keys.txt", "--raw"], "import <provider> <filePath> [--raw]"],
+	["account fireworks \"say \\\"hi\\\"\"", "account", ["fireworks", 'say "hi"'], "account <provider> [name|index]"],
+	["status C:\\Users\\me", "status", ["C:\\Users\\me"], "status [provider]"],
 ];
 for (const [input, sub, args, usage] of parseCases) {
 	const parsed = parseCommandArgs(input);
@@ -72,7 +84,14 @@ for (const [input, sub, args, usage] of parseCases) {
 		JSON.stringify(parsed),
 	);
 }
-
+for (const input of ['remove fireworks "work west', "remove fireworks 'work", 'add fireworks "a" "b']) {
+	const parsed = parseCommandArgs(input);
+	check(
+		`parseCommandArgs(${JSON.stringify(input)}) is refused, not truncated`,
+		parsed.error !== undefined && parsed.error !== "",
+		JSON.stringify(parsed),
+	);
+}
 // ---------------------------------------------------------------------------
 // 2. matchEntry — exact, unique case-insensitive, ambiguous refusal, ordinal
 // ---------------------------------------------------------------------------
@@ -274,6 +293,34 @@ check("completions: triggers filters values", same(values("triggers fireworks ra
 check("completions: completed trigger command stops suggesting", labels("triggers fireworks rateLimit on ") === null);
 check("completions: quota offers --all", same(labels("quota fireworks "), ["--all"]), JSON.stringify(labels("quota fireworks ")));
 check("completions: unknown prefix yields null", labels("bogus ") === null);
+// Entry and pool names may contain spaces (bulk import keeps `label=key` labels whole).
+const spaced = [
+	{ name: "fireworks", kind: "keys", keys: [{ name: "work", value: "sk-1" }, { name: "work west", value: "sk-2" }] },
+	{ name: "my provider", kind: "keys", keys: [{ name: "a b", value: "sk-3" }] },
+];
+const spacedValues = (prefix) => commandCompletions(prefix, spaced)?.map((item) => item.value) ?? null;
+check(
+	"completions: an entry name with spaces is inserted quoted, never as two bare words",
+	same(spacedValues("add fireworks w"), ["add fireworks work", 'add fireworks "work west"']),
+	JSON.stringify(spacedValues("add fireworks w")),
+);
+check(
+	"completions: a quoted prefix completes to the quoted name",
+	same(spacedValues('add fireworks "work w'), ['add fireworks "work west"']) &&
+		same(spacedValues("remove fireworks 'work "), ['remove fireworks "work west"']),
+	JSON.stringify([spacedValues('add fireworks "work w'), spacedValues("remove fireworks 'work ")]),
+);
+check(
+	"completions: `work` alone never completes into `work west` (unquoted)",
+	spacedValues("add fireworks work")?.includes("add fireworks work west") === false,
+	JSON.stringify(spacedValues("add fireworks work")),
+);
+check(
+	"completions: a pool name with spaces is quoted too",
+	same(spacedValues("add my"), ["add \"my provider\" "]) &&
+		same(spacedValues('add "my provider" '), ['add "my provider" "a b"']),
+	JSON.stringify([spacedValues("add my"), spacedValues('add "my provider" ')]),
+);
 
 // ---------------------------------------------------------------------------
 // 6. Handler fixture helpers
@@ -307,6 +354,11 @@ const setupScenario = (config) => {
 const makeCtx = (opts = {}) => {
 	const notifications = [];
 	const inputCalls = [];
+	// Every UI call the handler attempted. In print mode pi hands extensions a no-op UI — nothing
+	// is displayed, prompts are never answered and no component is mounted — so `notifications`
+	// and `inputCalls` stay empty there and only the attempts are recorded.
+	const uiCalls = { notify: [], input: [], select: [], confirm: [], custom: 0 };
+	const headless = (opts.mode ?? "tui") !== "tui" || opts.hasUI === false;
 	const stored = new Map(Object.entries(opts.stored ?? {}));
 	const providers = opts.providers ?? {};
 	const setCalls = [];
@@ -348,22 +400,31 @@ const makeCtx = (opts = {}) => {
 	const ctx = {
 		ui: {
 			notify(message, kind) {
-				notifications.push({ message: String(message), kind: kind ?? "info" });
+				uiCalls.notify.push(String(message));
+				if (!headless) notifications.push({ message: String(message), kind: kind ?? "info" });
 			},
 			async input(title, placeholder) {
+				uiCalls.input.push({ title, placeholder });
+				if (headless) return undefined;
 				inputCalls.push({ title, placeholder });
 				return typeof opts.input === "function" ? opts.input(title, placeholder) : opts.input;
 			},
 			async select(title, options) {
+				uiCalls.select.push({ title, options });
+				if (headless) return undefined;
 				return typeof opts.select === "function" ? opts.select(title, options) : opts.select;
 			},
 			async confirm(title, message) {
+				uiCalls.confirm.push({ title, message });
+				if (headless) return false;
 				return typeof opts.confirm === "function" ? opts.confirm(title, message) : (opts.confirm ?? false);
 			},
 			async editor() {
 				return undefined;
 			},
 			async custom(factory) {
+				uiCalls.custom += 1;
+				if (headless) return undefined;
 				return typeof opts.custom === "function" ? opts.custom(factory) : undefined;
 			},
 			setStatus() {},
@@ -375,7 +436,7 @@ const makeCtx = (opts = {}) => {
 		modelRegistry: registry,
 		model: { provider: opts.activeProvider ?? "fireworks", id: "m1" },
 	};
-	return { ctx, notifications, inputCalls, stored, registry, setCalls, removeCalls };
+	return { ctx, notifications, inputCalls, uiCalls, stored, registry, setCalls, removeCalls };
 };
 
 /**
@@ -586,7 +647,11 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 	tuiCalls.length = 0;
 	await handleKeyGateCommand("", headless.ctx, controller, openTui);
 	check("bare /keygate headless stays headless (no TUI callback)", tuiCalls.length === 0);
-	check("bare /keygate headless prints help", headless.notifications.some((entry) => entry.message === commandHelpText()));
+	check(
+		"bare /keygate headless offers help through ui.notify, which prints nothing in print mode",
+		headless.notifications.length === 0 && headless.uiCalls.notify.filter((message) => message === commandHelpText()).length === 1,
+		JSON.stringify(headless.notifications),
+	);
 
 	const helpWithTui = makeCtx();
 	tuiCalls.length = 0;
@@ -825,6 +890,84 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 			!ctxEnv.notifications.some((entry) => /Usage:/.test(entry.message)),
 	);
 }
+// ---------------------------------------------------------------------------
+// M1: a confirmed OAuth replacement reaches the guarded writer with what it planned against
+// ---------------------------------------------------------------------------
+
+{
+	const providers = { "openai-codex": { id: "openai-codex", auth: { oauth: {} } } };
+	const pool = (credential, identityPath) => ({
+		name: "openai-codex",
+		kind: "oauth",
+		...(identityPath === undefined ? {} : { identityPath }),
+		accounts: [{ name: "slot", credential }],
+	});
+	const run = async ({ target, incoming, identityPath, confirm = true, concurrent }) => {
+		const config = makeConfig([pool(target, identityPath)]);
+		const scenario = setupScenario(config);
+		const env = makeCtx({ providers, stored: { "openai-codex": incoming }, confirm });
+		if (concurrent !== undefined) {
+			// Another session writes the slot after the plan was made, before this write lands.
+			const read = env.registry.runtime.credentials.read;
+			env.registry.runtime.credentials.read = async (id) => {
+				writeFileSync(scenario.file, JSON.stringify(makeConfig([pool(concurrent, identityPath)])));
+				return read(id);
+			};
+		}
+		const { controller } = makeController({ config });
+		await handleKeyGateCommand("add openai-codex slot", env.ctx, controller);
+		return {
+			disk: scenario.read().providers[0].accounts[0].credential,
+			notifications: env.notifications,
+			updated: env.notifications.some((entry) => /updated slot in openai-codex/.test(entry.message)),
+			refused: env.notifications.some((entry) => /could not update/.test(entry.message)),
+		};
+	};
+	const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+	const opaque = await run({
+		target: { type: "oauth", access: "opaque-old-access", refresh: "opaque-old-refresh", expires: 1 },
+		incoming: oauthCred("new@example.com", { refresh: "r-new", expires: 9_000_000_000_500 }),
+	});
+	check(
+		"M1: replacing an opaque account with pi's current login is written, not refused as unprovable",
+		opaque.updated && !opaque.refused && opaque.disk.access === jwt({ email: "new@example.com" }),
+		JSON.stringify({ disk: opaque.disk, notifications: opaque.notifications }),
+	);
+
+	const confirmed = await run({ target: oauthCred("old@example.com"), incoming: oauthCred("new@example.com") });
+	check(
+		"M1: a confirmed replacement by a different account is written",
+		confirmed.updated && !confirmed.refused && confirmed.disk.refresh === "refresh-new@example.com",
+		JSON.stringify({ disk: confirmed.disk, notifications: confirmed.notifications }),
+	);
+
+	const contested = await run({
+		target: oauthCred("old@example.com"),
+		incoming: oauthCred("new@example.com"),
+		concurrent: oauthCred("other@example.com"),
+	});
+	check(
+		"M1: a slot another session replaced with a different account is still refused",
+		contested.refused && !contested.updated && contested.disk.refresh === "refresh-other@example.com",
+		JSON.stringify({ disk: contested.disk, notifications: contested.notifications }),
+	);
+
+	const byPath = { type: "oauth", access: "opaque-access", id_token: jwt({ account_id: "acct-1" }) };
+	const refreshed = await run({
+		target: { ...byPath, refresh: "opaque-r-old", expires: 1 },
+		incoming: { ...byPath, refresh: "opaque-r-new", expires: 2 },
+		concurrent: { ...byPath, refresh: "opaque-r-old-2", expires: 3 },
+		identityPath: "id_token:account_id",
+		confirm: false,
+	});
+	check(
+		"M1: a slot another session refreshed is replaced when the pool's identityPath proves it is the same account",
+		refreshed.updated && same(refreshed.disk, { ...byPath, refresh: "opaque-r-new", expires: 2 }),
+		JSON.stringify({ disk: refreshed.disk, notifications: refreshed.notifications }),
+	);
+}
+
 
 // ---------------------------------------------------------------------------
 // 10. status: single capability warning, masked keys, exhausted reasons
@@ -856,7 +999,7 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 					failures: 1,
 					exhausted: { at: 1, reason: "402 credits depleted", status: 402 },
 				}),
-			]),
+			], { installed: { name: "key-1", fingerprint: "f", owned: true } }),
 		],
 	]);
 	const capabilityWarning =
@@ -1082,14 +1225,26 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 	);
 	check("M3: a key is never requested through ctx.ui.input", inputCalls.length === 0, JSON.stringify(inputCalls));
 	check(
-		"M3: no rendered frame shows more than the last four characters",
-		frames.length > 2 && frames.every((frame) => !frame.includes(opaque) && !frame.includes(opaque.slice(0, -4))),
+		"M3: no frame shows a character of the key — a recording of every frame reveals nothing",
+		frames.length > 2 && !frames.some(maskShows) && !frames.some((frame) => frame.includes(opaque)),
 		JSON.stringify(frames),
 	);
+	const statusEnv = makeCtx();
+	const { controller: statusController } = makeController({
+		config,
+		runtimes: new Map([["fireworks", runtimeState("fireworks", "keys", [keyState("key-1", opaque)])]]),
+	});
+	await handleKeyGateCommand("status fireworks", statusEnv.ctx, statusController);
 	check(
-		"M3: the prompt says so and the result is still reported",
-		frames.length > 0 && frames[0].includes("masked") && notifications.some((entry) => /updated key-1 in fireworks/.test(entry.message)),
-		JSON.stringify({ first: frames[0], notifications }),
+		"M3: the last four characters show only after the key was stored (status)",
+		statusEnv.notifications.some((entry) => /\bkey-1\s+••••1234\b/.test(entry.message)),
+		JSON.stringify(statusEnv.notifications),
+	);
+	check(
+		"M3: the prompt says nothing of the key is shown and the result is still reported",
+		frames.length > 0 &&
+			frames[0].includes("Nothing of the key is shown") &&
+			notifications.some((entry) => /updated key-1 in fireworks/.test(entry.message)),
 	);
 }
 
@@ -1114,7 +1269,7 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 	);
 	check(
 		"M3: a split paste is never read as key presses and stays masked",
-		inputCalls.length === 0 && frames.every((frame) => !frame.includes("QUJD")),
+		inputCalls.length === 0 && frames.every((frame) => !frame.includes("QUJD") && !maskShows(frame)),
 		JSON.stringify(frames),
 	);
 
@@ -1133,15 +1288,19 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 	// Without an interactive terminal there is no safe way to ask for a secret.
 	const config = makeConfig([{ name: "fireworks", kind: "keys", keys: [] }]);
 	const scenario = setupScenario(config);
-	const { ctx, notifications, inputCalls } = makeCtx();
+	// pi's print mode hands extensions the same no-op UI as a real headless session: nothing
+	// is displayed, prompts are never answered, and no component is ever mounted.
+	const { ctx, notifications, inputCalls, uiCalls } = makeCtx({ mode: "print", hasUI: false });
 	const { controller } = makeController({ config });
 	await handleKeyGateCommand("add fireworks", ctx, controller);
 	check(
-		"M3: headless key entry is refused instead of falling back to an unmasked input",
+		"M3: headless key entry is refused without an unmasked input; print mode shows nothing",
 		scenario.read().providers[0].keys.length === 0 &&
 			inputCalls.length === 0 &&
-			notifications.some((entry) => /keygate import/.test(entry.message)),
-		JSON.stringify(notifications),
+			uiCalls.input.length === 0 &&
+			notifications.length === 0 &&
+			uiCalls.notify.some((message) => /keygate import/.test(message)),
+		JSON.stringify({ notifications, uiCalls, inputCalls }),
 	);
 }
 
@@ -1260,6 +1419,280 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 		JSON.stringify({ calls: calls.enableExhausted, notifications: env.notifications }),
 	);
 }
+// ---------------------------------------------------------------------------
+// H2: a name that contains spaces can never be truncated onto a shorter entry
+// ---------------------------------------------------------------------------
+
+{
+	const REPLACEMENT = "sk-replacement-9999";
+	const freshConfig = () =>
+		makeConfig([
+			{
+				name: "fireworks",
+				kind: "keys",
+				keys: [
+					{ name: "work", value: "sk-work-1111" },
+					{ name: "work west", value: "sk-west-2222" },
+				],
+			},
+		]);
+	const scenario = setupScenario(freshConfig());
+	const onDisk = () =>
+		scenario
+			.read()
+			.providers[0].keys.map((entry) => `${entry.name}=${entry.value}`)
+			.join(",");
+	const untouched = "work=sk-work-1111,work west=sk-west-2222";
+	const run = async (args, runtimes = new Map()) => {
+		const frames = [];
+		const env = makeCtx({ custom: drive(frames, [...REPLACEMENT, "\r"]), confirm: true });
+		const { controller, calls } = makeController({ config: freshConfig(), runtimes });
+		await handleKeyGateCommand(args, env.ctx, controller);
+		return { ...env, calls, frames, disk: onDisk() };
+	};
+	const refused = (result) =>
+		result.frames.length === 0 &&
+		result.calls.removeEntry.length === 0 &&
+		result.calls.pinEntry.length === 0 &&
+		result.calls.enableExhausted.length === 0 &&
+		result.calls.addKeysBulk.length === 0 &&
+		result.notifications.some((entry) => /usage/.test(entry.message) && /quote/.test(entry.message));
+
+	const addUnquoted = await run("add fireworks work west");
+	check("H2: `add … work west` unquoted is refused and never overwrites `work`", refused(addUnquoted) && addUnquoted.disk === untouched, `${addUnquoted.disk} | ${JSON.stringify(addUnquoted.notifications)}`);
+	const addQuoted = await run('add fireworks "work west"');
+	check(
+		"H2: the quoted name updates `work west` and leaves `work` alone",
+		addQuoted.disk === `work=sk-work-1111,work west=${REPLACEMENT}` &&
+			addQuoted.notifications.some((entry) => /updated work west in fireworks/.test(entry.message)),
+		`${addQuoted.disk} | ${JSON.stringify(addQuoted.notifications)}`,
+	);
+	const addUnterminated = await run('add fireworks "work west');
+	check("H2: an unterminated quote is refused and writes nothing", refused(addUnterminated) && addUnterminated.disk === `work=sk-work-1111,work west=${REPLACEMENT}`, `${addUnterminated.disk}`);
+	const poolRuntime = () =>
+		new Map([
+			[
+				"fireworks",
+				runtimeState("fireworks", "keys", [keyState("work", "sk-work-1111"), keyState("work west", "sk-west-2222")]),
+			],
+		]);
+
+	const removeUnquoted = await run("remove fireworks work west");
+	check("H2: `remove … work west` unquoted is refused, not applied to `work`", refused(removeUnquoted), JSON.stringify(removeUnquoted.calls.removeEntry));
+	const removeQuoted = await run('remove fireworks "work west"');
+	check(
+		"H2: the quoted remove names `work west`",
+		same(removeQuoted.calls.removeEntry, [{ provider: "fireworks", name: "work west" }]),
+		JSON.stringify(removeQuoted.calls.removeEntry),
+	);
+
+	const accountUnquoted = await run("account fireworks work west", poolRuntime());
+	check("H2: `account … work west` unquoted is refused, not pinned as `work`", refused(accountUnquoted), JSON.stringify(accountUnquoted.calls.pinEntry));
+	const accountQuoted = await run('account fireworks "work west"', poolRuntime());
+	check(
+		"H2: the quoted account pins `work west`",
+		same(accountQuoted.calls.pinEntry, [{ provider: "fireworks", label: "work west" }]),
+		JSON.stringify(accountQuoted.calls.pinEntry),
+	);
+
+	const enableUnquoted = await run("enable fireworks work west");
+	check("H2: `enable … work west` unquoted is refused", refused(enableUnquoted), JSON.stringify(enableUnquoted.calls.enableExhausted));
+
+	const importUnquoted = await run("import fireworks my keys.txt");
+	check("H2: an unquoted import path with spaces is refused, not cut at its first word", refused(importUnquoted), JSON.stringify(importUnquoted.calls.addKeysBulk));
+	const importQuoted = await run('import fireworks "no such file.txt"');
+	check(
+		"H2: a quoted import path reaches the file check whole",
+		importQuoted.calls.addKeysBulk.length === 0 &&
+			importQuoted.notifications.some((entry) => /could not import keys/.test(entry.message) && !/usage/.test(entry.message)),
+		JSON.stringify(importQuoted.notifications),
+	);
+
+	const statusExtra = await run("status fireworks extra");
+	check("H2: a trailing argument is never dropped silently", refused(statusExtra), JSON.stringify(statusExtra.notifications));
+	const quotaExtra = await run("quota fireworks extra");
+	check("H2: `quota` refuses a trailing argument too", refused(quotaExtra), JSON.stringify(quotaExtra.notifications));
+}
+// ---------------------------------------------------------------------------
+// M2: status, account and quota name the credential in effect (`installed`), never the last selection
+// ---------------------------------------------------------------------------
+
+{
+	const providers = { fireworks: { id: "fireworks", auth: { apiKey: {} } } };
+	const config = makeConfig([
+		{
+			name: "fireworks",
+			kind: "keys",
+			keys: [
+				{ name: "key-1", value: "sk-one-1111" },
+				{ name: "key-2", value: "sk-two-2222" },
+			],
+		},
+	]);
+	setupScenario(config);
+	const quotaBlock = { from: "headers", quotas: [{ id: "credits", kind: "balance", unit: "usd", remaining: "x" }] };
+	const reading = (remaining) => ({
+		buckets: [{ id: "credits", kind: "balance", unit: "usd", remaining, source: "headers" }],
+		primary: "credits",
+		source: "headers",
+		fetchedAt: Date.now(),
+	});
+	const build = (extra) =>
+		runtimeState(
+			"fireworks",
+			"keys",
+			[keyState("key-1", "sk-one-1111", { quota: reading(1) }), keyState("key-2", "sk-two-2222", { quota: reading(2) })],
+			{ quota: quotaBlock, ...extra },
+		);
+	const run = async (args, rt) => {
+		const env = makeCtx({ providers, statuses: { fireworks: { configured: true, source: "runtime", label: "runtime" } } });
+		const { controller, calls } = makeController({ config, runtimes: new Map([["fireworks", rt]]) });
+		await handleKeyGateCommand(args, env.ctx, controller);
+		return { text: env.notifications.map((entry) => entry.message).join("\n"), calls };
+	};
+
+	// key-1 is in effect while the last selection (rotation anchor) already points at key-2.
+	const inEffect = { currentIndex: 1, installed: { name: "key-1", fingerprint: "f", owned: true } };
+	const statusInEffect = await run("status", build(inEffect));
+	check(
+		"M2 status: the entry in effect is the one named and marked, not the last selection",
+		statusInEffect.text.includes("active: key-1") &&
+			/\n {4}→ key-1/.test(statusInEffect.text) &&
+			/\n {4}• key-2/.test(statusInEffect.text),
+		statusInEffect.text,
+	);
+	const accountInEffect = await run("account fireworks", build(inEffect));
+	check("M2 account: names the entry in effect", accountInEffect.text.includes("active: key-1"), accountInEffect.text);
+	const quotaInEffect = await run("quota fireworks", build(inEffect));
+	check(
+		"M2 quota: marks the entry in effect",
+		/^▶ key-1/m.test(quotaInEffect.text) && !/▶ key-2/.test(quotaInEffect.text),
+		quotaInEffect.text,
+	);
+
+	// Nothing in effect (overlay removed): the last selection must not read as active anywhere.
+	const stale = { currentIndex: 1, installed: undefined };
+	const statusStale = await run("status", build(stale));
+	check(
+		"M2 status: with nothing in effect no entry reads as active",
+		statusStale.text.includes("active: (none)") && !statusStale.text.includes("→") && /installed: no/.test(statusStale.text),
+		statusStale.text,
+	);
+	const accountStale = await run("account fireworks", build(stale));
+	check("M2 account: with nothing in effect it says so", accountStale.text.includes("active: (none)"), accountStale.text);
+	const quotaStale = await run("quota fireworks", build(stale));
+	check("M2 quota: with nothing in effect no row is marked", !quotaStale.text.includes("▶"), quotaStale.text);
+
+	// pi's own /login key in effect for a keys pool that declares quota.
+	const onLogin = runtimeState("fireworks", "keys", [keyState("key-1", "sk-one-1111", { quota: reading(1) })], {
+		quota: quotaBlock,
+		currentIndex: 0,
+		installed: { name: "__stored_login__", fingerprint: "f", owned: false },
+		storedLogin: keyState("__stored_login__", "opaque-login-key", { quota: reading(3) }),
+	});
+	const statusLogin = await run("status", onLogin);
+	const quotaLogin = await run("quota fireworks", onLogin);
+	check(
+		"M2 status: /login in effect reads as /login in every line",
+		statusLogin.text.includes("active: /login") && /→ \/login/.test(statusLogin.text) && !/→ key-1/.test(statusLogin.text),
+		statusLogin.text,
+	);
+	check(
+		"M2 quota: the stored-login row is listed and marked while /login is in effect",
+		/^▶ \/login \(auth\.json\)/m.test(quotaLogin.text) && !/▶ key-1/.test(quotaLogin.text),
+		quotaLogin.text,
+	);
+}
+
+// ---------------------------------------------------------------------------
+// L4, M4, M8: confirmation wording, the reserved name `global`, and names pi's /login also answers to
+// ---------------------------------------------------------------------------
+
+{
+	const ask = (keys, label) => {
+		const asked = [];
+		const config = makeConfig([{ name: "fireworks", kind: "keys", keys }]);
+		setupScenario(config);
+		const env = makeCtx({
+			confirm: (title, message) => {
+				asked.push(message);
+				return true;
+			},
+		});
+		const { controller, calls } = makeController({ config });
+		return handleKeyGateCommand(`remove fireworks ${label}`, env.ctx, controller).then(() => ({ asked, calls }));
+	};
+	const two = await ask(
+		[
+			{ name: "key-1", value: "sk-1" },
+			{ name: "key-2", value: "sk-2" },
+		],
+		"key-1",
+	);
+	const one = await ask([{ name: "key-1", value: "sk-1" }], "key-1");
+	check(
+		"L4: the removal confirmation names pi-keygate.json",
+		two.asked[0]?.includes("pi-keygate.json") === true && !/[^i-]keygate\.json/.test(two.asked[0] ?? ""),
+		JSON.stringify(two.asked),
+	);
+	check(
+		"L4: removing the last entry says the pool has nothing left to install",
+		two.asked[0]?.includes("keeps managing") === true &&
+			one.asked[0]?.includes("last entry") === true &&
+			one.asked[0]?.includes("keeps managing") === false,
+		JSON.stringify({ two: two.asked, one: one.asked }),
+	);
+}
+
+{
+	const config = makeConfig([
+		{
+			name: "fireworks",
+			kind: "keys",
+			keys: [
+				{ name: "key-1", value: "sk-1" },
+				{ name: "login", value: "sk-2" },
+			],
+		},
+	]);
+	setupScenario(config);
+	const env = makeCtx();
+	const { controller, calls } = makeController({ config });
+	await handleKeyGateCommand("enable fireworks login", env.ctx, controller);
+	check(
+		"M8: enable by a name that is also a pool key is refused instead of re-enabling pi's /login key",
+		calls.enableExhausted.length === 0 &&
+			env.notifications.some((entry) => /pool key/.test(entry.message) && /--all/.test(entry.message)),
+		JSON.stringify({ calls: calls.enableExhausted, notifications: env.notifications }),
+	);
+	await handleKeyGateCommand("enable fireworks /login", env.ctx, controller);
+	check(
+		"M8: pi's /login key itself stays addressable",
+		same(calls.enableExhausted, [{ provider: "fireworks", name: "/login" }]),
+		JSON.stringify(calls.enableExhausted),
+	);
+}
+
+{
+	const config = makeConfig([{ name: "global", kind: "keys", keys: [{ name: "key-1", value: "sk-1" }] }]);
+	setupScenario(config);
+	const env = makeCtx();
+	const { controller, calls } = makeController({ config });
+	await handleKeyGateCommand("triggers global quota on", env.ctx, controller);
+	check(
+		"M4: `triggers global` edits the global defaults and says a pool of that name exists",
+		same(calls.setTrigger, [{ provider: "global", key: "quota", value: true }]) &&
+			env.notifications.some((entry) => /pool named "global"/.test(entry.message)),
+		JSON.stringify({ calls: calls.setTrigger, notifications: env.notifications }),
+	);
+	const labels = commandCompletions("triggers ", config.providers)?.map((item) => item.label) ?? [];
+	check(
+		"M4: a pool named global is not offered as a second `global`",
+		labels.filter((label) => label === "global").length === 1,
+		JSON.stringify(labels),
+	);
+}
+
 
 console.log(`\n${checks - failures}/${checks} checks passed`);
 if (failures > 0) process.exit(1);

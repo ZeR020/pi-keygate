@@ -36,7 +36,10 @@ import type {
 	ProviderConfig,
 	RotationStrategy,
 } from "./types.ts";
-import { STORED_LOGIN_LABEL, STORED_LOGIN_NAME } from "./types.ts";
+import { STORED_LOGIN_ALIASES, STORED_LOGIN_LABEL, STORED_LOGIN_NAME } from "./types.ts";
+
+/** Row hint for a pool key whose name is one the controller also reads as pi's `/login` key. */
+const POOL_KEY_NAMED_LIKE_LOGIN = "pool key named like pi's /login";
 
 // ---------------------------------------------------------------------------
 // Tabs, triggers and other fixed vocabularies
@@ -77,7 +80,7 @@ const STRATEGY_HINTS: Record<string, string> = {
 	"round-robin": "Rotate on every use",
 	"stalest-first": "Least recently used first",
 	random: "Pick a random live key",
-	"quota-first": "Most quota left first",
+	"quota-first": "Soonest reset, fuller window first",
 };
 
 export type AuthKind = "api_key" | "oauth" | "dual" | "none";
@@ -198,6 +201,8 @@ interface EntryInput {
 	active: boolean;
 	pinned: boolean;
 	now: number;
+	/** Row qualifier for a pool entry the user could mistake for pi's `/login` key. */
+	hint?: string;
 }
 
 function toEntryView(input: EntryInput): EntryView {
@@ -220,6 +225,7 @@ function toEntryView(input: EntryInput): EntryView {
 		active: input.active,
 		pinned: input.pinned,
 		exhausted: state === "exhausted",
+		...(input.hint === undefined ? {} : { hint: input.hint }),
 	};
 }
 
@@ -334,8 +340,9 @@ export function buildEntryViews(snapshot: TuiSnapshot, providerId: string, now: 
 				credential: entry.credential,
 				exhausted: entry.exhausted ?? persisted[entry.name],
 				benchUntil: Math.max(entry.cooldownUntil || 0, entry.overloadedUntil || 0, entry.quotaExhaustedUntil || 0),
-				active: !onLogin && runtime.currentIndex === index,
-				pinned: !onLogin && runtime.pinned === true && runtime.currentIndex === index,
+				active: !onLogin && runtime.installed?.name === entry.name,
+				pinned: !onLogin && runtime.pinned === true && runtime.installed?.name === entry.name,
+				hint: STORED_LOGIN_ALIASES.includes(entry.name) ? POOL_KEY_NAMED_LIKE_LOGIN : undefined,
 				now,
 			}),
 		);
@@ -363,7 +370,8 @@ export function buildEntryViews(snapshot: TuiSnapshot, providerId: string, now: 
 		];
 	}
 	if (!pool) return [];
-	const activeName = snapshot.state.providers?.[providerId]?.active;
+	// Without a runtime keygate installed nothing for this provider; a persisted `active`
+	// is only the entry the next pick resumes from, never one in effect.
 	const entries: ReadonlyArray<ApiKey | { name: string; credential?: OAuthCredential }> =
 		pool.kind === "oauth" ? (pool.accounts ?? []) : (pool.keys ?? []);
 	return entries.map((entry) =>
@@ -374,8 +382,9 @@ export function buildEntryViews(snapshot: TuiSnapshot, providerId: string, now: 
 			credential: "credential" in entry ? entry.credential : undefined,
 			exhausted: persisted[entry.name],
 			benchUntil: 0,
-			active: activeName === entry.name,
+			active: false,
 			pinned: false,
+			hint: STORED_LOGIN_ALIASES.includes(entry.name) ? POOL_KEY_NAMED_LIKE_LOGIN : undefined,
 			now,
 		}),
 	);
@@ -555,7 +564,8 @@ export function strategyOptions(pool?: { kind?: PoolKind; quota?: unknown }): Ro
 
 export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): SettingsRow[] {
 	const config = snapshot.config;
-	const seconds = (ms: number) => `${Math.round(ms / 1000)} s`;
+	// Shown exactly, never rounded: an editor that shows `2 s` for 1500 ms misreports the config.
+	const seconds = (ms: number) => `${ms / 1000} s`;
 	const rows: SettingsRow[] = [
 		{
 			section: "global",
@@ -564,7 +574,7 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 			hint: "Retries per request",
 			value: String(config.maxRetries),
 			tone: "text",
-			action: { type: "number", id: "maxRetries", unit: "count", min: 0, max: 10 },
+			action: { type: "number", id: "maxRetries", unit: "count", min: 0, max: Number.MAX_SAFE_INTEGER },
 		},
 		{
 			section: "global",
@@ -573,7 +583,7 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 			hint: "Bench a failed key",
 			value: seconds(config.cooldownMs),
 			tone: "text",
-			action: { type: "number", id: "cooldownMs", unit: "seconds", min: 1, max: 86_400 },
+			action: { type: "number", id: "cooldownMs", unit: "seconds", min: 0, max: SETTING_SECONDS_MAX },
 		},
 		{
 			section: "global",
@@ -582,7 +592,7 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 			hint: "Provider-wide backoff",
 			value: seconds(config.overloadedCooldownMs),
 			tone: "text",
-			action: { type: "number", id: "overloadedCooldownMs", unit: "seconds", min: 1, max: 86_400 },
+			action: { type: "number", id: "overloadedCooldownMs", unit: "seconds", min: 0, max: SETTING_SECONDS_MAX },
 		},
 	];
 
@@ -679,6 +689,17 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 	return rows;
 }
 
+/** Largest whole number of seconds whose milliseconds stay a safe integer. */
+const SETTING_SECONDS_MAX = Math.floor(Number.MAX_SAFE_INTEGER / 1000);
+const UNBOUNDED_SETTING = 1_000_000_000_000;
+/**
+ * The range the editor accepts, in the unit it edits. The config and schema accept any
+ * non-negative whole number, so the editor must too; an unbounded top is said in words.
+ */
+function numberRange(min: number, max: number, unit: "count" | "seconds"): string {
+	const suffix = unit === "seconds" ? " s" : "";
+	return max >= UNBOUNDED_SETTING ? `${min} or more${suffix}` : `${min}–${max}${suffix}`;
+}
 /** Parse an edited numeric field; returns undefined for anything out of range. */
 export function parseSettingNumber(raw: string, action: Extract<SettingsAction, { type: "number" }>): number | undefined {
 	const text = raw.trim();
@@ -1353,11 +1374,26 @@ function drawSection(
 		hiddenAbove > 0 || hiddenBelow > 0
 			? [hiddenAbove > 0 ? `↑${hiddenAbove}` : "", hiddenBelow > 0 ? `↓${hiddenBelow}` : ""].filter((part) => part !== "").join(" ")
 			: undefined;
-	const caption: Piece[] = [{ text: group.title, color: "muted" }];
-	const noteText = scroll ?? group.note?.text;
-	if (noteText !== undefined && visibleWidth(group.title) + 2 + visibleWidth(noteText) <= geo.lane) {
-		const padCells = geo.lane - visibleWidth(group.title) - visibleWidth(noteText);
-		caption.push(plain(" ".repeat(padCells)), { text: noteText, color: "dim" });
+	const scrollNote: RailNote | undefined = scroll === undefined ? undefined : { text: scroll, pieces: [{ text: scroll, color: "dim" }] };
+	// A `keep` note names what Enter acts on (the selected provider). It outranks the scroll
+	// count and is never dropped: the caption yields room for it first, as the card rail does.
+	const kept = group.note?.keep === true ? group.note : undefined;
+	const fits = (title: string, note: RailNote): boolean => visibleWidth(title) + 2 + visibleWidth(note.text) <= geo.lane;
+	let title = group.title;
+	let note: RailNote | undefined;
+	if (kept !== undefined) {
+		note = joinNotes(kept, scrollNote) ?? kept;
+		if (!fits(title, note) && scrollNote !== undefined && fits(title, kept)) note = kept;
+		if (!fits(title, note) && visibleWidth(note.text) + 2 + 4 <= geo.lane) title = fitText(title, geo.lane - 2 - visibleWidth(note.text));
+		if (!fits(title, note)) note = undefined;
+	} else {
+		note = scrollNote ?? group.note;
+		if (note !== undefined && !fits(title, note)) note = undefined;
+	}
+	const caption: Piece[] = [{ text: title, color: "muted" }];
+	if (note !== undefined) {
+		const padCells = geo.lane - visibleWidth(title) - visibleWidth(note.text);
+		caption.push(plain(" ".repeat(padCells)), ...note.pieces);
 	}
 	const lines: string[] = [exact(paint(theme, caption), geo.lane)];
 	if (collapsed) return lines;
@@ -1443,7 +1479,8 @@ function poolCountsPieces(item: DiscoveredProviderItem, available: number): Piec
 function activeSourceText(item: DiscoveredProviderItem): string | undefined {
 	if (item.activeSource === "login") return "auth.json";
 	if (item.activeSource === "pool") return item.activeName === undefined ? "pool" : `pool: ${cleanText(item.activeName)}`;
-	return item.activeName === undefined ? undefined : cleanText(item.activeName);
+	// No `activeSource`: nothing is in effect for this pool. A last selection alone is not a source.
+	return undefined;
 }
 
 /** Active marker plus source label; the masked key is one unit that is dropped, never cut. */
@@ -1644,7 +1681,7 @@ function poolsBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): B
 	if (loggedIn.length > 0) {
 		const served = serve(loggedIn);
 		groups.push({
-			title: "Logged in · no pool yet",
+			title: "Credential configured · no pool yet",
 			rows: served.rows,
 			focus: served.focus,
 			focused: served.focus >= 0,
@@ -1686,6 +1723,16 @@ function entryStatus(entry: EntryView, width: number): { text: string; pieces: P
 	const reason = entry.state === "exhausted" || entry.state === "cooldown" ? cleanText(entry.reason) : "";
 	const pinned = entry.state === "live" && entry.active && entry.pinned;
 	const room = width - visibleWidth(signal.text) - 3;
+	// A qualifier for the row itself (a pool key named like pi's /login key) outranks the
+	// reason: it is what keeps a re-enable from hitting the wrong credential.
+	const note = cleanText(entry.hint ?? "");
+	if (note !== "" && room >= 2) {
+		const shown = fitText(note, room);
+		return {
+			text: `${signal.text} · ${shown}`,
+			pieces: [...signal.pieces, { text: " · ", color: "dim" }, { text: shown, color: "muted" }],
+		};
+	}
 	if (reason !== "" && room >= 2) {
 		const shown = fitText(reason, room);
 		return {
@@ -1853,7 +1900,7 @@ function addBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): Boa
 		name: candidate.custom ? `"${cleanText(candidate.providerId)}"` : cleanText(candidate.providerId),
 		note: candidate.custom
 			? "Use as a custom provider ID"
-			: `${AUTH_LABELS[candidate.authKind]}${candidate.loggedIn ? " · logged in" : ""}`,
+			: `${AUTH_LABELS[candidate.authKind]}${candidate.loggedIn ? " · credential configured" : ""}`,
 	}));
 	const fields = gridFields("picker", width, geo.compact);
 	const rows: Row[] = geo.cards
@@ -2035,7 +2082,7 @@ function editValue(buffer: string, unit: "count" | "seconds"): { text: string; p
 function editHint(item: FormItem): string {
 	const edit = item.edit;
 	if (edit === undefined) return item.hint;
-	return `${edit.min}–${edit.max}${edit.unit === "seconds" ? " s" : ""} · now ${edit.saved}`;
+	return `${numberRange(edit.min, edit.max, edit.unit)} · now ${edit.saved}`;
 }
 
 function providerNote(pools: readonly ProviderConfig[], index: number): RailNote | undefined {
@@ -2197,8 +2244,17 @@ const DIALOG_LABELS: Record<TuiDialog["kind"], string> = {
 const CARET: Piece = { text: "▏", color: "accent" };
 
 /**
+ * What every secret shows while it is being entered: a fixed row of bullets.
+ *
+ * A rolling "last four characters" preview looks harmless per frame, but each keystroke
+ * replaces the suffix, so a recording of the frames spells out the whole secret after its
+ * first few characters. `••••last4` (`maskKey`) is shown only once the secret is stored.
+ */
+export const EDITING_MASK = "••••••••";
+
+/**
  * Masked preview of one raw line, judged by the parser that would save it: a line the parser
- * accepts shows `••••last4` (with its label in labeled mode); in raw mode nothing is ever
+ * accepts shows the fixed mask (with its label in labeled mode); in raw mode nothing is ever
  * read as a label, comments are keys, and short lines become bullets.
  */
 function previewLine(raw: string, rawMode = false): Piece[] {
@@ -2207,12 +2263,12 @@ function previewLine(raw: string, rawMode = false): Piece[] {
 	if (!rawMode && line.startsWith("#")) return [{ text: "# comment", color: "dim" }];
 	const saved = parseBulkKeys(line, [], { raw: rawMode }).added[0];
 	if (saved === undefined) return [{ text: "••••", color: "muted" }];
-	if (rawMode) return [{ text: maskKey(saved.value), color: "muted" }];
+	if (rawMode) return [{ text: EDITING_MASK, color: "muted" }];
 	const eq = line.indexOf("=");
 	const label = eq >= 0 ? cleanText(line.slice(0, eq).trim()) : "";
 	return label === ""
-		? [{ text: maskKey(saved.value), color: "muted" }]
-		: [{ text: label, color: "text" }, { text: "=", color: "dim" }, { text: maskKey(saved.value), color: "muted" }];
+		? [{ text: EDITING_MASK, color: "muted" }]
+		: [{ text: label, color: "text" }, { text: "=", color: "dim" }, { text: EDITING_MASK, color: "muted" }];
 }
 
 /** Rail note for the paste card: what the lines would add. Counts only, never key material. */
@@ -2512,7 +2568,19 @@ export function renderLegend(entries: readonly LegendEntry[], width: number, the
 			}
 			return total;
 		};
-		while (kept.length > 1 && widthOf(kept) > width) kept = kept.slice(0, -1);
+		// A row that must shed chips sheds ordinary ones first (the last one first); the primary
+		// action and the escape hatch (`Esc`, `q`) go only when nothing else is left.
+		while (kept.length > 1 && widthOf(kept) > width) {
+			let drop = kept.length - 1;
+			for (let index = kept.length - 1; index >= 0; index -= 1) {
+				const entry = kept[index] as LegendEntry;
+				if (entry.primary !== true && entry.keys !== "Esc" && entry.keys !== "q") {
+					drop = index;
+					break;
+				}
+			}
+			kept = [...kept.slice(0, drop), ...kept.slice(drop + 1)];
+		}
 		lines.push(exact(paint(theme, legendPieces(kept, gap)), width));
 	}
 	return lines;
@@ -2951,7 +3019,7 @@ export class KeyGateTuiSession {
 					? `Updated ${result.name}.`
 					: `${result.name} is already in the pool.`;
 		this.view.status = { tone: "success", text };
-		this.openDetail(provider);
+		this.openDetail(this.controller.findPool(ctx, provider)?.providerId ?? provider);
 	}
 
 	/** Save what an import card collected; true when the pool gained keys. */
@@ -3092,7 +3160,7 @@ export class KeyGateTuiComponent implements Component {
 		const rows = this.host?.terminal?.rows ?? 24;
 		return renderTui(this.session.snapshot, this.session.view, {
 			width,
-			height: Math.max(12, rows - 1),
+			height: Math.max(1, rows - 1),
 			theme: this.theme,
 		});
 	}
@@ -3247,7 +3315,13 @@ export class KeyGateTuiComponent implements Component {
 				} else if (matchesKey(data, "r")) {
 					if (!selected) this.setStatus("info", "No entry selected.");
 					else if (!selected.exhausted) this.setStatus("info", `${selected.name} is not exhausted.`);
-					else this.run(() => this.enableExhausted(target, selected.name));
+					else if (selected.readOnly !== true && STORED_LOGIN_ALIASES.includes(selected.name)) {
+						// The controller reads this name as pi's /login key, not as the pool key it is.
+						this.setStatus(
+							"warning",
+							`"${selected.name}" is a pool key named like pi's /login — re-enabling it by name would re-enable pi's login key instead. Press R to re-enable every exhausted entry in this pool, this one included.`,
+						);
+					} else this.run(() => this.enableExhausted(target, selected.name));
 				} else if (matchesKey(data, "shift+r")) {
 					if (!entries.some((entry) => entry.exhausted)) this.setStatus("info", "No exhausted entries in this pool.");
 					else this.run(() => this.enableExhausted(target));
@@ -3473,7 +3547,10 @@ export class KeyGateTuiComponent implements Component {
 		const { provider, buffer } = dialog;
 		this.session.view.dialog = undefined;
 		this.run(async () => {
-			if (await this.session.importKeys(this.ctx, provider, mode, buffer)) this.session.openDetail(provider);
+			if (await this.session.importKeys(this.ctx, provider, mode, buffer)) {
+				// Open the provider pi resolved, not the pool's configured spelling of its name.
+				this.session.openDetail(this.session.controller.findPool(this.ctx, provider)?.providerId ?? provider);
+			}
 		});
 	}
 
@@ -3500,13 +3577,25 @@ export class KeyGateTuiComponent implements Component {
 	private async applyTrigger(row: TriggerRow): Promise<void> {
 		const controller = this.session.controller;
 		const global = row.scope === "global";
+		// The name `global` selects the global defaults at the controller, so a pool that
+		// happens to carry that name cannot be addressed: only the global card may write it.
+		if (!global && (row.provider ?? "") === "global") {
+			this.setStatus(
+				"warning",
+				'"global" is a pool here, but that name belongs to the global defaults — rename the pool in pi-keygate.json to give it overrides of its own.',
+			);
+			return;
+		}
 		const value = global ? !row.effective : cycleTriggerOverride(row.override);
 		const result = await controller.setTrigger(this.ctx, global ? "global" : (row.provider ?? "global"), row.key, value);
 		if (!result.ok) {
 			this.setStatus("error", result.error ?? "Could not save the trigger.");
 			return;
 		}
-		const shown = global ? (value ? "ON" : "OFF") : formatTriggerOverride(row.effective, value);
+		// An inherited override reports the global default it falls back to, never the
+		// override it just left.
+		const defaultValue = this.session.snapshot.config.triggers[row.key] === true;
+		const shown = global ? (value ? "ON" : "OFF") : formatTriggerOverride(defaultValue, value);
 		this.setStatus("success", global ? `${row.label} → ${shown}` : `${row.provider} · ${row.label} → ${shown}`);
 	}
 
@@ -3558,8 +3647,8 @@ export class KeyGateTuiComponent implements Component {
 			const action = row.action;
 			const value = parseSettingNumber(editing.buffer, action);
 			if (value === undefined) {
-				const range = `${action.min}–${action.max}`;
-				this.setStatus("error", `${row.label} must be a whole number between ${range}.`);
+				const range = numberRange(action.min, action.max, action.unit);
+				this.setStatus("error", `${row.label} must be a whole number, ${range}.`);
 				return;
 			}
 			const id = action.id;
@@ -3710,8 +3799,9 @@ export interface MaskedKeyPromptOptions {
 export type MaskedKeyResult = { status: "entered"; value: string } | { status: "cancelled" } | { status: "unavailable" };
 
 /**
- * One-line key entry that never shows more than the last four characters of what was
- * entered. Pasted text — bracketed paste, even split across several inputs — is inserted as
+ * One-line key entry that shows nothing of what is entered, not even its last characters:
+ * a rolling suffix would let a recording of the frames rebuild the key. The whole line is the
+ * key. Pasted text — bracketed paste, even split across several inputs — is inserted as
  * text and never read as key presses. Deliberately NOT `ctx.ui.input`: that renders its
  * value as typed, so a key would sit on screen, in scrollback and in recordings.
  */
@@ -3771,12 +3861,12 @@ export class MaskedKeyInput implements Component {
 
 	render(width: number): string[] {
 		const fit = (line: string): string => truncateToWidth(line, Math.max(1, width));
-		const shown = this.#value === "" ? "" : maskKey(this.#value);
+		const shown = this.#value === "" ? "" : EDITING_MASK;
 		return [
 			this.#theme.fg("text", this.#options.title),
 			this.#theme.fg(
 				"muted",
-				this.#options.hint ?? "The key stays masked — only its last four characters are shown.",
+				this.#options.hint ?? "Nothing of the key is shown while you type — its last four characters appear once it is stored.",
 			),
 			`${this.#theme.fg("text", shown)}${this.#theme.fg("accent", "▏")}`,
 			this.#theme.fg("dim", "[Enter] Add   [Esc] Cancel"),

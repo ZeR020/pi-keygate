@@ -89,8 +89,8 @@ Environment variable references (`$VAR` / `${VAR}`) are expanded when the config
 
 | Command | Description |
 |---|---|
-| `/keygate` | Open the 3-tab TUI (prints help in headless mode) |
-| `/keygate status [provider]` | Show active entries, triggers, cooldowns, and exhaustion |
+| `/keygate` | Open the 3-tab TUI; without an interactive terminal it hands its help text to Pi's notification channel (silent under `pi -p`) |
+| `/keygate status [provider]` | Show the credential in effect per pool, its entries' usage, cooldowns, and exhaustion |
 | `/keygate account <provider> [name\|index]` | Pin or switch an entry |
 | `/keygate add <provider> [name]` | Add or update a key, or capture the current OAuth login |
 | `/keygate import <provider> <filePath>` | Bulk-import API keys from a `.txt` file |

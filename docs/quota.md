@@ -255,11 +255,12 @@ as tokens, so declaring one is ignored with a warning and the built-in wins.
 lesser refusals cost one field each, never the pool: a value that is not a path (a number or an object
 where a string belongs) and a key with an empty name are both ignored with a warning.
 
-Values render the way a status line can print them: a string or a boolean verbatim, an integer as it
-is, a fraction rounded to two decimals, and an array joined with `, `, keeping the scalar elements it
-has. An object, a `null` or a non-finite number is **dropped** rather than stringified, so no template
-can dump raw JSON into the footer, and an array that held nothing printable at all is a miss, not an
-empty list. A missing path leaves the token absent rather than printing a zero or an empty value.
+Values are limited to what a status line can print safely: a boolean verbatim, an integer as it is, a
+fraction rounded to two decimals, and an array as its numbers joined with `, ` (any other element is
+dropped). A **string is discarded**, like an object, a `null` or a non-finite number — text from a
+response never reaches the footer, the status line or the shared cache, so no template can print an
+arbitrary value, a secret included. An array that held no number at all is a miss, not an empty
+list. A missing path leaves the token absent rather than printing a zero or an empty value.
 
 ## The `quota-first` strategy
 
@@ -273,9 +274,10 @@ It is not `stalest-first`, though both pick something soonest: that one orders b
 (a credential fact, about keeping logins refreshed), this one by the provider's own usage reset (a
 billing fact, about spending an allowance).
 
-- **Windows** rank by `resetAt` ascending. Equal resets drain the *fuller* window first — of two
-  expiring together, the one with more left loses more if skipped. A window that reads as spent does
-  not rank in front, however soon it resets.
+- **Windows** rank by `resetAt` ascending. Equal resets drain the *fuller* window first: the
+  comparison takes the higher `usedPct`, then the lower `remaining`, then the higher `used`/`limit`
+  ratio, and only between two readings that carry the same signal — so 80% used ranks ahead of 20%
+  used. A window that reads as spent does not rank in front, however soon it resets.
 - **Balances** never refill, so "soonest reset" says nothing about them: they rank by `remaining`
   descending, and behind every window that still has room, since a window's remainder expires and a
   balance's does not.
