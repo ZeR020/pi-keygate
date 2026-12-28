@@ -1,6 +1,6 @@
 // rotation.ts — pure key-rotation selection logic (no I/O).
 
-import { enforcementBucket, isBucketSpent, isRankableBucket } from "./quota.ts";
+import { EXHAUSTION_CAP_MS, enforcementBucket, isBucketSpent, isRankableBucket } from "./quota.ts";
 import type {
 	KeyState,
 	OAuthCredential,
@@ -284,6 +284,14 @@ export function compareQuotaUrgency(
  * windows; spent buckets are skipped. Ties rotate forward from currentIndex.
  * No rankable reading degrades to round-robin from the next slot.
  */
+/** Whether a spent `balance` exclusion is old enough that a top-up may have made it stale. */
+export function isStaleSpentBalance(state: KeyState, now: number): boolean {
+	const bucket = enforcementBucket(state.quota);
+	if (!bucket || bucket.kind !== "balance" || !isBucketSpent(bucket)) return false;
+	const observedAt = bucket.observedAt ?? state.quota?.fetchedAt;
+	return observedAt !== undefined && now - observedAt >= EXHAUSTION_CAP_MS;
+}
+
 function pickQuotaFirst(
 	states: KeyState[],
 	currentIndex: number,
@@ -300,7 +308,8 @@ function pickQuotaFirst(
 			if (skipLeased && (leased?.has(i) ?? false)) continue;
 			// Selection is enforcement: only the bucket the config nominated ranks or excludes.
 			const bucket = enforcementBucket(s.quota);
-			if (!bucket || isBucketSpent(bucket)) continue;
+			if (!bucket) continue;
+			if (isBucketSpent(bucket) && !isStaleSpentBalance(s, now)) continue;
 			if (bucket.kind === "balance") {
 				const remaining = bucket.remaining;
 				if (remaining === undefined) continue;
@@ -353,7 +362,7 @@ function pickQuotaFirst(
 		(state) => {
 			const bucket = enforcementBucket(state.quota);
 			if (!bucket || !isBucketSpent(bucket)) return false;
-			if (bucket.kind === "balance") return true;
+			if (bucket.kind === "balance") return !isStaleSpentBalance(state, now);
 			if (bucket.resetAt !== undefined && bucket.resetAt <= now) return false;
 			const benchUntil = state.quotaExhaustedUntil ?? 0;
 			if (benchUntil > 0 && benchUntil <= now) return false;
