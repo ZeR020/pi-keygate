@@ -321,6 +321,26 @@ check(
 		same(spacedValues('add "my provider" '), ['add "my provider" "a b"']),
 	JSON.stringify([spacedValues("add my"), spacedValues('add "my provider" ')]),
 );
+// S5: a provider name with spaces stays one word through every trigger completion.
+const quotedTriggerValues = spacedValues('triggers "my provider" rateLimit ') ?? [];
+check(
+	"S5: trigger value completions re-quote the provider instead of inserting it as two words",
+	same(quotedTriggerValues, [
+		'triggers "my provider" rateLimit on',
+		'triggers "my provider" rateLimit off',
+		'triggers "my provider" rateLimit inherit',
+	]),
+	JSON.stringify(quotedTriggerValues),
+);
+check(
+	"S5: every completed trigger command parses back to exactly three operands",
+	quotedTriggerValues.length === 3 &&
+		quotedTriggerValues.every((value) => {
+			const parsed = parseCommandArgs(value);
+			return parsed.error === undefined && same(parsed.args, ["my provider", "rateLimit", value.split(" ").at(-1)]);
+		}),
+	JSON.stringify(quotedTriggerValues.map((value) => parseCommandArgs(value))),
+);
 
 // ---------------------------------------------------------------------------
 // 6. Handler fixture helpers
@@ -1787,6 +1807,121 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 	);
 }
 
+
+// ---------------------------------------------------------------------------
+// S1: `/keygate quota <provider> --all` refreshes that provider only
+// ---------------------------------------------------------------------------
+
+{
+	const quotaBlock = { from: "headers", quotas: [{ id: "credits", kind: "balance", unit: "usd", remaining: "x" }] };
+	const reading = (remaining) => ({
+		buckets: [{ id: "credits", kind: "balance", unit: "usd", remaining, source: "headers" }],
+		primary: "credits",
+		source: "headers",
+		fetchedAt: Date.now(),
+	});
+	const config = makeConfig([
+		{ name: "one", kind: "keys", keys: [{ name: "key-1", value: "sk-one-1111" }] },
+		{ name: "two", kind: "keys", keys: [{ name: "key-1", value: "sk-two-2222" }] },
+	]);
+	setupScenario(config);
+	const runtimes = new Map([
+		["one", runtimeState("one", "keys", [keyState("key-1", "sk-one-1111", { quota: reading(1) })], { quota: quotaBlock })],
+		["two", runtimeState("two", "keys", [keyState("key-1", "sk-two-2222", { quota: reading(2) })], { quota: quotaBlock })],
+	]);
+	const env = makeCtx();
+	const { controller, calls } = makeController({ config, runtimes });
+	await handleKeyGateCommand("quota one --all", env.ctx, controller);
+	await handleKeyGateCommand("quota --all", env.ctx, controller);
+	const [scoped, unscoped] = calls.refreshQuota;
+	check(
+		'S1: `quota one --all` forwards provider "one", so the other pool\'s endpoint is never contacted',
+		calls.refreshQuota.length === 2 && scoped?.force === true && scoped?.all === true && scoped?.provider === "one",
+		JSON.stringify(calls.refreshQuota),
+	);
+	check(
+		"S1: `quota --all` without a provider still refreshes every pool",
+		unscoped?.force === true && unscoped?.all === true && unscoped?.provider === undefined,
+		JSON.stringify(calls.refreshQuota),
+	);
+}
+
+// ---------------------------------------------------------------------------
+// S3: a pool whose name is `global` in any case cannot be reached through triggers
+// ---------------------------------------------------------------------------
+
+{
+	const config = makeConfig([
+		{ name: "Global", kind: "keys", keys: [{ name: "key-1", value: "sk-1" }] },
+		{ name: "fireworks", kind: "keys", keys: [{ name: "key-1", value: "sk-2" }] },
+	]);
+	setupScenario(config);
+	const env = makeCtx();
+	const { controller, calls } = makeController({ config });
+	await handleKeyGateCommand("triggers Global quota on", env.ctx, controller);
+	check(
+		"S3: `triggers Global` edits the global defaults and says a pool of that name exists",
+		same(calls.setTrigger, [{ provider: "global", key: "quota", value: true }]) &&
+			env.notifications.some((entry) => /pool named "Global"/.test(entry.message)),
+		JSON.stringify({ calls: calls.setTrigger, notifications: env.notifications }),
+	);
+	const labels = commandCompletions("triggers ", config.providers)?.map((item) => item.label) ?? [];
+	check(
+		"S3: a pool whose name is global in any case is never offered as a second `global`",
+		same(labels, ["global", "fireworks"]),
+		JSON.stringify(labels),
+	);
+}
+
+// ---------------------------------------------------------------------------
+// S4: the auth.json quota row carries no pool's error and asks for no --all that cannot help
+// ---------------------------------------------------------------------------
+
+{
+	const quotaBlock = { from: "headers", quotas: [{ id: "credits", kind: "balance", unit: "usd", remaining: "x" }] };
+	const reading = (remaining) => ({
+		buckets: [{ id: "credits", kind: "balance", unit: "usd", remaining, source: "headers" }],
+		primary: "credits",
+		source: "headers",
+		fetchedAt: Date.now(),
+	});
+	const config = makeConfig([{ name: "fireworks", kind: "keys", keys: [{ name: "pool-key", value: "sk-pool-1111" }] }]);
+	setupScenario(config);
+	const onLogin = (keyExtra = {}, runtimeExtra = {}) =>
+		runtimeState("fireworks", "keys", [keyState("pool-key", "sk-pool-1111", keyExtra)], {
+			quota: quotaBlock,
+			installed: { name: "__stored_login__", fingerprint: "f", owned: false },
+			storedLogin: keyState("__stored_login__", "opaque-login-key"),
+			...runtimeExtra,
+		});
+	const run = async (rt) => {
+		const env = makeCtx();
+		const { controller } = makeController({ config, runtimes: new Map([["fireworks", rt]]) });
+		await handleKeyGateCommand("quota fireworks", env.ctx, controller);
+		return env.notifications.map((entry) => entry.message).join("\n");
+	};
+
+	// The pool key's probe failed with 401; auth.json is never probed, so it has no error of its own.
+	const failed = await run(onLogin({}, { quotaError: "HTTP 401" }));
+	check(
+		"S4: a pool-wide probe error stays on the pool's own rows and header, never on the auth.json row",
+		/^ {2}pool-key\s+ERR: HTTP 401$/m.test(failed) &&
+			/^▶ auth\.json\s+no reading yet$/m.test(failed) &&
+			/last probe failed: HTTP 401/.test(failed),
+		failed,
+	);
+	check(
+		"S4: the --all hint stays while a pool key lacks a reading",
+		failed.includes("--all"),
+		failed,
+	);
+	const onlyLoginMissing = await run(onLogin({ quota: reading(1) }));
+	check(
+		"S4: no --all hint when auth.json is the only entry without a reading (--all never probes auth.json)",
+		/^▶ auth\.json\s+no reading yet$/m.test(onlyLoginMissing) && !onlyLoginMissing.includes("--all"),
+		onlyLoginMissing,
+	);
+}
 
 console.log(`\n${checks - failures}/${checks} checks passed`);
 if (failures > 0) process.exit(1);

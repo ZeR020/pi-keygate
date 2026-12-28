@@ -23,7 +23,10 @@ Every pull request must preserve these invariants:
 2. **Hot-path safety:** key swaps and credit exhaustion write only `pi-keygate-state.json`, never
    `pi-keygate.json`.
 3. **Credential safety:** never log, print, notify, or commit raw API keys, OAuth tokens, or
-   corrupt JSON contents. Use masked `••••last4` values and entry names only.
+   corrupt JSON contents, unless `showFullKeys` is enabled (local TUI/status only): that opt-in
+   reveals full API keys solely in the local TUI and `/keygate status`, never in traces,
+   notifications, errors, or commits. Use masked `••••last4` values and entry names only
+   everywhere else.
 4. **Atomic persistence:** config, state, and cache writes use exclusive `0600` temp files under
    ownership-safe locks and never overwrite corrupt JSON.
 

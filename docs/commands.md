@@ -47,7 +47,8 @@ Bare `/keygate` opens the polished 3-tab TUI with `Tab` / `Shift+Tab` switching:
 per-`keys`-pool `Inherit` / `ON` / `OFF` override.
 
 Every action persists atomically to `~/.pi/agent/pi-keygate.json` (creating it with mode `0600` if
-missing) and applies live without `/reload`. Raw keys never leak in the rendered frame or notices.
+missing) and applies live without `/reload`. Raw keys never leak in the rendered frame or notices
+unless `showFullKeys` is enabled (local TUI/status only); every other output stays masked.
 
 **Bulk key input** has two readings of a line, and the card says which one it uses:
 
@@ -64,7 +65,8 @@ Single-key entry — the TUI's "Add a single key" card and `/keygate add <provid
 always whole-line (raw): whatever you type or paste is the key. Both ask through a masked prompt
 that shows nothing of the key while you type (a fixed row of bullets), so a key never appears on
 screen, in scrollback or in a recording. Its last four characters (`••••last4`) are shown only
-after it is stored — in the pool list, `/keygate status` and `/keygate quota`.
+after it is stored — in the pool list and `/keygate status`. `/keygate quota` displays entry names
+and readings, never keys.
 
 ## Commands reference
 

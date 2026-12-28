@@ -201,9 +201,10 @@ A `null` in the middle of a path is a miss too.
 
 **`resetFormat`** is where the provider zoo collapses into one number. `"duration"` is the one that
 surprises people: `6m0s` is a **delta** — "in six minutes" — so it is added to now instead of being
-parsed as an instant. `auto` tries the formats most-specific-first: a number over `1e11` is epoch
-milliseconds, anything smaller (or a string) is epoch seconds, and a bare date means local midnight
-and is tried before ISO, so a day can never be mistaken for a timestamp.
+parsed as an instant. `auto` tries the formats most-specific-first: a number — or a numeric
+string — above `1e11` is epoch milliseconds, `1e11` and anything smaller is epoch seconds, and a
+bare date means local midnight and is tried before ISO, so a day can never be mistaken for a
+timestamp.
 
 **`pick`** narrows a path that resolves to an array down to one element, by property equality and
 nothing else: `pick: { "currency": "USD" }` reads DeepSeek's USD balance. A value the array does not
