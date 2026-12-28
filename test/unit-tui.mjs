@@ -22,6 +22,7 @@ const {
 	EDITING_MASK,
 	renderTui,
 	parseSettingNumber,
+	triggerRows,
 	settingsRows,
 } = await import("../src/tui.ts");
 let checks = 0;
@@ -2154,6 +2155,31 @@ try {
 	}
 
 	{
+		// S3: a pool named `Global` is as unreachable through the Triggers tab as one named `global`.
+		const local = createController();
+		local.config.providers.push({ name: "Global", kind: "keys", keys: [{ name: "key-1", value: KEY_ONE }] });
+		const session = new KeyGateTuiSession(local);
+		const { component } = mount(session, createCtx());
+		component.handleInput("\u001b[Z");
+		component.handleInput("\u001b[Z"); // triggers tab
+		component.handleInput("\u001b[C"); // provider: the pool named Global
+		for (let i = 0; i < 4; i += 1) component.handleInput("\u001b[B"); // first per-provider row
+		const row = triggerRows(session.snapshot, session.view)[session.view.triggersSelected];
+		const before = JSON.stringify(local.config.triggers);
+		component.handleInput("\r");
+		await component.flush();
+		check(
+			"S3: Enter on a pool named Global never writes a trigger",
+			row?.scope === "provider" &&
+				row.provider === "Global" &&
+				local.calls.setTrigger.length === 0 &&
+				JSON.stringify(local.config.triggers) === before &&
+				/global/i.test(session.view.status?.text ?? ""),
+			`${JSON.stringify(row)} | ${JSON.stringify(local.calls.setTrigger)} | ${session.view.status?.text}`,
+		);
+	}
+
+	{
 		// M5: importing into the mixed-case pool `Fireworks` lands on the provider pi resolved.
 		const base = createController();
 		base.config.providers[0].name = "Fireworks";
@@ -2313,6 +2339,47 @@ try {
 			"the quota-first hint states the real order: soonest reset, then the fuller window",
 			quotaFirst?.hint === "Soonest reset, fuller window first",
 			JSON.stringify(quotaFirst),
+		);
+	}
+
+	{
+		// S6: every hint states what the runtime does.
+		const local = createController();
+		local.config.providers[1].strategy = "stalest-first"; // accounts pool
+		local.config.notifications = "silent";
+		const session = new KeyGateTuiSession(local);
+		session.refresh(createCtx());
+		const rowsFor = (pool) => settingsRows(session.snapshot, { ...session.view, tab: "settings", settingsProvider: pool });
+		const hintFor = (pool, id) => rowsFor(pool).find((row) => row.id === id)?.hint;
+		check(
+			"S6: stalest-first names the earliest OAuth token expiry, not least-recently-used",
+			hintFor(1, "strategy") === "Soonest token expiry first",
+			hintFor(1, "strategy"),
+		);
+		check(
+			"S6: silent notifications still show exhaustion errors, so the hint is not `None`",
+			hintFor(0, "notifications") === "Exhaustion errors shown",
+			hintFor(0, "notifications"),
+		);
+
+		local.config.providers[1].strategy = "round-robin";
+		session.refresh(createCtx());
+		check(
+			"S6: round-robin names the turn boundary it advances at, not every use",
+			hintFor(1, "strategy") === "Advances at turn boundaries",
+			hintFor(1, "strategy"),
+		);
+		const roundRobinFrame = text(
+			renderTui(
+				session.snapshot,
+				{ ...session.view, tab: "settings", settingsProvider: 1, settingsSelected: rowsFor(1).findIndex((row) => row.id === "strategy") },
+				{ width: 100, height: 40, theme: plainTheme },
+			),
+		);
+		check(
+			"S6: the longest new hint fits the description column untruncated at 100 columns",
+			roundRobinFrame.includes("Advances at turn boundaries"),
+			roundRobinFrame,
 		);
 	}
 

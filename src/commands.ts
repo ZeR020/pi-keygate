@@ -439,8 +439,9 @@ export function commandCompletions(
 		if (done.length === 1) {
 			const candidates = [
 				{ name: "global", description: "global trigger defaults" },
-				// A pool literally named `global` cannot be addressed: the name selects the global defaults.
-				...pools.filter((pool) => pool.name !== "global").map((pool) => ({
+				// A pool whose name is `global` in any case cannot be addressed: the dispatcher
+				// lowercases the operand, so that name always selects the global defaults.
+				...pools.filter((pool) => pool.name.toLowerCase() !== "global").map((pool) => ({
 					name: pool.name,
 					description: pool.kind === "oauth" ? "oauth pool" : "keys pool",
 				})),
@@ -466,7 +467,9 @@ export function commandCompletions(
 			);
 		}
 		if (done.length === 3) {
-			const provider = done[1] ?? "";
+			// The provider word is already closed, but it is re-inserted raw below, so a name
+			// with spaces must be quoted again or the parser would see two operands.
+			const provider = completionWord(done[1] ?? "");
 			const key = done[2] ?? "";
 			return items(
 				TRIGGER_VALUES.filter((value) => value.startsWith(current)).map((value) => ({
@@ -1295,12 +1298,13 @@ async function handleTriggers(
 	const config = controller.getConfig();
 	const globalTriggers: TriggerPolicy = config?.triggers ?? DEFAULT_TRIGGERS;
 	const first = args[0];
-	if (first?.toLowerCase() === "global" && config?.providers.some((pool) => pool.name === "global")) {
-		// The name addresses the global defaults; a pool carrying it can never be reached here,
-		// so say what this command did and did not change.
+	const shadowingPool = (config?.providers ?? []).find((pool) => pool.name.toLowerCase() === "global");
+	if (first?.toLowerCase() === "global" && shadowingPool !== undefined) {
+		// The name addresses the global defaults in any case; a pool carrying it can never be
+		// reached here, so say what this command did and did not change.
 		notify(
 			ctx,
-			'a pool named "global" exists: this command edits the global defaults, never that pool — its own overrides can only be set in pi-keygate.json.',
+			`a pool named "${shadowingPool.name}" exists: this command edits the global defaults, never that pool — its own overrides can only be set in pi-keygate.json.`,
 			"warning",
 		);
 	}
@@ -1616,7 +1620,19 @@ async function handleQuota(
 	// Always adopt the latest shared readings first (even for an inactive pool);
 	// only `--all` talks to providers.
 	await controller.seedQuotaFromCache?.();
-	if (forceAll) await controller.refreshQuota(ctx, { force: true, all: true });
+	if (forceAll) {
+		// A provider operand scopes the refresh itself, not just the table: without it `--all`
+		// contacts every pool's endpoint, spending quota on credentials this command never shows.
+		// Widening the options type keeps the call valid whether or not the controller declares
+		// `provider`; a controller that ignores it falls back to refreshing every pool.
+		type RefreshOptions = Parameters<KeyGateController["refreshQuota"]>[1] & { provider?: string };
+		const refreshOptions: RefreshOptions = {
+			force: true,
+			all: true,
+			...(wantedId === undefined ? {} : { provider: wantedId }),
+		};
+		await controller.refreshQuota(ctx, refreshOptions);
+	}
 	const quotaPools = [...controller.getRuntimes().values()].filter((rt) => rt.quota !== undefined);
 	const pools = quotaPools.filter(
 		(rt) =>
@@ -1645,33 +1661,29 @@ async function handleQuota(
 		);
 		const login = rt.storedLogin;
 		const onLogin = login !== undefined && rt.installed?.name === STORED_LOGIN_NAME;
+		const keyRows: QuotaRow[] = rt.keys.map((key) => ({
+			name: key.name,
+			active: rt.installed?.name === key.name,
+			snapshot: key.quota,
+			error: (() => {
+				const raw =
+					controller.quotaErrorFor?.(rt.providerId, key.name) ??
+					(key.quota === undefined ? rt.quotaError : undefined);
+				return raw === undefined ? undefined : sanitizeErrorText(raw);
+			})(),
+		}));
+		// `--all` probes pool keys only — pi's auth.json key is never sent to a quota endpoint —
+		// so a pool key without a reading is the only kind another `--all` can still fetch.
+		if (keyRows.some((row) => row.snapshot === undefined)) missing = true;
 		const rows: QuotaRow[] = [
 			// pi's own /login key is not a pool entry, but while it is in effect its reading is
-			// the one that counts, so it is listed and marked.
-			...(onLogin
-				? [
-						{
-							name: STORED_LOGIN_LABEL,
-							active: true,
-							snapshot: login?.quota,
-							error: login?.quota === undefined && rt.quotaError !== undefined ? sanitizeErrorText(rt.quotaError) : undefined,
-						},
-					]
-				: []),
+			// the one that counts, so it is listed and marked. It carries no error of its own:
+			// probing never targets auth.json, and `rt.quotaError` belongs to whichever pool entry
+			// failed last, so it says nothing about this credential.
+			...(onLogin ? [{ name: STORED_LOGIN_LABEL, active: true, snapshot: login?.quota }] : []),
 			// `installed` is the credential in effect; `currentIndex` is only the last selection.
-			...rt.keys.map((key) => ({
-				name: key.name,
-				active: rt.installed?.name === key.name,
-				snapshot: key.quota,
-				error: (() => {
-					const raw =
-						controller.quotaErrorFor?.(rt.providerId, key.name) ??
-						(key.quota === undefined ? rt.quotaError : undefined);
-					return raw === undefined ? undefined : sanitizeErrorText(raw);
-				})(),
-			})),
+			...keyRows,
 		];
-		if (rows.some((row) => row.snapshot === undefined)) missing = true;
 		// Rank only when at least two rows carry a rankable reading; otherwise keep
 		// the pool's config order (see compareQuotaUrgency/isRankableBucket).
 		const rankable = rows.filter((row) => isRankableBucket(primaryBucket(row.snapshot), now)).length;

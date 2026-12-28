@@ -71,14 +71,16 @@ const NOTIFICATION_LEVELS = ["all", "quiet", "silent"] as const;
 const NOTIFICATION_HINTS: Record<NotificationLevel, string> = {
 	all: "Every rotation",
 	quiet: "Failures only",
-	silent: "None",
+	// Pool exhaustion is never gated (`notifyExhausted`), so silent is not "None".
+	silent: "Exhaustion errors shown",
 };
 
 const STRATEGY_ORDER = ["failover", "round-robin", "stalest-first", "random", "quota-first"] as const;
 const STRATEGY_HINTS: Record<string, string> = {
 	failover: "First key until it fails",
-	"round-robin": "Rotate on every use",
-	"stalest-first": "Least recently used first",
+	"round-robin": "Advances at turn boundaries",
+	// `pickStalest` orders by the earliest `credential.expires`, not by last use.
+	"stalest-first": "Soonest token expiry first",
 	random: "Pick a random live key",
 	"quota-first": "Soonest reset, fuller window first",
 };
@@ -3626,12 +3628,13 @@ export class KeyGateTuiComponent implements Component {
 	private async applyTrigger(row: TriggerRow): Promise<void> {
 		const controller = this.session.controller;
 		const global = row.scope === "global";
-		// The name `global` selects the global defaults at the controller, so a pool that
-		// happens to carry that name cannot be addressed: only the global card may write it.
-		if (!global && (row.provider ?? "") === "global") {
+		// The name `global` in any case selects the global defaults (the CLI dispatcher lowercases
+		// the operand), so a pool that happens to carry that name cannot be addressed: only the
+		// global card may write it.
+		if (!global && (row.provider ?? "").toLowerCase() === "global") {
 			this.setStatus(
 				"warning",
-				'"global" is a pool here, but that name belongs to the global defaults — rename the pool in pi-keygate.json to give it overrides of its own.',
+				`"${row.provider}" is a pool here, but that name (in any case) belongs to the global defaults — rename the pool in pi-keygate.json to give it overrides of its own.`,
 			);
 			return;
 		}
