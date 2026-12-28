@@ -20,7 +20,12 @@ export type ClaimResult = "acquired" | "held" | "unavailable";
 /** File-name-safe form of a provider/entry name; dots are escaped so the "." delimiter is unambiguous. */
 export function safeName(value: string): string {
 	return value.replace(/[^A-Za-z0-9_-]/g, (char) => {
-		return `%${char.charCodeAt(0).toString(16).padStart(2, "0")}`;
+		const code = char.charCodeAt(0);
+		// Two fixed-width forms: <= 0xff is %xx, everything else %uXXXX. Both are unambiguous
+		// because `%` itself is escaped, and fixed width prevents `a€` colliding with `a ac`.
+		return code <= 0xff
+			? `%${code.toString(16).padStart(2, "0")}`
+			: `%u${code.toString(16).padStart(4, "0")}`;
 	});
 }
 
@@ -28,15 +33,38 @@ function leaseFile(providerId: string, entryName: string): string {
 	return path.join(leaseDir(), `${safeName(providerId)}.${safeName(entryName)}.lease`);
 }
 
+function ownerFromPayload(raw: string): number | undefined {
+	const trimmed = raw.trim();
+	if (!/^\d+$/.test(trimmed)) return undefined;
+	const pid = Number(trimmed);
+	return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+}
+
 /** The pid recorded in a claim file, or undefined when it cannot be read. */
 export function readOwner(file: string): number | undefined {
 	try {
-		const raw = fs.readFileSync(file, "utf-8").trim();
-		const pid = Number(raw);
-		return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+		return ownerFromPayload(fs.readFileSync(file, "utf-8"));
 	} catch {
 		return undefined;
 	}
+}
+
+type ClaimSnapshot = { stat: fs.Stats; payload: string };
+
+/** Read stat+payload together; undefined when missing or unreadable (both fail closed). */
+function snapshotClaim(file: string): ClaimSnapshot | undefined {
+	try {
+		const stat = fs.statSync(file);
+		const payload = fs.readFileSync(file, "utf-8");
+		return { stat, payload };
+	} catch {
+		return undefined;
+	}
+}
+
+function sameClaimSnapshot(a: ClaimSnapshot, b: ClaimSnapshot): boolean {
+	return a.stat.dev === b.stat.dev && a.stat.ino === b.stat.ino && a.stat.size === b.stat.size &&
+		a.stat.mtimeMs === b.stat.mtimeMs && a.payload === b.payload;
 }
 
 /** True when a process with this pid is still running. */
@@ -103,26 +131,29 @@ export function claimFile(
 	} catch {
 		return "unavailable";
 	}
-	try {
-		fs.writeFileSync(file, payload, { encoding: "utf-8", flag: "wx", mode: 0o600 });
-		return "acquired";
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "EEXIST") return "unavailable";
-	}
-	const owner = readOwner(file);
-	if (owner === pid) {
-		try {
-			const now = new Date();
-			fs.utimesSync(file, now, now);
-		} catch {
-			// Best effort; the owner re-check below is the verdict.
-		}
-		return readOwner(file) === pid ? "acquired" : "held";
-	}
-	if (!isStale(file, owner, ttlMs)) return "held";
+	// Every mutation of a claim file is serialized by the per-claimant reclaim guard:
+	// a fresh create, a stale takeover, and releaseFile() all hold it, so none can
+	// unlink a claim another owner installed in the meantime.
 	const guardOwnership = acquireReclaimGuard(file, pid);
 	if (!guardOwnership) return "held";
 	try {
+		try {
+			fs.writeFileSync(file, payload, { encoding: "utf-8", flag: "wx", mode: 0o600 });
+			return "acquired";
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") return "unavailable";
+		}
+		const owner = readOwner(file);
+		if (owner === pid) {
+			try {
+				const now = new Date();
+				fs.utimesSync(file, now, now);
+			} catch {
+				// Best effort; the owner re-check below is the verdict.
+			}
+			return readOwner(file) === pid ? "acquired" : "held";
+		}
+		if (!isStale(file, owner, ttlMs)) return "held";
 		const ownerNow = readOwner(file);
 		if (ownerNow === pid) {
 			try {
@@ -168,20 +199,26 @@ export function claimFile(
 /** Shared release primitive: removes only our own claim (or an old empty/unowned file). */
 export function releaseFile(file: string, options: { pid?: number } = {}): void {
 	const pid = options.pid ?? process.pid;
-	const owner = readOwner(file);
-	if (owner !== undefined && owner !== pid) return;
-	if (owner === undefined) {
-		try {
-			const stat = fs.statSync(file);
-			if (stat.size === 0 && Date.now() - stat.mtimeMs < EMPTY_CLAIM_GRACE_MS) return;
-		} catch {
-			return;
-		}
+	const initial = snapshotClaim(file);
+	if (!initial) return;
+	const initialOwner = ownerFromPayload(initial.payload);
+	if (initialOwner !== undefined && initialOwner !== pid) return;
+	if (initialOwner === undefined) {
+		if (initial.stat.size !== 0 || Date.now() - initial.stat.mtimeMs < EMPTY_CLAIM_GRACE_MS) return;
 	}
+	const guardOwnership = acquireReclaimGuard(file, pid);
+	if (!guardOwnership) return;
 	try {
+		const current = snapshotClaim(file);
+		if (!current || !sameClaimSnapshot(initial, current)) return;
+		const owner = ownerFromPayload(current.payload);
+		if (owner !== undefined && owner !== pid) return;
+		if (owner === undefined && (current.stat.size !== 0 || Date.now() - current.stat.mtimeMs < EMPTY_CLAIM_GRACE_MS)) return;
 		fs.rmSync(file, { force: true });
 	} catch {
 		// Best effort: a leftover claim is reclaimed once its owner is gone.
+	} finally {
+		releaseReclaimGuard(file, guardOwnership);
 	}
 }
 
@@ -206,13 +243,7 @@ export function releaseOwnLeases(): void {
 	for (const name of names) {
 		if (!name.endsWith(".lease")) continue;
 		const file = path.join(leaseDir(), name);
-		if (readOwner(file) === process.pid) {
-			try {
-				fs.rmSync(file, { force: true });
-			} catch {
-				// Best effort.
-			}
-		}
+		if (readOwner(file) === process.pid) releaseFile(file);
 	}
 }
 

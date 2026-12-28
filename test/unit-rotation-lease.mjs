@@ -647,6 +647,87 @@ try {
 		fs.rmSync(guard, { force: true });
 	}
 
+	// -----------------------------------------------------------------------
+	// Storage review regressions: injective safeName, TOCTOU-safe release, fail-closed guard
+	// -----------------------------------------------------------------------
+	check(
+		"L1 lease: safeName escaping is fixed-width and injective across code-unit widths",
+		lease.safeName("a€") !== lease.safeName("a ac") &&
+			lease.safeName("a€") === "a%u20ac" &&
+			lease.safeName("a ac") === "a%20ac" &&
+			lease.safeName("a.b") === "a%2eb",
+		JSON.stringify({ euro: lease.safeName("a€"), space: lease.safeName("a ac") }),
+	);
+	{
+		// M1: releaseFile must not unlink a replacement claim installed after its ownership read.
+		const target = join(sharedDir, "release-toctou.claim");
+		fs.writeFileSync(target, `${process.pid}\n`, { mode: 0o600 });
+		const originalRead = fs.readFileSync;
+		let hooked = false;
+		fs.readFileSync = (file, ...args) => {
+			if (file === target && !hooked) {
+				hooked = true;
+				const initial = originalRead(file, ...args);
+				fs.rmSync(target, { force: true });
+				fs.writeFileSync(target, `${otherPid}\n`, { mode: 0o600 });
+				return initial;
+			}
+			return originalRead(file, ...args);
+		};
+		syncBuiltinESMExports();
+		try {
+			lease.releaseFile(target);
+		} finally {
+			fs.readFileSync = originalRead;
+			syncBuiltinESMExports();
+		}
+		check(
+			"M1 lease: releaseFile preserves a replacement claim created after its ownership read",
+			hooked && fs.existsSync(target) && lease.readOwner(target) === otherPid,
+			JSON.stringify({ hooked, owner: lease.readOwner(target) }),
+		);
+		fs.rmSync(target, { force: true });
+	}
+	{
+		// M2: an unreadable (-like) live reclaim guard must fail closed instead of being ignored.
+		const guardModule = await import("../src/guard.ts");
+		for (const code of ["EIO", "EACCES"]) {
+			const target = join(sharedDir, `guard-${code.toLowerCase()}.claim`);
+			const liveGuard = `${target}.reclaim`;
+			fs.writeFileSync(liveGuard, `${otherPid}\n`, { mode: 0o600 });
+			const originalStat = fs.statSync;
+			let hooked = false;
+			fs.statSync = (file, ...args) => {
+				if (file === liveGuard && !hooked) {
+					hooked = true;
+					throw Object.assign(new Error(`simulated ${code}`), { code });
+				}
+				return originalStat(file, ...args);
+			};
+			syncBuiltinESMExports();
+			let acquired;
+			try {
+				acquired = guardModule.acquireReclaimGuard(target, process.pid);
+			} finally {
+				fs.statSync = originalStat;
+				syncBuiltinESMExports();
+			}
+			const leftoverNames = fs
+				.readdirSync(sharedDir)
+				.filter((name) => name.startsWith(`guard-${code.toLowerCase()}.claim.reclaim.`));
+			check(
+				`M2 lease: an unreadable reclaim guard (${code}) fails closed and preserves the live guard`,
+				hooked &&
+					acquired === undefined &&
+					fs.existsSync(liveGuard) &&
+					lease.readOwner(liveGuard) === otherPid &&
+					leftoverNames.length === 0,
+				JSON.stringify({ hooked, acquired: acquired !== undefined, guardOwner: lease.readOwner(liveGuard), leftoverNames }),
+			);
+			fs.rmSync(liveGuard, { force: true });
+		}
+	}
+
 	fs.rmSync(join(dir, `${lease.safeName("p")}.${lease.safeName("race")}.lease`), { force: true });
 } finally {
 	if (process.env.PI_CODING_AGENT_DIR === leaseHome) delete process.env.PI_CODING_AGENT_DIR;

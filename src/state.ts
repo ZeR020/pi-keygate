@@ -18,7 +18,7 @@ type ReadResult = { ok: true; state: KeyGateState } | { ok: false; error: string
 
 const writeLockDepth = new Map<string, number>();
 
-const emptyState = (): KeyGateState => ({ version: 1, providers: {} });
+const emptyState = (): KeyGateState => ({ version: 1, providers: Object.create(null) as Record<string, ProviderState> });
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
@@ -51,18 +51,22 @@ export function keyFingerprint(value: string): string {
 function sanitizeState(raw: unknown): KeyGateState | undefined {
 	if (!isRecord(raw)) return undefined;
 	// Only a file that IS keygate state is ever adopted: the version must be the one this
-	// build writes, and `providers` (when present) an object. An unrelated JSON document,
-	// or a newer format this build does not know, is refused untouched — nothing here
-	// can overwrite what it does not recognize.
+	// build writes, `providers` must be an object (not absent), and unknown top-level keys
+	// mean the document is not ours. An unrelated JSON document, or a newer format this
+	// build does not know, is refused untouched — nothing here can overwrite what it does
+	// not recognize.
 	if (raw.version !== 1) return undefined;
-	if (raw.providers !== undefined && !isRecord(raw.providers)) return undefined;
+	for (const key of Object.keys(raw)) {
+		if (key !== "version" && key !== "providers") return undefined;
+	}
+	if (!isRecord(raw.providers)) return undefined;
 	const state = emptyState();
-	for (const [providerId, rawProvider] of Object.entries((raw.providers as Record<string, unknown>) ?? {})) {
+	for (const [providerId, rawProvider] of Object.entries(raw.providers)) {
 		if (!isRecord(rawProvider)) continue;
 		const provider: ProviderState = {};
 		if (typeof rawProvider.active === "string" && rawProvider.active.length > 0) provider.active = rawProvider.active;
 		if (isRecord(rawProvider.exhausted)) {
-			const exhausted: Record<string, ExhaustedRecord> = {};
+			const exhausted: Record<string, ExhaustedRecord> = Object.create(null) as Record<string, ExhaustedRecord>;
 			for (const [name, value] of Object.entries(rawProvider.exhausted)) {
 				const record = sanitizeRecord(value);
 				if (record) exhausted[name] = record;
@@ -342,7 +346,8 @@ export function markExhausted(
 		file,
 		(state) => {
 			const provider = state.providers[providerId] ?? {};
-			const exhausted = provider.exhausted ?? {};
+			const exhausted =
+				provider.exhausted ?? (Object.create(null) as Record<string, ExhaustedRecord>);
 			if (sameRecord(exhausted[entryName], stored)) return { changed: false, result: { ok: true } };
 			exhausted[entryName] = stored;
 			provider.exhausted = exhausted;

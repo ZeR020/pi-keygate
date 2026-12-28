@@ -3071,7 +3071,17 @@ if (configImportError === undefined) {
 		store.save(rec({ entry: "rl", snapshot: undefined, error: "HTTP 429 rate limited (retry in 30s)", retryAfterUntil: NOW + 30_000 }));
 		const limited = store.load("tokenharbor", "rl", ORIGIN, IDENTITY, NOW);
 		check("cache: a rate-limit record keeps its error and the pause", limited?.retryAfterUntil === NOW + 30_000 && /429/.test(limited.error ?? "") && limited.snapshot === undefined);
-		check("origin: userinfo, path and query are dropped, the host is lowercased", endpointOrigin("https://u:p@Tokenharbor.example:8443/api/x?key=SECRET") === "https://tokenharbor.example:8443");
+		const opaqueOrigin = endpointOrigin("https://u:p@Tokenharbor.example:8443/api/x?key=SECRET");
+		check(
+			"origin: userinfo, path and query are dropped; the host is an opaque fingerprint (no host/credential leak)",
+			opaqueOrigin !== undefined &&
+				opaqueOrigin.startsWith("https://") &&
+				!/tokenharbor|secret/i.test(opaqueOrigin) &&
+				endpointOrigin("https://TOKENHARBOR.example:8443/other?x=1") === opaqueOrigin &&
+				endpointOrigin("https://tokenharbor.example:8444/") !== opaqueOrigin &&
+				endpointOrigin("https://other.example:8443/") !== opaqueOrigin,
+			String(opaqueOrigin),
+		);
 		check("origin: an unusable URL turns the cache off for that entry", endpointOrigin("not a url") === undefined && endpointOrigin("file:///x") === undefined && endpointOrigin("") === undefined);
 		check("error text: kept short, and dropped if it looks like it carries a URL", cleanError("socket hang up") === "socket hang up" && cleanError("GET https://x.example/?k=1 failed") === undefined && cleanError("x".repeat(500))?.length === 160 && cleanError(undefined) === undefined);
 		check("claim ttl: one attempt plus grace by default", claimTtlMs({ ...tokenharborCfg }) === 50 + 15_000);
@@ -3655,6 +3665,480 @@ if (configImportError === undefined) {
 		enforcementBucket(readOneBucket({ pct: 10, reset: NOW + HOUR }))?.id === "weekly" &&
 			enforcementBucket({ buckets: secondaryOnly.buckets, source: "headers", fetchedAt: NOW })?.id === "daily",
 	);
+}
+
+// ---------------------------------------------------------------------------
+// Storage review regressions (fix/storage)
+// ---------------------------------------------------------------------------
+{
+	// H3: a probe retired during retry sleep must not send a second request.
+	const retryCfg = {
+		...tokenharborCfg,
+		endpoint: {
+			...tokenharborCfg.endpoint,
+			onerror: { maxRetries: 2, retryUsing: ["wait:80"], maxWaitMs: 300 },
+		},
+	};
+	const retryCalls = [];
+	const retry429 = {
+		ok: false,
+		status: 429,
+		headers: { get: () => null },
+		json: async () => ({ error: "rate_limited" }),
+		text: async () => JSON.stringify({ error: "rate_limited" }),
+	};
+	const retryTransport = {
+		impl: (url, init) => {
+			retryCalls.push({ url, init });
+			return Promise.resolve(retry429);
+		},
+	};
+	const retryProbes = new QuotaProbes({ fetchImpl: retryTransport.impl, env: {} });
+	const retryPending = retryProbes.probe(
+		keyCtx(retryCfg, { name: "primary", value: "OpaqueRetrySecret-1111" }),
+		NOW,
+	);
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	retryProbes.clear();
+	const retryRetired = await retryPending;
+	check(
+		"H3 probe: clear() during retry sleep sends no second request and remembers nothing",
+		retryCalls.length === 1 &&
+			typeof retryRetired.error === "string" &&
+			retryProbes.lastResult("tokenharbor", "primary") === undefined,
+		JSON.stringify({ calls: retryCalls.length, error: retryRetired.error }),
+	);
+	// H3: a probe retired while a credential-bearing response is pending stops redirects.
+	{
+		let releaseFirst;
+		const firstResponse = new Promise((resolve) => {
+			releaseFirst = resolve;
+		});
+		const redirectCalls = [];
+		const redirectCfg = {
+			...tokenharborCfg,
+			endpoint: {
+				...tokenharborCfg.endpoint,
+				authFrom: "none",
+				headers: { Authorization: "Bearer OpaqueStaticRedirectSecret-2222" },
+			},
+		};
+		const redirectTransport = {
+			impl: (url, init) => {
+				redirectCalls.push({ url, init });
+				if (redirectCalls.length === 1) return firstResponse;
+				return Promise.resolve(jsonResponse(tokenharborBody));
+			},
+		};
+		const redirectProbes = new QuotaProbes({ fetchImpl: redirectTransport.impl, env: {} });
+		const redirectPending = redirectProbes.probe(
+			keyCtx(redirectCfg, { name: "primary", value: "OpaqueRedirectPoolKey-3333" }),
+			NOW,
+		);
+		redirectProbes.clear();
+		releaseFirst({
+			ok: false,
+			status: 302,
+			headers: { get: (name) => (name.toLowerCase() === "location" ? "/api/cli/free-tier" : null) },
+			json: async () => ({}),
+			text: async () => "",
+		});
+		const redirectRetired = await redirectPending;
+		check(
+			"H3 probe: clear() before a redirect hop sends nothing to the old endpoint",
+			redirectCalls.length === 1 && /retired/i.test(redirectRetired.error ?? ""),
+			JSON.stringify({ calls: redirectCalls.length, error: redirectRetired.error }),
+		);
+	}
+
+	// H4: literal secret headers with authFrom:"none" still require HTTPS and manual redirects.
+	const staticHeaderSecret = "OpaqueStaticHeaderSecret-7f2a";
+	for (const headerName of ["X-Api-Key", "Authorization", "Api-Key"]) {
+		const base = {
+			providerId: "p",
+			poolKind: "keys",
+			entry: { name: "e", value: "" },
+		};
+		const httpCfg = {
+			from: "endpoint",
+			endpoint: { url: "http://usage.example/v1", authFrom: "none", headers: { [headerName]: staticHeaderSecret } },
+			quotas: [{ id: "w", usedPct: "pct" }],
+		};
+		const httpsCfg = {
+			from: "endpoint",
+			endpoint: { url: "https://usage.example/v1", authFrom: "none", headers: { [headerName]: staticHeaderSecret } },
+			quotas: [{ id: "w", usedPct: "pct" }],
+		};
+		check(
+			`H4 probe: a static ${headerName} header triggers HTTPS and manual redirect safeguards`,
+			buildRequest({ ...base, cfg: httpCfg }, {}) === undefined &&
+				buildRequest({ ...base, cfg: httpsCfg }, {})?.credentialBearing === true &&
+				buildRequest({ ...base, cfg: httpsCfg }, {})?.init.redirect === "manual",
+			JSON.stringify({ http: buildRequest({ ...base, cfg: httpCfg }, {})?.init, https: buildRequest({ ...base, cfg: httpsCfg }, {})?.init }),
+		);
+	}
+
+	// H5: env values in POST bodies and arbitrary credential fields are redacted from errors.
+	{
+		const bodySecret = "OpaqueBodySecret-9f3a";
+		const bodyCfg = {
+			from: "endpoint",
+			endpoint: {
+				url: "https://usage.example/v1",
+				method: "POST",
+				authFrom: "none",
+				body: { token: "{{env.KG_BODY_SECRET}}" },
+				timeoutMs: 50,
+			},
+			quotas: [{ id: "w", usedPct: "pct" }],
+		};
+		const bodyTransport = fakeFetch(() => {
+			throw new Error(`POST failed token=${bodySecret} at https://usage.example/secret-path?k=value`);
+		});
+		const bodyProbes = new QuotaProbes({ fetchImpl: bodyTransport.impl, env: { KG_BODY_SECRET: bodySecret } });
+		const bodyResult = await bodyProbes.probe(
+			{ providerId: "p", poolKind: "keys", entry: { name: "e", value: "" }, cfg: bodyCfg },
+			NOW,
+		);
+		check(
+			"H5 probe: an env value interpolated into a POST body is redacted from errors",
+			!String(bodyResult.error).includes(bodySecret) && !String(bodyResult.error).includes("secret-path") && /redacted/i.test(bodyResult.error ?? ""),
+			bodyResult.error,
+		);
+		const extraSecret = "OpaqueCredentialField-5c2d";
+		const credCfg = {
+			from: "endpoint",
+			endpoint: {
+				url: "https://usage.example/v1",
+				authFrom: "none",
+				headers: { Authorization: "Bearer {{credential.extraSecret}}" },
+				timeoutMs: 50,
+			},
+			quotas: [{ id: "w", usedPct: "pct" }],
+		};
+		const credTransport = fakeFetch(() => {
+			throw new Error(`credential rejected: ${extraSecret}`);
+		});
+		const credProbes = new QuotaProbes({ fetchImpl: credTransport.impl, env: {} });
+		const credResult = await credProbes.probe(
+			{
+				providerId: "p",
+				poolKind: "oauth",
+				entry: {
+					name: "e",
+					value: "",
+					credential: {
+						type: "oauth",
+						access: "OpaqueAccessToken-4444",
+						refresh: "OpaqueRefreshToken-5555",
+						expires: NOW,
+						extraSecret,
+					},
+				},
+				cfg: credCfg,
+			},
+			NOW,
+		);
+		check(
+			"H5 probe: arbitrary credential fields are redacted from errors",
+			!String(credResult.error).includes(extraSecret) &&
+				!String(credResult.error).includes("OpaqueAccessToken-4444") &&
+				!String(credResult.error).includes("OpaqueRefreshToken-5555"),
+			credResult.error,
+		);
+	}
+
+	// M3/M4/L3/L6/L8 and shared-cache ownership/identity regressions.
+	const fsmModule = await import("node:fs");
+	const fsm = fsmModule.default ?? fsmModule;
+	const osm = await import("node:os");
+	const pathm = await import("node:path");
+	const { syncBuiltinESMExports } = await import("node:module");
+	const { QuotaCacheStore, probeIdentity, endpointOrigin } = await import("../src/quota-cache.ts");
+	const hostSecret = "OpaqueHostCredential-8e1f";
+	const leakedOrigin = endpointOrigin(`https://${hostSecret}.usage.example/v1`);
+	check(
+		"H5 cache origin: a credential interpolated into the hostname is not preserved in the origin",
+		leakedOrigin !== undefined && !leakedOrigin.toLowerCase().includes(hostSecret.toLowerCase()),
+		String(leakedOrigin),
+	);
+	{
+		// M3: identity includes resolved authEnv, resolved headers/body and non-empty OAuth identity.
+		const envOne = { KG_AUTH_IDENTITY: "OpaqueAuthEnvToken-1111" };
+		const envTwo = { KG_AUTH_IDENTITY: "OpaqueAuthEnvToken-2222" };
+		const poolKey = { name: "e", value: "OpaquePoolKey-3333" };
+		const baseCfg = {
+			from: "endpoint",
+			endpoint: { url: "https://usage.example/v1", authFrom: "env", authEnv: "KG_AUTH_IDENTITY" },
+			quotas: [{ id: "w", usedPct: "pct" }],
+		};
+		const headerCfg = {
+			from: "endpoint",
+			endpoint: {
+				url: "https://usage.example/v1",
+				authFrom: "none",
+				headers: { Authorization: "Bearer {{env.KG_AUTH_IDENTITY}}" },
+			},
+			quotas: [{ id: "w", usedPct: "pct" }],
+		};
+		const bodyCfg = {
+			from: "endpoint",
+			endpoint: {
+				url: "https://usage.example/v1",
+				method: "POST",
+				authFrom: "none",
+				body: { token: "{{env.KG_AUTH_IDENTITY}}" },
+			},
+			quotas: [{ id: "w", usedPct: "pct" }],
+		};
+		const oauthA = probeIdentity(
+			baseCfg,
+			{ name: "e", value: "", credential: { type: "oauth", access: "OpaqueAccess-A", refresh: "", expires: 1 } },
+			"oauth",
+			envOne,
+		);
+		const oauthB = probeIdentity(
+			baseCfg,
+			{ name: "e", value: "", credential: { type: "oauth", access: "OpaqueAccess-B", refresh: "", expires: 1 } },
+			"oauth",
+			envOne,
+		);
+		check(
+			"M3 cache identity: resolved authEnv, project headers, body values and empty-refresh OAuth identities are distinct",
+			probeIdentity(baseCfg, poolKey, "keys", envOne).config !== probeIdentity(baseCfg, poolKey, "keys", envTwo).config &&
+				probeIdentity(headerCfg, poolKey, "keys", envOne).config !== probeIdentity(headerCfg, poolKey, "keys", envTwo).config &&
+				probeIdentity(bodyCfg, poolKey, "keys", envOne).config !== probeIdentity(bodyCfg, poolKey, "keys", envTwo).config &&
+				oauthA.credential !== oauthB.credential &&
+				!/Opaque/.test(JSON.stringify([oauthA, oauthB])),
+			JSON.stringify({ oauthA, oauthB }),
+		);
+	}
+	{
+		// M4: merge compares per-bucket observation instants.
+		const olderWide = {
+			buckets: [
+				{ id: "shared", kind: "window", unit: "percent", usedPct: 10, observedAt: NOW },
+				{ id: "extra", kind: "window", unit: "percent", usedPct: 20, observedAt: NOW },
+			],
+			primary: "shared",
+			source: "endpoint",
+			fetchedAt: NOW,
+		};
+		const newerNarrow = {
+			buckets: [{ id: "shared", kind: "window", unit: "percent", usedPct: 80, observedAt: NOW + 1000, source: "headers" }],
+			primary: "shared",
+			source: "headers",
+			fetchedAt: NOW + 1000,
+		};
+		const mergedForward = mergeSnapshots(olderWide, newerNarrow, NOW + 1000);
+		const mergedReverse = mergeSnapshots(newerNarrow, olderWide, NOW + 1000);
+		const mixedPrev = {
+			buckets: [{ id: "w", kind: "window", unit: "percent", usedPct: 90, observedAt: NOW + 2000, source: "endpoint" }],
+			source: "endpoint",
+			fetchedAt: NOW + 2000,
+		};
+		const mixedNext = {
+			buckets: [{ id: "w", kind: "window", unit: "percent", usedPct: 20, observedAt: NOW + 1000, source: "headers" }],
+			source: "headers",
+			fetchedAt: NOW + 3000,
+		};
+		check(
+			"M4 quota merge: older snapshots neither lose extra buckets nor overwrite newer individual buckets",
+			bucketById(mergedForward, "shared")?.usedPct === 80 &&
+				bucketById(mergedForward, "shared")?.source === "headers" &&
+				bucketById(mergedForward, "extra")?.usedPct === 20 &&
+				bucketById(mergedReverse, "shared")?.usedPct === 80 &&
+				bucketById(mergedReverse, "extra")?.usedPct === 20 &&
+				bucketById(mergeSnapshots(mixedPrev, mixedNext, NOW + 3000), "w")?.usedPct === 90,
+			JSON.stringify({
+				forward: mergedForward.buckets,
+				reverse: mergedReverse.buckets,
+				mixed: mergeSnapshots(mixedPrev, mixedNext, NOW + 3000).buckets,
+			}),
+		);
+	}
+	{
+		// M5: an explicit exhausted:false alone is preserved as a recovery verdict.
+		const recoveryCfg = {
+			from: "endpoint",
+			quotas: [{ id: "w", primary: true, usedPct: "pct", exhausted: "ex", resetAt: "reset" }],
+		};
+		const recovery = readSnapshotFromBody(recoveryCfg, { ex: false }, NOW + 1000);
+		const recoveryBucket = recovery?.buckets[0];
+		const spent = readSnapshotFromBody(recoveryCfg, { pct: 100, ex: true, reset: NOW + HOUR }, NOW);
+		const recovered = mergeSnapshots(spent, recovery, NOW + 1000);
+		check(
+			"M5 quota: explicit exhausted:false with no numeric metrics is preserved and clears prior spent state",
+			recoveryBucket?.exhausted === false &&
+				recoveryBucket?.usedPct === undefined &&
+				recoveryBucket?.resetAt === undefined &&
+				isBucketSpent(recoveryBucket) === false &&
+				isBucketSpent(recovered?.buckets[0]) === false &&
+				recovered?.buckets[0]?.exhausted === false,
+			JSON.stringify({ recoveryBucket, recovered: recovered?.buckets[0] }),
+		);
+	}
+	{
+		// L6: explicit footer tokens address bucket ids that contain dots when present.
+		const dottedSnap = {
+			buckets: [{ id: "a.b", kind: "window", unit: "percent", usedPct: 42 }],
+			primary: "a.b",
+			source: "endpoint",
+			fetchedAt: NOW,
+		};
+		check(
+			"L6 quota: the last dot separates bucket id from field in footer tokens",
+			formatQuotaFooter(dottedSnap, "{{a.b.usedPct}}", NOW) === "42",
+			String(formatQuotaFooter(dottedSnap, "{{a.b.usedPct}}", NOW)),
+		);
+	}
+	{
+		// L3/M1: cached numeric metrics are validated, and pruning never unlinks a replacement claim.
+		const cacheDir = fsm.mkdtempSync(pathm.join(osm.tmpdir(), "kg-storage-cache-"));
+		try {
+			const store = new QuotaCacheStore(cacheDir);
+			const identity = { credential: "c".repeat(32), config: "f".repeat(32) };
+			const malformedRecord = {
+				v: 2,
+				providerId: "p",
+				entry: "usd",
+				origin: "https://usage.example",
+				...identity,
+				attemptedAt: NOW,
+				snapshot: {
+					buckets: [{ id: "bal", kind: "balance", unit: "usd", remaining: "50.00" }],
+					primary: "bal",
+					source: "endpoint",
+					fetchedAt: NOW,
+				},
+			};
+			store.save(malformedRecord);
+			const loadedMalformed = store.load("p", "usd", "https://usage.example", identity, NOW);
+			let tableThrew = false;
+			let tableLine = "";
+			try {
+				tableLine = formatQuotaTable([{ name: "usd", active: true, snapshot: loadedMalformed?.snapshot }], NOW).join("\n");
+			} catch {
+				tableThrew = true;
+			}
+			check(
+				"L3 quota cache: non-numeric cached bucket metrics are rejected without throwing in the table",
+				loadedMalformed !== null && loadedMalformed.snapshot === undefined && !tableThrew && typeof tableLine === "string",
+				JSON.stringify({ loadedMalformed, tableLine, tableThrew }),
+			);
+			const validRecord = {
+				...malformedRecord,
+				snapshot: {
+					buckets: [{ id: "bal", kind: "balance", unit: "usd", remaining: 50 }],
+					primary: "bal",
+					source: "endpoint",
+					fetchedAt: NOW,
+				},
+			};
+			store.save(validRecord);
+			const loadedValid = store.load("p", "usd", "https://usage.example", identity, NOW);
+			check(
+				"L3 quota cache: a valid numeric balance still round-trips and renders",
+				loadedValid?.snapshot?.buckets[0]?.remaining === 50 &&
+					formatQuotaTable([{ name: "usd", active: true, snapshot: loadedValid?.snapshot }], NOW).join("\n").includes("$50.00"),
+				JSON.stringify(loadedValid?.snapshot),
+			);
+
+			const pruner = new QuotaCacheStore(cacheDir);
+			const claimPath = pruner.claimFile("p", "race");
+			const deadPid = 99_999_999;
+			const livePid = process.ppid;
+			fsm.writeFileSync(claimPath, `${deadPid}\n`, { mode: 0o600 });
+			const old = new Date(Date.now() - 10 * 60_000);
+			fsm.utimesSync(claimPath, old, old);
+			const originalStat = fsm.statSync;
+			let hooked = false;
+			fsm.statSync = (target, ...args) => {
+				if (target === claimPath && !hooked) {
+					hooked = true;
+					const stale = originalStat(target, ...args);
+					fsm.rmSync(target, { force: true });
+					fsm.writeFileSync(target, `${livePid}\n`, { mode: 0o600 });
+					return stale;
+				}
+				return originalStat(target, ...args);
+			};
+			syncBuiltinESMExports();
+			try {
+				pruner.prune(Date.now());
+			} finally {
+				fsm.statSync = originalStat;
+				syncBuiltinESMExports();
+			}
+			const owner = fsm.existsSync(claimPath) ? Number(fsm.readFileSync(claimPath, "utf-8").trim()) : undefined;
+			check(
+				"M1 cache prune: a stale deletion never unlinks a replacement claim created after the check",
+				hooked && owner === livePid,
+				JSON.stringify({ hooked, owner }),
+			);
+		} finally {
+			fsm.rmSync(cacheDir, { recursive: true, force: true });
+		}
+	}
+	{
+		// L8: response body buffering is bounded at 1 MB.
+		const hugeChunk = new Uint8Array(600_000);
+		let canceled = false;
+		let reads = 0;
+		const hugeCalls = [];
+		const hugeTransport = {
+			impl: (url, init) => {
+				hugeCalls.push({ url, init });
+				return Promise.resolve({
+					ok: true,
+					status: 200,
+					headers: { get: () => null },
+					body: {
+						getReader: () => ({
+							read: async () => {
+								reads += 1;
+								if (reads <= 2) return { done: false, value: hugeChunk };
+								return { done: true };
+							},
+							cancel: async () => {
+								canceled = true;
+							},
+						}),
+					},
+					json: async () => ({}),
+					text: async () => "x".repeat(2_000_000),
+				});
+			},
+		};
+		const hugeProbes = new QuotaProbes({ fetchImpl: hugeTransport.impl, env: {} });
+		const hugeResult = await hugeProbes.probe(
+			keyCtx({ ...tokenharborCfg, endpoint: { ...tokenharborCfg.endpoint, timeoutMs: 200 } }, { name: "primary", value: "OpaqueBodyCapKey-6666" }),
+			NOW,
+		);
+		const hugeTextTransport = fakeFetch(() => ({
+			ok: true,
+			status: 200,
+			headers: { get: () => null },
+			json: async () => ({}),
+			text: async () => "x".repeat(1024 * 1024 + 1),
+		}));
+		const hugeTextProbes = new QuotaProbes({ fetchImpl: hugeTextTransport.impl, env: {} });
+		const hugeTextResult = await hugeTextProbes.probe(
+			keyCtx({ ...tokenharborCfg, endpoint: { ...tokenharborCfg.endpoint, timeoutMs: 200 } }, { name: "primary", value: "OpaqueBodyCapKey-7777" }),
+			NOW,
+		);
+		check(
+			"L8 probe: response body buffering is bounded at 1 MB (stream and text fallback)",
+			hugeCalls.length === 1 &&
+				canceled &&
+				/1 MB|limit/i.test(hugeResult.error ?? "") &&
+				hugeResult.snapshot === undefined &&
+				hugeTextTransport.calls.length === 1 &&
+				/1 MB|limit/i.test(hugeTextResult.error ?? "") &&
+				hugeTextResult.snapshot === undefined,
+			JSON.stringify({ hugeCalls: hugeCalls.length, canceled, hugeError: hugeResult.error, textError: hugeTextResult.error }),
+		);
+	}
 }
 
 console.log(

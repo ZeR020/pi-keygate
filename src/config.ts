@@ -91,9 +91,11 @@ export function validateCredential(
 	if (typeof value.access !== "string" || value.access.length === 0) {
 		return { error: "missing or empty `access`" };
 	}
-	if (typeof value.refresh !== "string") return { error: "missing `refresh`" };
-	if (typeof value.expires !== "number" || !Number.isFinite(value.expires)) {
-		return { error: "missing numeric `expires`" };
+	if (typeof value.refresh !== "string" || value.refresh.length === 0) {
+		return { error: "missing or empty `refresh`" };
+	}
+	if (typeof value.expires !== "number" || !Number.isInteger(value.expires)) {
+		return { error: "missing integer `expires`" };
 	}
 	let clone: OAuthCredential;
 	try {
@@ -107,6 +109,7 @@ export function validateCredential(
 /** Resolve `credential` from an inline object, `$ENV` JSON, or `@file`. */
 export function parseAccountCredential(
 	raw: unknown,
+	baseDir?: string,
 ): { credential: OAuthCredential } | { error: string } {
 	if (isRecord(raw)) return validateCredential(raw);
 	if (typeof raw !== "string" || raw.length === 0) {
@@ -114,8 +117,9 @@ export function parseAccountCredential(
 	}
 
 	if (raw.startsWith("@")) {
-		const filePath = expandHome(raw.slice(1).trim());
+		let filePath = expandHome(raw.slice(1).trim());
 		if (!filePath) return { error: "empty @file path" };
+		if (!path.isAbsolute(filePath) && baseDir) filePath = path.resolve(baseDir, filePath);
 		let text: string;
 		try {
 			text = fs.readFileSync(filePath, "utf-8");
@@ -165,7 +169,9 @@ function sleepSync(ms: number): void {
 }
 
 function writeLockFile(): string {
-	return path.join(leaseDir(), "config.lock");
+	// The lock follows the config file, not the agent profile: two profiles sharing
+	// PI_KEYGATE_CONFIG must contend on the same lock.
+	return `${configPath()}.lock`;
 }
 
 function snapshotFile(file: string): FileSnapshot | undefined {
@@ -377,14 +383,19 @@ function providersOf(parsed: Record<string, unknown>): Array<Record<string, unkn
 }
 
 function findProvider(parsed: Record<string, unknown>, name: string): Record<string, unknown> | undefined {
-	return providersOf(parsed).find((provider) => isRecord(provider) && provider.name === name);
+	const wanted = name.toLowerCase();
+	return providersOf(parsed).find(
+		(provider) =>
+			isRecord(provider) &&
+			typeof provider.name === "string" &&
+			provider.name.toLowerCase() === wanted,
+	);
 }
 
 function withCreateIfMissing(opts?: { createIfMissing?: boolean }): { createIfMissing: boolean } {
 	return { createIfMissing: opts?.createIfMissing ?? true };
 }
 
-/** Merge refreshed OAuth credentials into inline-object entries in the config. */
 /** True when two stored credentials carry the same secrets and expiry (extra fields may differ). */
 function sameStoredCredential(a: unknown, b: unknown): boolean {
 	if (!isRecord(a) || !isRecord(b)) return false;
@@ -402,35 +413,6 @@ function storedIdentity(credential: unknown, identityPath?: string): { value: st
 	return detectIdentity(blob);
 }
 
-/**
- * Why an entry's on-disk credential may not be replaced by `incoming`, or undefined when it may.
- *
- * `expected` is what the caller last saw in that slot. Disk still holding it means the write
- * is the refresh it claims to be. Anything else is a different writer's work: the same account
- * (provably, by stable identity) is accepted, and so is `incoming` being provably that same
- * account when no expectation exists; everything else is refused as ambiguous or conflicting.
- */
-function credentialWriteConflict(
-	onDisk: unknown,
-	incoming: OAuthCredential,
-	expected: OAuthCredential | undefined,
-	identityPath: string | undefined,
-): string | undefined {
-	if (!isOAuthCredential(onDisk)) return "it no longer holds an OAuth login";
-	if (expected !== undefined) {
-		if (sameStoredCredential(onDisk, expected)) return undefined;
-		const disk = storedIdentity(onDisk, identityPath);
-		const known = storedIdentity(expected, identityPath);
-		if (disk && known && disk.value === known.value) return undefined;
-		if (!disk || !known) return "its credential changed on disk and cannot be proven to be the same account";
-		return "another writer replaced it with a different account";
-	}
-	const disk = storedIdentity(onDisk, identityPath);
-	const next = storedIdentity(incoming, identityPath);
-	if (disk && next && disk.value === next.value) return undefined;
-	return "the credential on disk cannot be proven to belong to the same account";
-}
-
 export interface CredentialWriteBackOptions {
 	createIfMissing?: boolean;
 	/** The credential the caller last saw in each slot, keyed like `updates`. */
@@ -444,6 +426,44 @@ export type CredentialWriteBackResult =
 	| { error: string }
 	| { conflict: true; error: string };
 
+/**
+ * Why an entry's on-disk credential may not be replaced by `incoming`, or undefined when it may.
+ *
+ * `expected` is what the caller last saw in that slot. Disk still holding it means the write
+ * is the refresh it claims to be. Anything else is a different writer's work: the same account
+ * (provably, by stable identity) is accepted only when `incoming` is not older than what is on
+ * disk (or is already identical), and so is `incoming` being provably that same account when no
+ * expectation exists; everything else is refused as ambiguous, stale or conflicting.
+ */
+function credentialWriteConflict(
+	onDisk: unknown,
+	incoming: OAuthCredential,
+	expected: OAuthCredential | undefined,
+	identityPath: string | undefined,
+): string | undefined {
+	if (!isOAuthCredential(onDisk)) return "it no longer holds an OAuth login";
+	const diskExpiry = (onDisk as OAuthCredential).expires;
+	const notOlder = (): boolean =>
+		typeof diskExpiry === "number" && typeof incoming.expires === "number" && incoming.expires >= diskExpiry;
+	if (expected !== undefined) {
+		if (sameStoredCredential(onDisk, expected)) return undefined;
+		const disk = storedIdentity(onDisk, identityPath);
+		const known = storedIdentity(expected, identityPath);
+		if (disk && known && disk.value === known.value) {
+			if (sameStoredCredential(onDisk, incoming) || notOlder()) return undefined;
+			return "a newer credential is already stored on disk";
+		}
+		if (!disk || !known) return "its credential changed on disk and cannot be proven to be the same account";
+		return "another writer replaced it with a different account";
+	}
+	const disk = storedIdentity(onDisk, identityPath);
+	const next = storedIdentity(incoming, identityPath);
+	if (disk && next && disk.value === next.value) {
+		if (sameStoredCredential(onDisk, incoming) || notOlder()) return undefined;
+		return "a newer credential is already stored on disk";
+	}
+	return "the credential on disk cannot be proven to belong to the same account";
+}
 /**
  * Merge refreshed OAuth credentials into inline-object entries in the config.
  *
@@ -460,8 +480,12 @@ export function writeBackCredentials(
 	let updated = 0;
 	let conflict: string | undefined;
 	const result = updateConfigFile((parsed) => {
+		const seenProviders = new Set<string>();
 		for (const provider of providersOf(parsed)) {
 			if (!isRecord(provider) || typeof provider.name !== "string") continue;
+			const providerKey = provider.name.toLowerCase();
+			if (seenProviders.has(providerKey)) continue;
+			seenProviders.add(providerKey);
 			const accounts = provider.accounts;
 			if (!Array.isArray(accounts)) continue;
 			for (const account of accounts) {
@@ -753,7 +777,7 @@ export function writeBackPoolEntry(
 			if (list.some((item) => isRecord(item) && item.name === entry.name)) return false;
 			if (keys) {
 				if (typeof entry.value !== "string") return false;
-				list.push({ name: entry.name, value: entry.value });
+				list.push({ name: entry.name, value: escapeEnvLiteral(entry.value) });
 			} else {
 				if (!entry.credential) return false;
 				list.push({ name: entry.name, credential: entry.credential });
@@ -776,8 +800,9 @@ export function writeBackPoolEntry(
 					failure = externalReferenceError(providerName, entry.name, "value", reference);
 					return false;
 				}
-				if (item.value === entry.value) return false;
-				item.value = entry.value;
+				const storedValue = escapeEnvLiteral(entry.value);
+				if (item.value === storedValue) return false;
+				item.value = storedValue;
 			} else {
 				if (!entry.credential) return false;
 				const reference = externalPoolReference(item.credential);
@@ -821,6 +846,11 @@ export function writeBackPoolEntry(
 	return { updated };
 }
 
+/** Escape literal `$` so loading never reads a stored/imported key as an environment reference. */
+function escapeEnvLiteral(value: string): string {
+	return value.replace(/\$/g, () => "$$");
+}
+
 export type BulkKeyCollision = { name: string; reason: "name" | "value" };
 
 /** Append bulk keys to a provider's keys pool, creating the pool/config on demand. */
@@ -855,9 +885,10 @@ export function writeBackBulkKeys(
 					.filter(isRecord)
 					.map((item) => (typeof item.name === "string" ? item.name.toLowerCase() : "")),
 			);
-			const values = new Set(
-				list.filter(isRecord).map((item) => (typeof item.value === "string" ? item.value : "")),
-			);
+			const values = new Set<string>();
+			for (const item of list.filter(isRecord)) {
+				if (typeof item.value === "string") values.add(expandEnvTracked(item.value).value);
+			}
 			for (const key of keys) {
 				if (typeof key?.name !== "string" || typeof key?.value !== "string") continue;
 				if (names.has(key.name.toLowerCase())) {
@@ -868,7 +899,7 @@ export function writeBackBulkKeys(
 					skipped.push({ name: key.name, reason: "value" });
 					continue;
 				}
-				list.push({ name: key.name, value: key.value });
+				list.push({ name: key.name, value: escapeEnvLiteral(key.value) });
 				names.add(key.name.toLowerCase());
 				values.add(key.value);
 				added += 1;
@@ -930,7 +961,7 @@ export function loadConfig(): KeyGateConfig {
 	if (!isRecord(value)) {
 		return { ...defaultConfig(), warnings: [`${file} is not a JSON object`] };
 	}
-	return normalize(value);
+	return normalize(value, path.dirname(path.resolve(file)));
 }
 
 export const STRATEGIES: ReadonlySet<string> = new Set([
@@ -967,7 +998,7 @@ export function normalizeStrategy(
 		return raw as RotationStrategy;
 	}
 	warnings.push(
-		`"${poolName}": ${JSON.stringify(raw)} is not one of "failover", "round-robin", "stalest-first", "random", "quota-first" — using "failover".`,
+		`"${poolName}": strategy is not one of "failover", "round-robin", "stalest-first", "random", "quota-first" — using "failover".`,
 	);
 	return "failover";
 }
@@ -1273,7 +1304,7 @@ function normalizeQuotaOnError(
 					continue;
 				}
 				warnings.push(
-					`"${poolName}": "${where}.retryUsing[${index}]" is ${JSON.stringify(token)}, which is not "direct", "wait" or "wait:<duration>" (for example "wait:30s") — ignored.`,
+					`"${poolName}": "${where}.retryUsing[${index}]" is not "direct", "wait" or "wait:<duration>" (for example "wait:30s") — ignored.`,
 				);
 			}
 			if (steps.length === 0) {
@@ -1462,7 +1493,7 @@ export function normalizeQuota(
 			continue;
 		}
 		warnings.push(
-			`"${poolName}": "quota.from" contains ${JSON.stringify(entry)}, which is not "headers" or "endpoint" — ignored.`,
+			`"${poolName}": "quota.from" contains an invalid entry (expected "headers" or "endpoint") — ignored.`,
 		);
 	}
 	if (sources.length === 0) {
@@ -1522,6 +1553,12 @@ export function normalizeQuota(
 		const id = typeof element.id === "string" ? element.id.trim() : "";
 		if (id === "") {
 			warnings.push(`"${poolName}": "${where}" needs a non-empty "id" — dropped.`);
+			continue;
+		}
+		if (id.includes(".")) {
+			warnings.push(
+				`"${poolName}": "${where}" id "${id}" contains a dot, which footer tokens read as a field separator — dropped.`,
+			);
 			continue;
 		}
 
@@ -1778,7 +1815,7 @@ export function resolveStoredLoginFirst(
 	return pool.useStoredLoginFirst ?? config.useStoredLoginFirst ?? true;
 }
 
-function normalize(input: unknown): KeyGateConfig {
+function normalize(input: unknown, configDir?: string): KeyGateConfig {
 	const source = isRecord(input) ? input : {};
 	const warnings: string[] = [];
 	const providers: ProviderConfig[] = [];
@@ -1823,6 +1860,7 @@ function normalize(input: unknown): KeyGateConfig {
 						`"${raw.name}": "rotateOnQuota" is ignored because "triggers.quota" decides — remove the legacy property.`,
 					);
 				}
+			} else {
 				warnings.push(`"${raw.name}": "rotateOnQuota" must be true or false — ignored.`);
 			}
 		}
@@ -1837,7 +1875,7 @@ function normalize(input: unknown): KeyGateConfig {
 			const keys = (raw.keys as unknown[])
 				.map((entry): ApiKey | undefined => {
 					if (!isRecord(entry)) return undefined;
-					if (typeof entry.name !== "string" || typeof entry.value !== "string") return undefined;
+					if (typeof entry.name !== "string" || !entry.name || typeof entry.value !== "string") return undefined;
 					const expanded = expandEnvTracked(entry.value);
 					if (!expanded.value || expanded.unresolved) return undefined;
 					return { name: entry.name, value: expanded.value };
@@ -1882,7 +1920,7 @@ function normalize(input: unknown): KeyGateConfig {
 					warnings.push(`"${raw.name}": an account is missing "name" — skipped.`);
 					continue;
 				}
-				const parsed = parseAccountCredential(entry.credential);
+				const parsed = parseAccountCredential(entry.credential, configDir);
 				if ("error" in parsed) {
 					warnings.push(`"${raw.name}" account "${entry.name}": ${parsed.error} — skipped.`);
 					continue;
@@ -1955,7 +1993,7 @@ function normalize(input: unknown): KeyGateConfig {
 			notifications = source.notifications;
 		} else {
 			warnings.push(
-				`"notifications": ${JSON.stringify(source.notifications)} is not one of "all", "quiet", "silent" — using "all".`,
+				`"notifications" is not one of "all", "quiet", "silent" — using "all".`,
 			);
 		}
 	}
@@ -2015,8 +2053,23 @@ export function parseBulkKeys(
 
 	const takenNames = new Set(existing.map((entry) => entry.name.toLowerCase()));
 	const seenValues = new Set(existing.map((entry) => entry.value));
-	const allNames = existing.map((entry) => entry.name);
+	const nextSuffix = new Map<string, number>();
 	let autoCounter = 1;
+
+	/** Allocate a unique name in amortized O(1) without rebuilding the full name set per entry. */
+	const allocateName = (base: string): string => {
+		const wanted = base.trim() || "entry";
+		const wantedKey = wanted.toLowerCase();
+		if (!takenNames.has(wantedKey)) {
+			takenNames.add(wantedKey);
+			return wanted;
+		}
+		let suffix = nextSuffix.get(wantedKey) ?? 2;
+		while (takenNames.has(`${wantedKey}-${suffix}`)) suffix += 1;
+		nextSuffix.set(wantedKey, suffix + 1);
+		takenNames.add(`${wantedKey}-${suffix}`);
+		return `${wanted}-${suffix}`;
+	};
 
 	for (const rawLine of String(rawText).split(/\r?\n|\r/)) {
 		const line = rawLine.trim();
@@ -2052,15 +2105,13 @@ export function parseBulkKeys(
 
 		let name: string;
 		if (label) {
-			const unique = uniquePoolEntryName(label, allNames);
-			name = unique.name;
+			name = allocateName(label);
 		} else {
 			while (takenNames.has(`key-${autoCounter}`)) autoCounter += 1;
 			name = `key-${autoCounter}`;
 			autoCounter += 1;
+			takenNames.add(name.toLowerCase());
 		}
-		allNames.push(name);
-		takenNames.add(name.toLowerCase());
 		added.push({ name, value: keyText });
 	}
 

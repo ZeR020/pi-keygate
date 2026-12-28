@@ -26,6 +26,13 @@ import type {
 	QuotaSnapshot,
 } from "./types.ts";
 
+export type ReadableBody = {
+	getReader(): {
+		read(): Promise<{ done: boolean; value?: Uint8Array }>;
+		cancel?: () => Promise<unknown>;
+	};
+};
+
 /** Minimal fetch shape, so tests can inject a fake without a server. */
 export type FetchLike = (
 	url: string,
@@ -42,6 +49,8 @@ export type FetchLike = (
 	status: number;
 	/** Absent on a transport that does not expose headers (tests); real fetch has them. */
 	headers?: { get(name: string): string | null };
+	/** Present on real fetch responses; tests may omit it and only implement text(). */
+	body?: ReadableBody | null;
 	json(): Promise<unknown>;
 	text(): Promise<string>;
 }>;
@@ -99,6 +108,15 @@ export interface ProbeRequest {
 
 /** Tokens that put a credential into a request wherever they are interpolated. */
 const SECRET_TOKEN = /\{\{\s*(?:key\s*\}\}|credential\.|env\.)/;
+/** Header names that conventionally carry a credential, even with authFrom: "none". */
+const SENSITIVE_HEADER_NAME =
+	/(?:^|[-_])(?:authorization|proxy[-_]?authorization|auth(?:orization)?|authentication|api[-_]?key|x[-_]key|access[-_]?token|refresh[-_]?token|id[-_]?token|token|secret|password|credential|cookie)(?:$|[-_])/i;
+
+function headerCarriesSecret(name: string, value: unknown): boolean {
+	if (typeof value !== "string" || value.trim().length === 0) return false;
+	if (SENSITIVE_HEADER_NAME.test(name)) return true;
+	return /^(?:bearer|basic|token)\s+\S+/i.test(value.trim());
+}
 
 /** Whether `url` may carry a credential: https, or plain http to loopback only. */
 function credentialSafe(url: URL): boolean {
@@ -168,9 +186,10 @@ export function planRequest(
 	const credentialBearing =
 		credential !== undefined ||
 		mentionsSecret(endpoint.url) ||
-		Object.values(endpoint.headers ?? {}).some((value) => mentionsSecret(value)) ||
+		Object.entries(endpoint.headers ?? {}).some(
+			([name, value]) => mentionsSecret(value) || headerCarriesSecret(name, value),
+		) ||
 		(method === "POST" && mentionsSecret(endpoint.body));
-
 	let target: URL;
 	try {
 		target = new URL(url);
@@ -215,6 +234,47 @@ export function interpolateDeep(value: unknown, ctx: QuotaInterpolation): unknow
 
 /** Grace after abort for transports that ignore their signal. */
 const TIMEOUT_GRACE_MS = 250;
+
+/** Cap on buffered response bodies so a hostile or broken endpoint cannot exhaust memory. */
+const MAX_RESPONSE_BYTES = 1024 * 1024;
+
+class ResponseTooLargeError extends Error {
+	constructor() {
+		super("quota response exceeded 1 MB limit");
+		this.name = "ResponseTooLargeError";
+	}
+}
+
+async function readTextBounded(
+	response: { body?: ReadableBody | null; text(): Promise<string> },
+	guard: Promise<never>,
+): Promise<string> {
+	const stream = response.body;
+	if (stream && typeof stream.getReader === "function") {
+		const reader = stream.getReader();
+		const chunks: Uint8Array[] = [];
+		let total = 0;
+		for (;;) {
+			const { done, value } = await Promise.race([reader.read(), guard]);
+			if (done) break;
+			if (!value) continue;
+			total += value.byteLength;
+			if (total > MAX_RESPONSE_BYTES) {
+				try {
+					await reader.cancel?.();
+				} catch {
+					// Cancellation is best effort; the error below is the verdict.
+				}
+				throw new ResponseTooLargeError();
+			}
+			chunks.push(value);
+		}
+		return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString("utf-8");
+	}
+	const text = await Promise.race([response.text(), guard]);
+	if (Buffer.byteLength(text, "utf-8") > MAX_RESPONSE_BYTES) throw new ResponseTooLargeError();
+	return text;
+}
 
 /** How many credential-bearing hops one attempt may follow before it stops. */
 const MAX_REDIRECTS = 3;
@@ -345,6 +405,9 @@ export class QuotaProbes {
 
 /** One probe: first attempt, then retries allowed by the pool's onerror policy. */
 	async #run(ctx: ProbeContext, now: number, generation: number): Promise<QuotaProbeResult> {
+		if (generation !== this.#generation) {
+			return { error: "quota probe retired after configuration changed", at: now };
+		}
 		const endpoint = ctx.cfg.endpoint;
 		if (endpoint && (endpoint.method ?? "GET") === "GET" && endpoint.body !== undefined) {
 			// Flattened into the result instead of dropped: silently ignoring the body
@@ -357,9 +420,9 @@ export class QuotaProbes {
 		];
 		let plan: ReturnType<typeof planRequest>;
 		try {
-			// Env values interpolated into endpoint headers are credentials too (authFrom: "none"
+			// Env values interpolated anywhere in the request are credentials too (authFrom: "none"
 			// probes still send them), so they are resolved with the request and redacted with it.
-			requestSecrets.push(...headerEnvSecrets(endpoint?.headers, this.#env));
+			requestSecrets.push(...requestEnvSecrets(endpoint, this.#env));
 			plan = planRequest(ctx, this.#env);
 		} catch (error) {
 			return { error: errorText(error, ctx, requestSecrets), at: now };
@@ -389,8 +452,12 @@ export class QuotaProbes {
 				if (ms === undefined) break;
 				waited += ms;
 				if (ms > 0) await sleep(ms);
+				if (generation !== this.#generation) return { error: outcome.error, at: now };
 			}
 			retries += 1;
+			// Re-check after any sleep and immediately before dispatch: a retired probe must
+			// never send credentials to the endpoint its replacement replaced.
+			if (generation !== this.#generation) return { error: outcome.error, at: now };
 			outcome = await this.#attempt(ctx, request, now, requestSecrets, generation);
 		}
 		return isRetryable(outcome) ? { error: outcome.error, at: now } : outcome;
@@ -416,6 +483,7 @@ export class QuotaProbes {
 			const guard = new Promise<never>((_resolve, reject) => {
 				guardTimer = setTimeout(() => reject(new Error("timed out")), timeoutMs + TIMEOUT_GRACE_MS);
 			});
+			if (generation !== this.#generation) return { error: "quota probe retired after configuration changed", at: now };
 			let current = request;
 			let response = await Promise.race([
 				this.#fetch(current.url, { ...current.init, signal: controller.signal }),
@@ -461,6 +529,7 @@ export class QuotaProbes {
 						redirect: "manual",
 					},
 				};
+				if (generation !== this.#generation) return { error: "quota probe retired after configuration changed", at: now };
 				response = await Promise.race([
 					this.#fetch(current.url, { ...current.init, signal: controller.signal }),
 					guard,
@@ -471,7 +540,7 @@ export class QuotaProbes {
 				// costs the delay, never the classification.
 				let text: string | undefined;
 				try {
-					text = await Promise.race([response.text(), guard]);
+					text = await readTextBounded(response, guard);
 				} catch {
 					text = undefined;
 				}
@@ -491,7 +560,14 @@ export class QuotaProbes {
 			if (!response.ok) {
 				return { error: `HTTP ${response.status}`, at: now };
 			}
-			bodyText = await Promise.race([response.text(), guard]);
+			try {
+				bodyText = await readTextBounded(response, guard);
+			} catch (error) {
+				if (error instanceof ResponseTooLargeError) {
+					return { error: "quota response exceeded 1 MB limit", at: now };
+				}
+				throw error;
+			}
 		} catch (error) {
 			// An abort here is ours by construction (nothing else holds the controller),
 			// so a transport's own abort wording is normalized to the same phrase.
@@ -551,19 +627,55 @@ function isRetryable(outcome: QuotaProbeResult | Retryable): outcome is Retryabl
 	return "retry" in outcome;
 }
 
-/** Env values an endpoint's header templates interpolate; credentials the error text must not echo. */
-function headerEnvSecrets(
-	headers: Record<string, string> | undefined,
+/** Env values interpolated anywhere in a request template; credentials the error text must not echo. */
+function requestEnvSecrets(
+	endpoint: QuotaConfig["endpoint"] | undefined,
 	env: Record<string, string | undefined>,
 ): string[] {
 	const secrets: string[] = [];
-	for (const template of Object.values(headers ?? {})) {
-		if (typeof template !== "string") continue;
-		for (const match of template.matchAll(/\{\{\s*env\.([A-Za-z0-9_.-]+)\s*\}\}/g)) {
-			const value = env[match[1] ?? ""];
-			if (typeof value === "string" && value) secrets.push(value);
+	const collect = (value: unknown): void => {
+		if (typeof value === "string") {
+			for (const match of value.matchAll(/\{\{\s*env\.([A-Za-z0-9_.-]+)\s*\}\}/g)) {
+				const resolved = env[match[1] ?? ""];
+				if (typeof resolved === "string" && resolved) secrets.push(resolved);
+			}
+			return;
 		}
-	}
+		if (Array.isArray(value)) {
+			for (const element of value) collect(element);
+			return;
+		}
+		if (value !== null && typeof value === "object") {
+			for (const inner of Object.values(value as Record<string, unknown>)) collect(inner);
+		}
+	};
+	collect(endpoint?.url);
+	collect(endpoint?.headers);
+	collect(endpoint?.body);
+	return secrets;
+}
+
+/** Every string leaf in a credential is treated as secret, including arbitrary provider fields. */
+function credentialSecrets(credential: unknown): string[] {
+	const secrets: string[] = [];
+	const visit = (value: unknown, depth: number, key?: string): void => {
+		if (depth > 6 || value === null || value === undefined) return;
+		if (typeof value === "string") {
+			if (value) secrets.push(value);
+			return;
+		}
+		if (Array.isArray(value)) {
+			for (const element of value) visit(element, depth + 1);
+			return;
+		}
+		if (typeof value === "object") {
+			for (const [innerKey, inner] of Object.entries(value as Record<string, unknown>)) {
+				if (depth === 0 && innerKey === "type") continue;
+				visit(inner, depth + 1, innerKey);
+			}
+		}
+	};
+	visit(credential, 0);
 	return secrets;
 }
 
@@ -571,10 +683,7 @@ function errorText(error: unknown, ctx: ProbeContext | undefined, requestSecrets
 	const secrets: string[] = [];
 	if (ctx) {
 		if (ctx.entry.value) secrets.push(ctx.entry.value);
-		const access = ctx.entry.credential?.access;
-		if (typeof access === "string" && access) secrets.push(access);
-		const refresh = ctx.entry.credential?.refresh;
-		if (typeof refresh === "string" && refresh) secrets.push(refresh);
+		for (const secret of credentialSecrets(ctx.entry.credential)) secrets.push(secret);
 	}
 	for (const secret of requestSecrets) {
 		if (typeof secret === "string" && secret) secrets.push(secret);

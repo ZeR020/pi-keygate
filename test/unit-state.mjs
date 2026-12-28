@@ -634,6 +634,73 @@ try {
 			JSON.stringify({ cleared, state: loadState(file).state }),
 		);
 	}
+	// ------------------------------------------------------------------------
+	// M6/M7 storage review regressions: __proto__ safety and strict v1 validation
+	// ------------------------------------------------------------------------
+	{
+		const protoFile = join(baseDir, "proto-state.json");
+		const protoRecord = { at: 10, reason: "402 credits depleted", status: 402, pool: "keys" };
+		const saveProto = saveActive("__proto__", "active-entry", protoFile);
+		const markProto = markExhausted("__proto__", "__proto__", protoRecord, protoFile);
+		const protoLoaded = loadState(protoFile).state;
+		const protoProvider = protoLoaded.providers["__proto__"];
+		check(
+			"M6 state: __proto__ provider and entry names stay own properties without polluting Object.prototype",
+			saveProto.ok === true &&
+				markProto.ok === true &&
+				Object.hasOwn(protoLoaded.providers, "__proto__") &&
+				protoProvider?.active === "active-entry" &&
+				Object.hasOwn(protoProvider?.exhausted ?? {}, "__proto__") &&
+				protoProvider?.exhausted?.["__proto__"]?.reason === "402 credits depleted" &&
+				!Object.hasOwn(Object.prototype, "active") &&
+				Object.getPrototypeOf(protoLoaded.providers) === null,
+			JSON.stringify({ saveProto, markProto, protoLoaded, polluted: Object.hasOwn(Object.prototype, "active") }),
+		);
+		const clearProto = clearExhausted("__proto__", "__proto__", protoFile);
+		const clearedProtoState = loadState(protoFile).state;
+		check(
+			"M6 state: clearing a __proto__ exhaustion record clears only that own entry",
+			clearProto.ok === true &&
+				clearProto.cleared === 1 &&
+				clearedProtoState.providers["__proto__"]?.exhausted === undefined &&
+				clearedProtoState.providers["__proto__"]?.active === "active-entry",
+			JSON.stringify({ clearProto, clearedProtoState }),
+		);
+		const protoJsonFile = join(baseDir, "proto-json-state.json");
+		const protoJson =
+			'{"version":1,"providers":{"__proto__":{"active":"x","exhausted":{"__proto__":{"at":1,"reason":"r"}}}}}\n';
+		writeFileSync(protoJsonFile, protoJson, { mode: 0o600 });
+		const protoJsonLoaded = loadState(protoJsonFile);
+		check(
+			"M6 state: a loaded state file with __proto__ keys is parsed into own properties safely",
+			protoJsonLoaded.corrupt === false &&
+				Object.hasOwn(protoJsonLoaded.state.providers, "__proto__") &&
+				Object.hasOwn(protoJsonLoaded.state.providers["__proto__"]?.exhausted ?? {}, "__proto__") &&
+				!Object.hasOwn(Object.prototype, "active"),
+			JSON.stringify(protoJsonLoaded),
+		);
+
+		const strictCases = [
+			["an unrelated version-1 object", JSON.stringify({ version: 1, unrelated: "keep me" }) + "\n"],
+			["a version-1 object without providers", JSON.stringify({ version: 1 }) + "\n"],
+			["a version-1 object with non-object providers", JSON.stringify({ version: 1, providers: null }) + "\n"],
+		];
+		for (const [label, content] of strictCases) {
+			const strictFile = join(baseDir, `strict-${label.replace(/\s+/g, "-")}.json`);
+			writeFileSync(strictFile, content, { mode: 0o600 });
+			const loadedStrict = loadState(strictFile);
+			const savedStrict = saveActive("fireworks", "key-1", strictFile);
+			check(
+				`M7 state: ${label} is rejected and left byte-for-byte untouched`,
+				loadedStrict.corrupt === true &&
+					deepEqual(loadedStrict.state, emptyState()) &&
+					savedStrict.ok === false &&
+					typeof savedStrict.error === "string" &&
+					readFileSync(strictFile, "utf-8") === content,
+				JSON.stringify({ loadedStrict, savedStrict }),
+			);
+		}
+	}
 } finally {
 	restoreEnv();
 	rmSync(baseDir, { recursive: true, force: true });
