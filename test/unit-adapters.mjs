@@ -38,6 +38,7 @@ is("registry: lookup is case-insensitive", getProviderAdapter("NEURALWATT"), { i
 is("registry: lookup covers fireworks", getProviderAdapter("FireWorks"), { id: "fireworks" });
 is("registry: lookup covers openai-codex", getProviderAdapter("OpenAI-Codex"), { id: "openai-codex" });
 is("registry: lookup covers openai", getProviderAdapter("OpenAI"), { id: "openai" });
+is("registry: lookup covers deepseek", getProviderAdapter("DeepSeek"), { id: "deepseek" });
 check("registry: unknown provider has no adapter", getProviderAdapter("gemini") === undefined);
 check("registry: empty provider has no adapter", getProviderAdapter("") === undefined);
 check("policy: river allows keys over stored pseudo-OAuth", shouldAllowKeysOverStoredOAuth("river", false) === true);
@@ -62,8 +63,8 @@ is("river: 429 is rate-limited", classify("river", "keys", "429 Too Many Request
 	status: 429,
 	persistentExhaust: false,
 });
-is("river: 503 is rate-limited", classify("river", "keys", "503 Service Unavailable"), {
-	action: "rate-limited",
+is("river: 503 is provider-wide overloaded", classify("river", "keys", "503 Service Unavailable"), {
+	action: "overloaded",
 	status: 503,
 	persistentExhaust: false,
 });
@@ -748,5 +749,265 @@ is(
 	});
 }
 
+// --- v0.2.2 adapter hardening: overload, status parsing, OAuth refresh failures
+{
+	for (const message of ["overloaded_error", "server_overloaded", "server_is_overloaded"]) {
+		is(`generic: underscored overload code is provider-wide overload: ${message}`, classify("gemini", "keys", message), {
+			action: "overloaded",
+			persistentExhaust: false,
+		});
+	}
+	is("generic: 503 server_is_overloaded is overloaded", classify("gemini", "keys", "503 server_is_overloaded"), {
+		action: "overloaded",
+		status: 503,
+		persistentExhaust: false,
+	});
+	for (const status of [405, 410, 415, 424, 520]) {
+		is(`generic: HTTP ${status} parses its status`, classify("gemini", "keys", `${status} Client Error`), {
+			action: "ignore",
+			status,
+			persistentExhaust: false,
+		});
+	}
+}
+
+{
+	for (const message of [
+		"OAuth refresh failed for openai: fetch failed",
+		"OAuth refresh failed for openai: network error",
+		"OAuth refresh failed for openai: ETIMEDOUT",
+		"OAuth refresh failed for openai: request timed out",
+		"OAuth refresh failed for openai: OpenAI OAuth token request failed (500): internal error",
+		"OAuth refresh failed for openai: OpenAI OAuth token request failed (502): bad gateway",
+		"OAuth refresh failed for openai: OpenAI OAuth token request failed (503): service unavailable",
+		"OAuth refresh failed for openai: OpenAI OAuth token request failed (504): gateway timeout",
+		"OpenAI Codex token refresh error: ECONNREFUSED",
+		"OpenAI Codex token refresh error: service unavailable",
+	]) {
+		is(`oauth: transient refresh failure is ignored: ${message}`, classify("openai", "oauth", message), {
+			action: "ignore",
+			persistentExhaust: false,
+		});
+	}
+	for (const code of [
+		"invalid_grant",
+		"invalid_refresh_token",
+		"token_expired",
+		"refresh_token_expired",
+		"refresh_token_invalidated",
+		"refresh_token_reused",
+		"invalid_client",
+	]) {
+		is(`oauth: terminal refresh code stays refresh-failed: ${code}`, classify("openai", "oauth", `OAuth refresh failed for openai: ${code}`), {
+			action: "refresh-failed",
+			persistentExhaust: false,
+		});
+	}
+	is("oauth: bare token_expired stays refresh-failed", classify("openai", "oauth", "token_expired"), {
+		action: "refresh-failed",
+		persistentExhaust: false,
+	});
+	is("oauth: terminal 403 refresh rejection stays refresh-failed", classify("openai", "oauth", "OpenAI OAuth token request failed (403): forbidden"), {
+		action: "refresh-failed",
+		persistentExhaust: false,
+	});
+	is(
+		"oauth: wrapped terminal 401 refresh rejection stays refresh-failed",
+		classify("openai", "oauth", "OAuth refresh failed for openai: OpenAI OAuth token request failed (401): invalid_grant"),
+		{ action: "refresh-failed", persistentExhaust: false },
+	);
+}
+
+// --- v0.2.2 OpenAI / OpenAI Codex 429 billing codes and non-rotatable 403 policies
+{
+	const billingCodes = [
+		"credit_balance_exhausted",
+		"billing_not_active",
+		"api_key_spend_limit_exceeded",
+		"project_spend_limit_exceeded",
+		"organization_spend_limit_exceeded",
+		"organization_usage_limit_exceeded",
+		"billing_hard_limit_reached",
+		"insufficient_quota",
+	];
+	for (const code of billingCodes) {
+		is(`openai: 429 ${code} is persistent quota on keys`, classify("openai", "keys", `429 ${code}`), {
+			action: "quota",
+			status: 429,
+			persistentExhaust: true,
+		});
+		is(`openai-codex: 429 ${code} is quota`, classify("openai-codex", "oauth", `429 ${code}`), {
+			action: "quota",
+			status: 429,
+			persistentExhaust: false,
+		});
+	}
+	is("openai: 429 exceeded your current quota is quota", classify("openai", "keys", "429 You exceeded your current quota, please check your plan and billing details"), {
+		action: "quota",
+		status: 429,
+		persistentExhaust: true,
+	});
+	is("openai-codex: 429 exceeded your current quota is quota", classify("openai-codex", "oauth", "429 exceeded your current quota"), {
+		action: "quota",
+		status: 429,
+		persistentExhaust: false,
+	});
+	is(
+		"openai: 429 JSON spend-limit code is quota",
+		classify("openai", "keys", 'OpenAI API error (429): {"message":"limit","type":"insufficient_quota","param":null,"code":"api_key_spend_limit_exceeded"}'),
+		{ action: "quota", status: 429, persistentExhaust: true },
+	);
+}
+
+{
+	const policy403 = [
+		"subscription_sharing_user_not_eligible",
+		"subscription_sharing_route_not_supported",
+		"chatpass_v2_scope_not_authorized",
+		"chatpass_v2_invalid_authorization_context",
+		"unsupported_country_region_territory",
+		"Country/region not supported",
+		"Country, region, or territory not supported",
+	];
+	for (const code of policy403) {
+		for (const provider of ["openai", "openai-codex"]) {
+			is(`${provider}: 403 ${code} is ignored`, classify(provider, provider === "openai" ? "keys" : "oauth", `403 ${code}`), {
+				action: "ignore",
+				status: 403,
+				persistentExhaust: false,
+			});
+		}
+	}
+	is("openai-codex: statusless subscription_sharing_user_not_eligible is ignored", classify("openai-codex", "oauth", "subscription_sharing_user_not_eligible"), {
+		action: "ignore",
+		persistentExhaust: false,
+	});
+	is("openai-codex: ordinary 403 remains unauthorized", classify("openai-codex", "oauth", "403 Forbidden"), {
+		action: "unauthorized",
+		status: 403,
+		persistentExhaust: false,
+	});
+}
+
+// --- v0.2.2 River status-loss fallbacks and Neuralwatt 503 model_overloaded
+{
+	is("river: statusless Billing: insufficient_funds is persistent quota", classify("river", "keys", '{"error":{"message":"Billing: insufficient_funds","type":"invalid_request_error"}}'), {
+		action: "quota",
+		status: 402,
+		persistentExhaust: true,
+	});
+	is("river: statusless insufficient_funds is quota", classify("river", "keys", "insufficient_funds"), {
+		action: "quota",
+		status: 402,
+		persistentExhaust: true,
+	});
+	is("river: statusless Invalid API key is unauthorized", classify("river", "keys", "Invalid API key"), {
+		action: "unauthorized",
+		status: 401,
+		persistentExhaust: false,
+	});
+	is("river: statusless missing/invalid Authorization header is unauthorized", classify("river", "keys", "Missing or invalid Authorization header. Expected: Bearer <api-key>"), {
+		action: "unauthorized",
+		status: 401,
+		persistentExhaust: false,
+	});
+	is("river: 503 is provider-wide overloaded even with triggers off", classify("river", "keys", "503 Service Unavailable", ALL_OFF), {
+		action: "overloaded",
+		status: 503,
+		persistentExhaust: false,
+	});
+	is("neuralwatt: 503 model_overloaded is provider-wide overloaded", classify("neuralwatt", "keys", "503 model_overloaded"), {
+		action: "overloaded",
+		status: 503,
+		persistentExhaust: false,
+	});
+	is("neuralwatt: statusless model_overloaded is provider-wide overloaded", classify("neuralwatt", "keys", "model_overloaded"), {
+		action: "overloaded",
+		persistentExhaust: false,
+	});
+}
+
+// --- v0.2.2 DeepSeek adapter
+{
+	is("deepseek: 402 is persistent quota on keys", classify("deepseek", "keys", "402 Insufficient Balance"), {
+		action: "quota",
+		status: 402,
+		persistentExhaust: true,
+	});
+	for (const message of [
+		"insufficient_balance_error",
+		"Insufficient Balance",
+		'{"error":{"message":"Insufficient Balance","type":"insufficient_balance_error","code":"insufficient_balance_error"}}',
+	]) {
+		is(`deepseek: statusless balance error is persistent quota: ${message}`, classify("deepseek", "keys", message), {
+			action: "quota",
+			status: 402,
+			persistentExhaust: true,
+		});
+	}
+	is("deepseek: 401 Authentication Fails is unauthorized", classify("deepseek", "keys", "401 Authentication Fails, Your api key: ****heck is invalid"), {
+		action: "unauthorized",
+		status: 401,
+		persistentExhaust: false,
+	});
+	for (const message of [
+		"Authentication Fails, Your api key: ****heck is invalid",
+		'{"message":"Authentication Fails, Your api key is invalid","type":"authentication_error"}',
+		"authentication_error",
+	]) {
+		is(`deepseek: statusless auth error is unauthorized: ${message}`, classify("deepseek", "keys", message), {
+			action: "unauthorized",
+			status: 401,
+			persistentExhaust: false,
+		});
+	}
+	is("deepseek: 429 Rate Limit Reached is rate-limited", classify("deepseek", "keys", "429 Rate Limit Reached"), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+	});
+	is("deepseek: statusless rate_limit_reached is rate-limited", classify("deepseek", "keys", '{"message":"Rate Limit Reached","type":"rate_limit_error","code":"rate_limit_reached"}'), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+	});
+	for (const message of ["503 Service Unavailable", "503 Server Overloaded", "503 Server is busy", '503: {"message":"Server is busy, please try again later."}']) {
+		is(`deepseek: 503 is overloaded: ${message}`, classify("deepseek", "keys", message), {
+			action: "overloaded",
+			status: 503,
+			persistentExhaust: false,
+		});
+	}
+	for (const message of [
+		"overloaded_error",
+		"server_overloaded",
+		"Server Overloaded",
+		"Server is busy",
+		'{"message":"The server is currently overloaded. Please try again later.","type":"server_error"}',
+	]) {
+		is(`deepseek: statusless overload is provider-wide: ${message}`, classify("deepseek", "keys", message), {
+			action: "overloaded",
+			persistentExhaust: false,
+		});
+	}
+	for (const message of [
+		"403 Forbidden",
+		"403 permission_error",
+		'403 {"type":"error","error":{"type":"permission_error","message":"Fetch request rejected by security policy"}}',
+	]) {
+		is(`deepseek: 403 is ignored: ${message}`, classify("deepseek", "keys", message), {
+			action: "ignore",
+			status: 403,
+			persistentExhaust: false,
+		});
+	}
+	for (const status of [400, 404, 408, 413, 422, 500, 502, 504]) {
+		is(`deepseek: ${status} falls through cleanly to ignore`, classify("deepseek", "keys", `${status} Request error`), {
+			action: "ignore",
+			status,
+			persistentExhaust: false,
+		});
+	}
+}
 console.log(`\n${checks - failures}/${checks} adapter checks pass`);
 if (failures > 0) process.exit(1);

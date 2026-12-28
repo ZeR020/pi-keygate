@@ -16,8 +16,11 @@ interface ClassifiedError {
 	persistentExhaust: boolean;
 }
 
-const OVERLOADED_RE = /\boverloaded\b/i;
-const REFRESH_FAILED_RE = /OAuth refresh failed|token refresh failed|OAuth token request failed|re-?authenticate|invalid_grant|token has been revoked|refresh token/i;
+const OVERLOADED_RE = /overloaded/i;
+const REFRESH_FAILED_RE = /OAuth refresh failed|token refresh failed|token refresh error|OAuth token request failed|re-?authenticate|refresh[_ ]token|token has been revoked|invalid_grant|token_expired|invalid_client/i;
+const REFRESH_TERMINAL_RE = /invalid_grant|invalid_refresh_token|token_expired|refresh_token_expired|refresh_token_invalidated|refresh_token_reused|invalid_client/i;
+const REFRESH_TRANSIENT_RE = /ECONN[A-Z0-9_]*|ETIMEDOUT|timed out|fetch failed|network error|\b(?:500|502|503|504)\b|service unavailable/i;
+const REFRESH_TERMINAL_STATUS_RE = /\b(?:401|403)\b/;
 const BILLING_DEPLETED_RE = /insufficient_quota|insufficient[_\s]+credits?|credit_balance_exhausted|(?:credit|available)\s+balance\s+(?:is\s+)?(?:too\s+low|exhausted|zero|depleted|empty|\$?0+(?:\.0+)?(?![\d.]))|insufficient\s+available\s+balance|no\s+available\s+balance|out\s+of\s+credits?|out of budget|insufficient budget|billing\s+(?:account\s+)?(?:depleted|exhausted|disabled|hard limit)|billing hard limit|account\s+(?:is\s+)?(?:depleted|in arrears)|no\s+credits?\s+(?:remaining|left|available|on\s+(?:your|the)\s+account|in\s+(?:your|the)\s+account|for\s+(?:this|the)\s+(?:request|account))/i;
 const TRANSIENT_LIMIT_RE = /(?:requests?|tokens?|queries|calls?)\s*(?:\/|per\s+)(?:min|minute|sec|second|hour|day)|\b(?:rpm|tpm|rpd|tpd)\b|too many requests|rate.?limit/i;
 
@@ -31,21 +34,26 @@ const RATE_LIMITED_RE = /rate.?limit|too many requests/i;
 const UNAUTHORIZED_RE = /unauthorized|forbidden|invalid_api_key/i;
 const GENERIC_402_IGNORE_RE = /economic_hold_exceeded|X-Economic-Hold-Exceeded\s*:\s*true|reserved by in-flight requests|\btemporary hold\b/i;
 const STATUS_RES = [
-	/^(?:HTTP(?:\/[\d.]+)?\s+)?(400|401|402|403|404|408|409|412|413|422|429|500|502|503|504|529)\b/i,
-	/\bHTTP\s+(400|401|402|403|404|408|409|412|413|422|429|500|502|503|504|529)\b/i,
-	/^[^\n:]{0,100}\((400|401|402|403|404|408|409|412|413|422|429|500|502|503|504|529)\)\s*:/i,
-	/\bstatus(?:\s+code|Code)?["']?\s*[:=]\s*"?(400|401|402|403|404|408|409|412|413|422|429|500|502|503|504|529)\b/i,
+	/^(?:HTTP(?:\/[\d.]+)?\s+)?(400|401|402|403|404|405|408|409|410|412|413|415|422|424|429|500|502|503|504|520|529)\b/i,
+	/\bHTTP\s+(400|401|402|403|404|405|408|409|410|412|413|415|422|424|429|500|502|503|504|520|529)\b/i,
+	/^[^\n:]{0,100}\((400|401|402|403|404|405|408|409|410|412|413|415|422|424|429|500|502|503|504|520|529)\)\s*:/i,
+	/\bstatus(?:\s+code|Code)?["']?\s*[:=]\s*"?(400|401|402|403|404|405|408|409|410|412|413|415|422|424|429|500|502|503|504|520|529)\b/i,
 ];
 const NW_REQUEST_TOO_LARGE_RE = /tpm_uncached_request_too_large/i;
-const NW_FLEET_CAPACITY_RE = /\bfleet_capacity\b/i;
+const NW_FLEET_CAPACITY_RE = /fleet_capacity|model_overloaded/i;
 const NW_IGNORE_RE = /economic_hold_exceeded|X-Economic-Hold-Exceeded\s*:\s*true|reserved by in-flight requests|session allowance exhausted|exceeds request allowance/i;
 const NW_QUOTA_RE = /credit_balance_exhausted|insufficient budget|api key allowance reached|payment required/i;
 const FW_LOW_BALANCE_RE = /\bbalance\s+is\s+running\s+low\b|\brequests\s+are\s+rate[ -]limited\b/i;
 const FW_EMPTY_RE = /\b(?:credits?|balance)\s+(?:(?:is|are)\s+)?(?:depleted|exhausted|zero|empty)\b/i;
 const FW_SUSPENDED_RE = /Account (?:\S+ )?is suspended/i;
-const CODEX_USAGE_LIMIT_RE = /usage_limit_reached|spend_limit_reached|usage_not_included|credit_balance_exhausted|organization_usage_limit_exceeded|You have hit your ChatGPT usage limit/i;
+const CODEX_USAGE_LIMIT_RE = /usage_limit_reached|spend_limit_reached|usage_not_included|credit_balance_exhausted|organization_usage_limit_exceeded|(?:api_key|project|organization)_spend_limit_exceeded|billing_not_active|billing_hard_limit_reached|insufficient_quota|exceeded your current quota|You have hit your ChatGPT usage limit/i;
 const OPENAI_SUBSCRIPTION_LIMIT_RE = /subscription_sharing_(?:workplace_individual_)?usage_limit_exceeded/i;
-const OPENAI_INSUFFICIENT_QUOTA_RE = /insufficient_quota|exceeded your current quota/i;
+const OPENAI_BILLING_LIMIT_RE = /credit_balance_exhausted|billing_not_active|(?:api_key|project|organization)_spend_limit_exceeded|organization_usage_limit_exceeded|billing_hard_limit_reached|insufficient_quota|exceeded your current quota/i;
+const OPENAI_POLICY_403_RE = /subscription_sharing_user_not_eligible|subscription_sharing_route_not_supported|chatpass_v2_scope_not_authorized|chatpass_v2_invalid_authorization_context|unsupported_country_region_territory|country(?:\s*\/\s*|\s*,\s*|\s+(?:or\s+)?)region(?:\s*,?\s*or\s+territory)?\s+not\s+supported/i;
+const DEEPSEEK_BALANCE_RE = /insufficient[_\s]+balance/i;
+const DEEPSEEK_AUTH_RE = /authentication fails|authentication_error/i;
+const DEEPSEEK_RATE_LIMIT_RE = /rate_limit_reached/i;
+const DEEPSEEK_OVERLOADED_RE = /overloaded_error|server_overloaded|server overloaded|server is busy/i;
 
 const parseStatus = (msg: string): number => {
 	for (const pattern of STATUS_RES) {
@@ -125,8 +133,16 @@ const RIVER: ProviderAdapter = {
 	classifyError(msg, poolKind) {
 		const status = parseStatus(msg);
 		if (status === 402) return makeResult("quota", 402, "402 credits depleted", poolKind);
-		if (status === 429 || status === 503) return makeResult("rate-limited", status, `${status} rate limited`, poolKind);
+		if (status === 503) return makeResult("overloaded", 503, "provider overloaded", poolKind);
+		if (status === 429) return makeResult("rate-limited", 429, "429 rate limited", poolKind);
 		if (status === 401 || status === 403) return makeResult("unauthorized", status, `${status} unauthorized`, poolKind);
+		// Status-loss fallbacks for stripped/streamed River error bodies.
+		if (status === 0) {
+			if (/insufficient_funds/i.test(msg)) return makeResult("quota", 402, "credits depleted", poolKind);
+			if (/invalid api key|missing or invalid authorization header/i.test(msg)) {
+				return makeResult("unauthorized", 401, "401 unauthorized", poolKind);
+			}
+		}
 		return undefined;
 	},
 };
@@ -136,7 +152,7 @@ const NEURALWATT: ProviderAdapter = {
 	classifyError(msg, poolKind) {
 		const status = parseStatus(msg);
 		if (NW_REQUEST_TOO_LARGE_RE.test(msg)) return makeResult("ignore", status || 429, "non-retryable oversized request", poolKind);
-		if (NW_FLEET_CAPACITY_RE.test(msg)) return makeResult("overloaded", status || 503, "provider fleet capacity", poolKind);
+		if (NW_FLEET_CAPACITY_RE.test(msg)) return makeResult("overloaded", status || 503, "provider capacity overload", poolKind);
 		if (status === 429 || status === 503) return makeResult("rate-limited", status, `${status} rate limited`, poolKind);
 		if (status === 401 || status === 403) return makeResult("unauthorized", status, `${status} unauthorized`, poolKind);
 		// 429 always wins above; holds and session/request caps are temporary, not dead keys.
@@ -176,6 +192,7 @@ const OPENAI_CODEX: ProviderAdapter = {
 	id: "openai-codex",
 	classifyError(msg, poolKind) {
 		const status = parseStatus(msg);
+		if (OPENAI_POLICY_403_RE.test(msg)) return makeResult("ignore", status || 403, "policy or region restriction", poolKind);
 		if (CODEX_USAGE_LIMIT_RE.test(msg)) {
 			return makeResult("quota", status || 429, "ChatGPT usage limit reached", poolKind, parseCodexCooldown(msg));
 		}
@@ -190,17 +207,18 @@ const OPENAI: ProviderAdapter = {
 	id: "openai",
 	classifyError(msg, poolKind) {
 		const status = parseStatus(msg);
+		if (OPENAI_POLICY_403_RE.test(msg)) return makeResult("ignore", status || 403, "policy or region restriction", poolKind);
 		if (status === 429) {
 			if (OPENAI_SUBSCRIPTION_LIMIT_RE.test(msg)) {
 				return makeResult("quota", 429, "ChatGPT subscription usage limit reached", poolKind);
 			}
-			if (OPENAI_INSUFFICIENT_QUOTA_RE.test(msg)) return makeResult("quota", 429, "429 insufficient quota", poolKind);
+			if (OPENAI_BILLING_LIMIT_RE.test(msg)) return makeResult("quota", 429, "429 insufficient quota", poolKind);
 			return makeResult("rate-limited", 429, "429 rate limited", poolKind);
 		}
 		if (OPENAI_SUBSCRIPTION_LIMIT_RE.test(msg)) {
 			return makeResult("quota", status || 429, "ChatGPT subscription usage limit reached", poolKind);
 		}
-		if (OPENAI_INSUFFICIENT_QUOTA_RE.test(msg)) {
+		if (OPENAI_BILLING_LIMIT_RE.test(msg)) {
 			return makeResult("quota", status || 429, "insufficient quota", poolKind);
 		}
 		if (status === 401 || status === 403) return makeResult("unauthorized", status, `${status} unauthorized`, poolKind);
@@ -208,7 +226,27 @@ const OPENAI: ProviderAdapter = {
 	},
 };
 
-const ADAPTERS: readonly ProviderAdapter[] = [RIVER, NEURALWATT, FIREWORKS, OPENAI_CODEX, OPENAI];
+const DEEPSEEK: ProviderAdapter = {
+	id: "deepseek",
+	classifyError(msg, poolKind) {
+		const status = parseStatus(msg);
+		if (status === 403) return makeResult("ignore", 403, "403 permission or policy error", poolKind);
+		if (status === 402) return makeResult("quota", 402, "402 insufficient balance", poolKind);
+		if (status === 401) return makeResult("unauthorized", 401, "401 unauthorized", poolKind);
+		if (status === 429) return makeResult("rate-limited", 429, "429 rate limited", poolKind);
+		if (status === 503) return makeResult("overloaded", 503, "503 server overloaded", poolKind);
+		// Status-loss fallbacks for stripped/streamed DeepSeek error bodies.
+		if (status === 0) {
+			if (DEEPSEEK_BALANCE_RE.test(msg)) return makeResult("quota", 402, "insufficient balance", poolKind);
+			if (DEEPSEEK_AUTH_RE.test(msg)) return makeResult("unauthorized", 401, "authentication failed", poolKind);
+			if (DEEPSEEK_RATE_LIMIT_RE.test(msg)) return makeResult("rate-limited", 429, "rate limit reached", poolKind);
+			if (DEEPSEEK_OVERLOADED_RE.test(msg)) return makeResult("overloaded", 503, "server overloaded", poolKind);
+		}
+		return undefined;
+	},
+};
+
+const ADAPTERS: readonly ProviderAdapter[] = [RIVER, NEURALWATT, FIREWORKS, OPENAI_CODEX, OPENAI, DEEPSEEK];
 const ADAPTER_BY_ID = new Map<string, ProviderAdapter>();
 for (const adapter of ADAPTERS) {
 	ADAPTER_BY_ID.set(adapter.id.toLowerCase(), adapter);
@@ -279,6 +317,10 @@ export function classifyProviderError(args: {
 		return makeResult("overloaded", status || 529, "provider overloaded", poolKind);
 	}
 	if (poolKind === "oauth" && REFRESH_FAILED_RE.test(msg)) {
+		const terminal = REFRESH_TERMINAL_RE.test(msg) || REFRESH_TERMINAL_STATUS_RE.test(msg);
+		if (!terminal && REFRESH_TRANSIENT_RE.test(msg)) {
+			return makeResult("ignore", status, "transient OAuth refresh failure", poolKind);
+		}
 		return gate(makeResult("refresh-failed", status === 401 ? 401 : 403, "OAuth refresh failed", poolKind), triggers);
 	}
 

@@ -133,14 +133,14 @@ If a trigger is off, the failure is treated as `ignore` (no rotation, no exhaust
 | `quota` | **ON** | Credit/balance/subscription exhaustion (`402` billing, `insufficient_quota`, `credit_balance_exhausted`, ChatGPT usage-limit codes, etc.). On `keys` pools: mark persistently exhausted and rotate. On `accounts` pools: cooldown and rotate. |
 | `rateLimit` | **OFF** | HTTP `429` / rate-limit / too-many-requests errors. Never permanently exhausts an API key. |
 | `authError` | **ON** | `401`/`403` / invalid API key / forbidden. |
-| `refreshFailed` | **ON** | OAuth refresh failures (`OAuth refresh failed`, `invalid_grant`, token refresh errors), OAuth pools only. |
+| `refreshFailed` | **ON** | Terminal OAuth refresh failures (`OAuth refresh failed`, `invalid_grant`, `invalid_refresh_token`, `token_expired`, `invalid_client`, 401/403 rejections), OAuth pools only. Transient wrapped failures (`ECONN*`, `ETIMEDOUT`, timeouts, `fetch failed`, `network error`, 5xx, `service unavailable`) are ignored so Pi can retry or keep the healthy login. |
 
 Additional rules:
 
 | Signal | Behavior |
 |---|---|
-| `529` / overloaded | Provider-wide cooldown (`overloadedCooldownMs`), **no rotation** and no failure count. |
-| `500` / `502` / `503` generic server error | Ignored by keygate; pi retries the same credential. (Adapters classify ordinary `503` for `river`/`neuralwatt`/`fireworks` as rate-limited, gated by `rateLimit`; Neuralwatt `503 fleet_capacity` is provider-wide overloaded instead.) |
+| `529` / overloaded | Provider-wide cooldown (`overloadedCooldownMs`), **no rotation** and no failure count. Also matches underscored codes such as `overloaded_error`, `server_overloaded`, and `server_is_overloaded`. |
+| `500` / `502` / `503` generic server error | Ignored by keygate; pi retries the same credential. (Adapters classify ordinary `503` for `neuralwatt`/`fireworks` as rate-limited, gated by `rateLimit`; `river`/`deepseek` `503` and Neuralwatt `503 fleet_capacity`/`model_overloaded` are provider-wide overloaded. DeepSeek `403` is ignored.) |
 | Any 2xx | Active entry marked ok, cooldown cleared. |
 | Custom `rotationTriggers` | If matched, rotate with that reason even when generic rules would ignore. Matches intentionally bypass normal trigger gates and can override an adapter `ignore`. |
 
@@ -150,20 +150,26 @@ per provider when you want 429 failover (common for OAuth subscription pools).
 
 ### Built-in provider adapters
 
-`adapters.ts` consults five pure adapters before the generic fallback:
+`adapters.ts` consults six pure adapters before the generic fallback:
 
 1. **`river`** (`pi-river` v0.3.1): `allowKeysOverStoredOAuth: true` (a `/login river` stores an API
-   key in a pseudo-OAuth blob, which must not block key pooling). `402` → quota; `429`/`503` →
-   rate-limited; `401`/`403` → unauthorized.
-2. **`neuralwatt`** (`@aliou/pi-neuralwatt` v0.22.4): `402` + `economic_hold_exceeded`,
+   key in a pseudo-OAuth blob, which must not block key pooling). `402` → quota; `503` →
+   **overloaded** (provider-wide capacity/backoff, no key rotation); `429` → rate-limited;
+   `401`/`403` → unauthorized. Status-loss fallbacks: `insufficient_funds` → quota, `Invalid API key` /
+   `Missing or invalid Authorization header` → unauthorized.
+2. **`neuralwatt`** (`@aliou/pi-neuralwatt` v0.24.0): `402` + `economic_hold_exceeded`,
    `X-Economic-Hold-Exceeded: true`, `reserved by in-flight requests`, or scoped session/request
    allowance caps (`Session allowance exhausted`, `exceeds request allowance`) → **ignore** (temporary
    hold, not key death). Other `402` balance depletion (`credit_balance_exhausted`, `Insufficient
    budget`, `API key allowance reached`, `payment required`) → quota. `429 tpm_uncached_request_too_large`
-   (`retryable: false`) → **ignore** (never rotate or continue); `503 fleet_capacity` → **overloaded**
-   (provider-wide cooldown, no key rotation). Other `429` (even with `concurrent_budget_exceeded` or
-   `quota` text) / `503` → rate-limited; `401`/`403` → unauthorized. `X-Allowance-Remaining-USD` works
-   as a free header quota signal.
+   (`retryable: false`) → **ignore** (never rotate or continue); `503 fleet_capacity` / `model_overloaded`
+   → **overloaded** (provider-wide cooldown, no key rotation). Other `429` (even with
+   `concurrent_budget_exceeded` or `quota` text) / `503` → rate-limited; `401`/`403` → unauthorized.
+   `X-Allowance-Remaining-USD` works as a free header quota signal.
+   **Caveat:** `@aliou/pi-neuralwatt` rewrites every 429 `message_end` error into `"429 rate limit: …"`,
+   discarding the structured body (`tpm_uncached_request_too_large`, `retryable: false`, retry strategy).
+   If it runs before `pi-keygate`, keygate sees the rewritten text and cannot classify the non-retryable
+   request as **ignore**; load `pi-keygate` before `@aliou/pi-neuralwatt` to preserve the raw body.
 3. **`fireworks`** (built-in): `402` with “balance is running low” or “requests are rate limited”
    → rate-limited (controlled by `rateLimit`, off by default), not persistent exhaustion. Explicit
    depletion and other `402` responses → quota; `412` + `/Account (?:\S+ )?is suspended/i` → quota;
@@ -171,18 +177,31 @@ per provider when you want 429 failover (common for OAuth subscription pools).
    credits`) / `503` → rate-limited; `401`/`403` → unauthorized.
 4. **`openai-codex`** (built-in, OAuth-only): `429` matching `usage_limit_reached`,
    `spend_limit_reached`, `usage_not_included`, `credit_balance_exhausted`,
-   `organization_usage_limit_exceeded`, or `"You have hit your ChatGPT usage limit"` → quota,
-   honoring `resets_at` / `"Try again in ~N min"` for cooldown. Generic `429` → rate-limited;
-   refresh errors → refresh-failed. `accountId` is preserved through credential store modify/write-back.
+   `organization_usage_limit_exceeded`, `billing_not_active`, `billing_hard_limit_reached`,
+   `insufficient_quota`, any `*_spend_limit_exceeded` code, or `"You have hit your ChatGPT usage limit"`
+   → quota, honoring `resets_at` / `"Try again in ~N min"` for cooldown. Generic `429` → rate-limited;
+   policy/region/eligibility/route `403` codes (`subscription_sharing_user_not_eligible`,
+   `subscription_sharing_route_not_supported`, `chatpass_v2_*`, unsupported country/region) → **ignore**;
+   other `401`/`403` → unauthorized; terminal refresh errors → refresh-failed. `accountId` is preserved
+   through credential store modify/write-back.
 5. **`openai`** (built-in, dual-auth): `429` with `subscription_sharing_usage_limit_exceeded` or
    `subscription_sharing_workplace_individual_usage_limit_exceeded` → quota on accounts pools.
-   `429` with `insufficient_quota` / `"You exceeded your current quota"` → quota (persistent on keys
-   pools). Generic `429` (`rate_limit_exceeded`) → rate-limited. `401`/`403` → unauthorized;
-   `OpenAI OAuth token request failed` → refresh-failed. On an `accounts` pool keygate clears any
-   stale runtime API-key overlay and preserves `clientId` / `scopes` across install/capture/write-back.
-
-Generic fallback for all other providers: anchored HTTP statuses; `OVERLOADED_RE` → overload; OAuth refresh
-failure → refresh-failed; strict billing depletion (real `402` payment/balance exhaustion,
+   `429` with `credit_balance_exhausted`, `billing_not_active`, `*_spend_limit_exceeded`,
+   `organization_usage_limit_exceeded`, `billing_hard_limit_reached`, `insufficient_quota`, or
+   `"exceeded your current quota"` → quota (persistent on keys pools). Generic `429`
+   (`rate_limit_exceeded`) → rate-limited. Policy/region/route `403` codes → **ignore**; other
+   `401`/`403` → unauthorized; terminal `OpenAI OAuth token request failed` → refresh-failed. On an
+   `accounts` pool keygate clears any stale runtime API-key overlay and preserves `clientId` / `scopes`
+   across install/capture/write-back.
+6. **`deepseek`** (built-in): status-first adapter. `402` or status-less `insufficient_balance_error` /
+   `Insufficient Balance` → quota (persistent on keys); `401` or status-less `Authentication Fails` /
+   `authentication_error` → unauthorized; `429` or `rate_limit_reached` → rate-limited; `503` or
+   `overloaded_error` / `server_overloaded` / `Server Overloaded` / `Server is busy` → **overloaded**
+   (provider-wide, no rotation); `403` → **ignore** (Fetch security-policy / permission errors; invalid
+   keys use `401`). `400`/`404`/`408`/`413`/`422`/`500`/`502`/`504` fall through to generic `ignore`.
+Generic fallback for all other providers: anchored HTTP statuses (including `405`/`410`/`415`/`424`/`520`);
+overload → overload; terminal OAuth refresh failure → refresh-failed (transient network/timeout/5xx refresh
+failures are ignored); strict billing depletion (real `402` payment/balance exhaustion,
 `insufficient_quota`, `insufficient_credits`, `credit_balance_exhausted`, explicit credit/available-balance
 depletion, `out of budget`, `insufficient budget`, `payment required`, explicit billing depletion/hard limit)
 → quota; generic `402` temporary economic holds → ignore; broad `quota exceeded`/`usage limit` on OAuth pools

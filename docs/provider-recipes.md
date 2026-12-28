@@ -7,20 +7,26 @@ and the cost model are in [quota.md](quota.md).
 
 ## Built-in provider adapters
 
-`pi-keygate` ships five source-verified error adapters before the generic classifier (details in
+`pi-keygate` ships six source-verified error adapters before the generic classifier (details in
 [configuration.md](configuration.md#built-in-provider-adapters)):
 
 | Provider | Notable behavior |
 |---|---|
-| `river` | Allows keys over stored pseudo-OAuth; `402` quota; `429`/`503` rate-limited; `401`/`403` unauthorized. |
-| `neuralwatt` | Distinguishes `402` `economic_hold_exceeded`/scoped allowance (ignore) from real balance depletion (quota); `429 tpm_uncached_request_too_large` → ignore (never rotate/continue); `503 fleet_capacity` → overloaded (no key rotation); other `429`/`503` → rate-limited; free `X-Allowance-Remaining-USD` header. |
+| `river` | Allows keys over stored pseudo-OAuth; `402` quota; `503` provider-wide overloaded; `429` rate-limited; `401`/`403` unauthorized; status-less `insufficient_funds` / `Invalid API key` fallbacks. |
+| `neuralwatt` | Distinguishes `402` `economic_hold_exceeded`/scoped allowance (ignore) from real balance depletion (quota); `429 tpm_uncached_request_too_large` → ignore (never rotate/continue); `503 fleet_capacity`/`model_overloaded` → overloaded (no key rotation); other `429`/`503` → rate-limited; free `X-Allowance-Remaining-USD` header. |
 | `fireworks` | Low-balance `402` throttles and `429`/`503` → rate-limited. Explicit depletion, other `402`s and `412` `Account … is suspended` → quota; other `412` ignored. |
-| `openai-codex` | ChatGPT usage-limit `429` codes → quota with reset cooldown; generic `429` → rate-limited; preserves `accountId`. |
-| `openai` | ChatGPT subscription `429` limits → quota; `insufficient_quota` → quota; generic `429` → rate-limited; preserves `clientId`/`scopes` and clears stale API-key overlays on accounts pools. |
+| `openai-codex` | ChatGPT usage-limit and billing/spend `429` codes → quota with reset cooldown; generic `429` → rate-limited; policy/region/route `403` → ignore; preserves `accountId`. |
+| `openai` | ChatGPT subscription usage-limit and billing/spend `429` codes → quota; generic `429` → rate-limited; policy/region/route `403` → ignore; preserves `clientId`/`scopes` and clears stale API-key overlays on accounts pools. |
+| `deepseek` | `402`/balance wording → quota; `401`/auth wording → unauthorized; `429`/`rate_limit_reached` → rate-limited; `503`/overload wording → overloaded; `403` ignored; other `4xx`/`5xx` fall through to ignore. |
 
 > **River cold-start catalog note:** if you configure only a pooled `river` key with no key in
 > `auth.json` or `RIVER_API_KEY`, `pi-river`'s initial cold-start `/v1/models` catalog load may need
 > one seed key before pooled keys can serve requests.
+
+> **Neuralwatt 429 rewrite caveat:** `@aliou/pi-neuralwatt` v0.24.0 rewrites every 429 `message_end`
+> error into `"429 rate limit: …"` and strips the structured body (`tpm_uncached_request_too_large`,
+> `retryable: false`). If it loads before `pi-keygate`, keygate cannot classify
+> `tpm_uncached_request_too_large` as ignore; load `pi-keygate` first so it sees the raw error.
 
 Neuralwatt also exposes a free balance header usable with a `from: ["headers"]` quota block:
 
