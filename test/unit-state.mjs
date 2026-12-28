@@ -325,6 +325,28 @@ try {
 		);
 	}
 
+	// M10: the state lock waits long enough for a short concurrent writer.
+	{
+		const { spawn } = await import("node:child_process");
+		const waitStateFile = join(baseDir, "wait-state.json");
+		writeFileSync(waitStateFile, JSON.stringify(emptyState(), null, 2) + "\n", { mode: 0o600 });
+		const waitLock = `${waitStateFile}.lock`;
+		const holder = spawn(
+			process.execPath,
+			["-e", `setTimeout(() => { try { require("node:fs").unlinkSync(process.argv[1]); } catch {} }, 60)`, waitLock],
+			{ stdio: "ignore" },
+		);
+		writeFileSync(waitLock, `${holder.pid}:wait\n`, { mode: 0o600 });
+		const waited = markExhausted("fireworks", "A", record, waitStateFile);
+		check(
+			"M10 state: a 60ms concurrent lock holder is waited out",
+			waited.ok === true &&
+				loadState(waitStateFile).state.providers.fireworks?.exhausted?.A !== undefined,
+			JSON.stringify(waited),
+		);
+		rmSync(waitLock, { force: true });
+	}
+
 
 	// Wave 9 #4: age alone never makes a live owner's lock stale.
 	for (const [kind, payload, recoverable] of [

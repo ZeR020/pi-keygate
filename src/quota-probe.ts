@@ -31,6 +31,7 @@ export type ReadableBody = {
 		read(): Promise<{ done: boolean; value?: Uint8Array }>;
 		cancel?: () => Promise<unknown>;
 	};
+	cancel?: () => Promise<unknown>;
 };
 
 /** Minimal fetch shape, so tests can inject a fake without a server. */
@@ -560,6 +561,7 @@ export class QuotaProbes {
 						redirect: "manual",
 					},
 				};
+				await response.body?.cancel?.().catch(() => {});
 				if (generation !== this.#generation) return { error: "quota probe retired after configuration changed", at: now };
 				response = await Promise.race([
 					this.#fetch(current.url, { ...current.init, signal: controller.signal }),

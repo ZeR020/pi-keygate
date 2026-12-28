@@ -17,8 +17,9 @@ interface ClassifiedError {
 }
 
 const OVERLOADED_RE = /overloaded/i;
-const REFRESH_FAILED_RE = /OAuth refresh failed|token refresh failed|token refresh error|OAuth token request failed|re-?authenticate|refresh[_ ]token|token has been revoked|invalid_grant|token_expired|invalid_client/i;
-const REFRESH_TERMINAL_RE = /invalid_grant|invalid_refresh_token|token_expired|refresh_token_expired|refresh_token_invalidated|refresh_token_reused|invalid_client/i;
+const REFRESH_FAILED_RE = /OAuth refresh failed|token refresh failed|token refresh error|OAuth token request failed|token has been revoked|invalid_grant|invalid_client/i;
+const REFRESH_WRAPPER_RE = /OAuth refresh failed|token refresh failed|token refresh error|OAuth token request failed/i;
+const REFRESH_TERMINAL_RE = /invalid_grant|invalid_refresh_token|refresh_token_expired|refresh_token_invalidated|refresh_token_reused|invalid_client/i;
 const REFRESH_TRANSIENT_RE = /ECONN[A-Z0-9_]*|ETIMEDOUT|timed out|fetch failed|network error|\b(?:429|500|502|503|504)\b|service unavailable/i;
 const REFRESH_TERMINAL_STATUS_RE = /\b(?:401|403)\b/;
 const BILLING_DEPLETED_RE = /insufficient_quota|insufficient[_\s]+credits?|credit_balance_exhausted|(?:credit|available)\s+balance\s+(?:is\s+)?(?:too\s+low|exhausted|zero|depleted|empty|\$?0+(?:\.0+)?(?![\d.]))|insufficient\s+available\s+balance|no\s+available\s+balance|out\s+of\s+credits?|out of budget|insufficient budget|billing\s+(?:account\s+)?(?:depleted|exhausted|disabled|hard limit)|billing hard limit|account\s+(?:is\s+)?(?:depleted|in arrears)|no\s+credits?\s+(?:remaining|left|available|on\s+(?:your|the)\s+account|in\s+(?:your|the)\s+account|for\s+(?:this|the)\s+(?:request|account))/i;
@@ -29,10 +30,11 @@ const BILLING_PAYMENT_REQUIRED_RE = /\bpayment required\b/i;
 // was billed, so it is removed before depletion is read; real wording ("no credits
 // remaining", "payment required") has no such verb and stays.
 const BILLING_NEGATED_RE = /\bno\s+(?:credits?|payments?|charges?|fees?)\b(?:\s+[A-Za-z]+){0,4}?\s+(?:charged|required|applied|deducted|billed|incurred|debited|used|consumed|spent|taken|collected|assessed)\b/gi;
+const BILLING_NOT_DEPLETED_RE = /\b(?:not|never|no|without|isn['’]?t|aren['’]?t|wasn['’]?t|weren['’]?t)\s+(?:(?:an?|the|due\s+to|caused\s+by|because\s+of)\s+){0,2}(?:insufficient_quota|insufficient[_\s]+credits?|credit_balance_exhausted|out\s+of\s+credits?|payment\s+required)\b/gi;
 const OAUTH_USAGE_LIMIT_RE = /quota exceeded|usage limit/i;
 const RATE_LIMITED_RE = /rate.?limit|too many requests/i;
 const UNAUTHORIZED_RE = /unauthorized|forbidden|invalid_api_key/i;
-const GENERIC_402_IGNORE_RE = /economic_hold_exceeded|X-Economic-Hold-Exceeded\s*:\s*true|reserved by in-flight requests|\btemporary hold\b/i;
+const GENERIC_402_IGNORE_RE = /economic_hold_exceeded|X-Economic-Hold-Exceeded\s*:\s*true|reserved by in-flight requests|\btemporary hold\b|requires more credits|fewer max_tokens|can only afford/i;
 const STATUS_RES = [
 	/^(?:HTTP(?:\/[\d.]+)?\s+)?(400|401|402|403|404|405|408|409|410|412|413|415|422|424|429|500|502|503|504|520|524|529)\b/i,
 	/\bHTTP\s+(400|401|402|403|404|405|408|409|410|412|413|415|422|424|429|500|502|503|504|520|524|529)\b/i,
@@ -44,7 +46,7 @@ const NW_FLEET_CAPACITY_RE = /fleet_capacity|model_overloaded/i;
 const NW_IGNORE_RE = /economic_hold_exceeded|X-Economic-Hold-Exceeded\s*:\s*true|reserved by in-flight requests|session allowance exhausted|exceeds request allowance/i;
 const NW_QUOTA_RE = /credit_balance_exhausted|insufficient budget|api key allowance reached|payment required/i;
 const FW_LOW_BALANCE_RE = /\bbalance\s+is\s+running\s+low\b|\brequests\s+are\s+rate[ -]limited\b/i;
-const FW_EMPTY_RE = /\b(?:credits?|balance)\s+(?:(?:is|are)\s+)?(?:depleted|exhausted|zero|empty)\b/i;
+const FW_EMPTY_RE = /\b(?:(?:credits?|balance)\s+(?:(?:is|are)\s+)?(?:depleted|exhausted|zero|empty)|no\s+credits?\s+(?:remaining|left|available))\b/i;
 const FW_SUSPENDED_RE = /Account (?:\S+ )?is suspended/i;
 const CODEX_USAGE_LIMIT_RE = /usage_limit_reached|spend_limit_reached|usage_not_included|credit_balance_exhausted|organization_usage_limit_exceeded|(?:api_key|project|organization)_spend_limit_exceeded|billing_not_active|billing_hard_limit_reached|insufficient_quota|exceeded your current quota|You have hit your ChatGPT usage limit/i;
 const OPENAI_SUBSCRIPTION_LIMIT_RE = /subscription_sharing_(?:workplace_individual_)?usage_limit_exceeded/i;
@@ -83,7 +85,7 @@ const GOOGLE_REASON_RE = /"reason"\s*:\s*"([^"]+)"/;
 const GOOGLE_QUOTA_RE = /"(?:quotaId|quotaMetric)"\s*:\s*"([^"]+)"/;
 const GOOGLE_RETRY_DELAY_FIELD_RE = /"retryDelay"\s*:\s*"([^"]+)"/;
 const GOOGLE_PREFIX_STATUS_RE = /got status:\s*([A-Z_]+)/i;
-const GOOGLE_PER_DAY_RE = /PerDay|daily quota|quota_exceeded/i;
+const GOOGLE_PER_DAY_RE = /PerDay|daily quota/i;
 const GOOGLE_API_KEY_INVALID_RE = /API_KEY_INVALID|API key not valid/i;
 const GOOGLE_LEAKED_OR_BLOCKED_RE = /reported as leaked|API_KEY_[A-Z_]*BLOCKED/i;
 const GOOGLE_FREE_TIER_VERIFICATION_RE = /FREE_TIER_VERIFICATION_REQUIRED/i;
@@ -129,16 +131,20 @@ const GOOGLE_DURATION_RE = /^(\d+(?:\.\d+)?)s$/;
 const GOOGLE_RETRY_IN_MSG_RE = /Please retry in\s+(\d+(?:\.\d+)?)\s*(milliseconds?|ms|seconds?|s)\b/i;
 const GOOGLE_MAX_RETRY_MS = 60 * 60 * 1000;
 const GOOGLE_MAX_DAILY_MS = 24 * 60 * 60 * 1000;
-const PACIFIC_TIME_FORMAT = new Intl.DateTimeFormat("en-US", {
-	timeZone: "America/Los_Angeles",
-	hourCycle: "h23",
-	year: "numeric",
-	month: "2-digit",
-	day: "2-digit",
-	hour: "2-digit",
-	minute: "2-digit",
-	second: "2-digit",
-});
+let pacificTimeFormat: Intl.DateTimeFormat | undefined;
+const getPacificTimeFormat = (): Intl.DateTimeFormat =>
+	(pacificTimeFormat ??= new Intl.DateTimeFormat("en-US", {
+		timeZone: "America/Los_Angeles",
+		hourCycle: "h23",
+		year: "numeric",
+		month: "2-digit",
+		day: "2-digit",
+		hour: "2-digit",
+		minute: "2-digit",
+		second: "2-digit",
+	}));
+const CODEX_MAX_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
+const IMPLAUSIBLE_RESET_MS = 365 * 24 * 60 * 60 * 1000;
 
 const XAI_BILLING_RE = /used all available credits|all available credits|monthly spending limit|spending limit|purchase more credits|run out of credits|out of credits|run out of available resources|active Grok subscription|need a Grok subscription|personal-team-blocked:spending-limit|free-usage-exhausted|doesn['’]?t have any credits|does not have any credits/i;
 const XAI_INVALID_KEY_RE = /incorrect api key|invalid api key/i;
@@ -158,7 +164,7 @@ const parseStatus = (msg: string): number => {
  * proof of a spent balance.
  */
 const billingDepleted = (msg: string, status: number): boolean => {
-	const text = msg.replace(BILLING_NEGATED_RE, " ");
+	const text = msg.replace(BILLING_NEGATED_RE, " ").replace(BILLING_NOT_DEPLETED_RE, " ");
 	return BILLING_DEPLETED_RE.test(text) || (status !== 429 && BILLING_PAYMENT_REQUIRED_RE.test(text));
 };
 
@@ -181,7 +187,8 @@ const parseCodexCooldown = (msg: string): number | undefined => {
 	let cooldown: number | undefined;
 	const bump = (candidate: number | undefined) => {
 		if (candidate !== undefined && Number.isFinite(candidate) && candidate > 0) {
-			cooldown = cooldown === undefined ? candidate : Math.max(cooldown, candidate);
+			const clamped = Math.min(candidate, CODEX_MAX_COOLDOWN_MS);
+			cooldown = cooldown === undefined ? clamped : Math.max(cooldown, clamped);
 		}
 	};
 
@@ -189,11 +196,16 @@ const parseCodexCooldown = (msg: string): number | undefined => {
 	if (resetsAt?.[1]) {
 		const raw = resetsAt[1];
 		if (/^\d+$/.test(raw)) {
-			const value = Number(raw);
-			bump((raw.length >= 13 || value > 1e12 ? value : value * 1000) - now);
+			if (raw.length <= 13) {
+				const value = Number(raw);
+				const ms = raw.length >= 13 || value > 1e12 ? value : value * 1000;
+				const delta = ms - now;
+				if (delta > 0 && delta <= IMPLAUSIBLE_RESET_MS) bump(delta);
+			}
 		} else {
 			const parsed = Date.parse(raw);
-			if (Number.isFinite(parsed)) bump(parsed - now);
+			const delta = parsed - now;
+			if (Number.isFinite(delta) && delta > 0 && delta <= IMPLAUSIBLE_RESET_MS) bump(delta);
 		}
 	}
 
@@ -233,7 +245,8 @@ const parseOpenRouterReset = (msg: string): number | undefined => {
 	let raw = match[1];
 	while (raw.endsWith(".") || raw.endsWith(";")) raw = raw.slice(0, -1);
 	const parsed = Date.parse(raw);
-	return Number.isFinite(parsed) && parsed > Date.now() ? parsed - Date.now() : undefined;
+	const delta = parsed - Date.now();
+	return Number.isFinite(delta) && delta > 0 && delta <= IMPLAUSIBLE_RESET_MS ? Math.min(delta, CODEX_MAX_COOLDOWN_MS) : undefined;
 };
 
 interface PacificParts {
@@ -245,7 +258,7 @@ interface PacificParts {
 	second: number;
 }
 const readPacificParts = (instant: number): PacificParts => {
-	const parts = PACIFIC_TIME_FORMAT.formatToParts(new Date(instant));
+	const parts = getPacificTimeFormat().formatToParts(new Date(instant));
 	let year = 0;
 	let month = 0;
 	let day = 0;
@@ -434,9 +447,13 @@ const FIREWORKS: ProviderAdapter = {
 		const status = parseStatus(msg);
 		if (status === 402) {
 			// Fireworks also uses billing_error for throttling accounts with credits left.
-			if (FW_LOW_BALANCE_RE.test(msg) && !FW_EMPTY_RE.test(msg) && !BILLING_DEPLETED_RE.test(msg)) {
+			const text = msg.replace(BILLING_NEGATED_RE, " ");
+			const explicitEmpty = FW_EMPTY_RE.test(text);
+			const depleted = BILLING_DEPLETED_RE.test(text);
+			if (FW_LOW_BALANCE_RE.test(text) && !explicitEmpty) {
 				return makeResult("rate-limited", 402, "402 low balance — rate limited", poolKind);
 			}
+			if (depleted) return makeResult("quota", 402, "402 credits depleted", poolKind);
 			return makeResult("quota", 402, "402 credits depleted", poolKind);
 		}
 		if (status === 412) {
@@ -686,8 +703,16 @@ const XAI: ProviderAdapter = {
 	classifyError(msg, poolKind) {
 		const status = parseStatus(msg);
 		const text = msg.replace(BILLING_NEGATED_RE, " ");
-		if (XAI_BILLING_RE.test(text)) {
+		const billingStatus = status === 0 || status === 402 || status === 403 || status === 429;
+		const billingWording = XAI_BILLING_RE.test(text);
+		if (billingStatus && billingWording) {
 			return makeResult("quota", status || 402, "xAI credits or subscription exhausted", poolKind);
+		}
+		if (!billingStatus && billingWording && status !== 401) {
+			if (status === 400 && XAI_INVALID_KEY_RE.test(text)) {
+				return makeResult("unauthorized", 400, "400 invalid API key", poolKind);
+			}
+			return makeResult("ignore", status, "billing wording on non-billing status", poolKind);
 		}
 		if ((status === 400 || status === 0) && XAI_INVALID_KEY_RE.test(text)) {
 			return makeResult("unauthorized", 400, "400 invalid API key", poolKind);
@@ -696,7 +721,7 @@ const XAI: ProviderAdapter = {
 			return makeResult("unauthorized", status, `${status} unauthorized`, poolKind);
 		}
 		if (status === 429) {
-			if (XAI_ZERO_RPM_RE.test(text)) return makeResult("quota", 429, "xAI zero rate-limit tier", poolKind);
+			if (XAI_ZERO_RPM_RE.test(text)) return makeResult("rate-limited", 429, "xAI zero rate-limit tier", poolKind);
 			return makeResult("rate-limited", 429, "429 rate limited", poolKind);
 		}
 		return undefined;
@@ -784,20 +809,28 @@ export function classifyProviderError(args: {
 	if (status === 529) {
 		return makeResult("overloaded", 529, "provider overloaded", poolKind);
 	}
-	if (poolKind === "oauth" && REFRESH_FAILED_RE.test(msg)) {
+	const classifyRefreshFailure = (): ClassifiedError => {
 		const terminal = REFRESH_TERMINAL_RE.test(msg) || REFRESH_TERMINAL_STATUS_RE.test(msg);
 		if (!terminal && REFRESH_TRANSIENT_RE.test(msg)) {
 			return makeResult("ignore", status, "transient OAuth refresh failure", poolKind);
 		}
 		return gate(makeResult("refresh-failed", status === 401 ? 401 : 403, "OAuth refresh failed", poolKind), triggers);
-	}
+	};
 
 	const providerResult = getProviderAdapter(providerId)?.classifyError(msg, poolKind);
 	let ignoredProvider: ClassifiedError | undefined;
 	if (providerResult) {
 		const normalized = normalize(providerResult, poolKind);
-		if (normalized.action !== "ignore") return gate(normalized, triggers);
+		if (normalized.action !== "ignore") {
+			if (poolKind === "oauth" && REFRESH_FAILED_RE.test(msg) && REFRESH_WRAPPER_RE.test(msg)) {
+				return classifyRefreshFailure();
+			}
+			return gate(normalized, triggers);
+		}
 		ignoredProvider = normalized;
+	}
+	if (!ignoredProvider && poolKind === "oauth" && REFRESH_FAILED_RE.test(msg)) {
+		return classifyRefreshFailure();
 	}
 	if (!ignoredProvider && OVERLOADED_RE.test(msg)) {
 		return makeResult("overloaded", status || 529, "provider overloaded", poolKind);
@@ -832,7 +865,8 @@ export function classifyProviderError(args: {
 	if (status === 429 || RATE_LIMITED_RE.test(msg)) {
 		return gate(makeResult("rate-limited", status || 429, "rate limited", poolKind), triggers);
 	}
-	if (status === 401 || status === 403 || UNAUTHORIZED_RE.test(msg)) {
+	const authStatusAllowed = status === 0 || status === 401 || status === 403;
+	if (status === 401 || status === 403 || ((authStatusAllowed || /invalid_api_key/i.test(msg)) && UNAUTHORIZED_RE.test(msg))) {
 		const authStatus = status === 401 ? 401 : 403;
 		return gate(makeResult("unauthorized", authStatus, `${authStatus} unauthorized`, poolKind), triggers);
 	}

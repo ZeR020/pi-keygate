@@ -8,7 +8,7 @@ import * as fs from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import * as path from "node:path";
 import { claimFile, releaseFile, pidAlive, readOwner, safeName, type ClaimResult } from "./lease.ts";
-import { acquireReclaimGuard, releaseReclaimGuard } from "./guard.ts";
+import { acquireReclaimGuard, pruneDeadReclaimGuards, releaseReclaimGuard } from "./guard.ts";
 import { CLOCK_SKEW_MS, endpointTimeout, interpolate, retryPolicy, sanitizeErrorText, toFieldValue } from "./quota.ts";
 import type { OAuthCredential, PoolKind, QuotaConfig, QuotaEndpointConfig, QuotaInterpolation, QuotaSnapshot } from "./types.ts";
 
@@ -512,6 +512,7 @@ export class QuotaCacheStore {
 		} catch {
 			return;
 		}
+		pruneDeadReclaimGuards(this.#dir, names, now);
 		for (const name of names) {
 			const isTmp = name.endsWith(".tmp") && name.includes(".quota-");
 			// Claims and the per-record save lock are both owner files: gone when their owner is.

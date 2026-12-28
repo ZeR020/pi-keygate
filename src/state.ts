@@ -8,7 +8,7 @@ import { acquireReclaimGuard, isLiveOwnerPayload, releaseReclaimGuard, removeOwn
 
 const STATE_FILE = "pi-keygate-state.json";
 const LOCK_TTL_MS = 5_000;
-const LOCK_WAIT_MS = 10;
+const LOCK_WAIT_MS = 250;
 /** How many times a release retries for its reclaim guard before freeing its own lock unguarded. */
 const RELEASE_GUARD_RETRIES = 3;
 type LoadResult = { state: KeyGateState; warning?: string; corrupt?: boolean };

@@ -401,6 +401,68 @@ table("isOAuthCredential", [
 				deepEqual(commandFromFile, { kind: "api-key", key: "opaque-command-login-7f3a" }),
 				JSON.stringify(commandFromFile),
 			);
+			const canClear = typeof oauthMod.clearCommandResultCache === "function";
+			const cmdFile = join(diskDir, "cmd-key.txt");
+			writeFileSync(cmdFile, "opaque-command-one-1111\n", "utf8");
+			writeFileSync(authPath, JSON.stringify({ openai: { type: "api_key", key: `!cat ${cmdFile}` } }), "utf8");
+			if (canClear) oauthMod.clearCommandResultCache();
+			const firstCommand = oauthMod.readStoredApiKeyFromFile("openai", authPath);
+			writeFileSync(cmdFile, "opaque-command-two-2222\n", "utf8");
+			const cachedCommand = oauthMod.readStoredApiKeyFromFile("openai", authPath);
+			if (canClear) oauthMod.clearCommandResultCache();
+			const clearedCommand = oauthMod.readStoredApiKeyFromFile("openai", authPath);
+			check(
+				"command cache: a successful result is cached and clearCommandResultCache invalidates it",
+				canClear &&
+					firstCommand.kind === "api-key" &&
+					firstCommand.key === "opaque-command-one-1111" &&
+					cachedCommand.kind === "api-key" &&
+					cachedCommand.key === "opaque-command-one-1111" &&
+					clearedCommand.kind === "api-key" &&
+					clearedCommand.key === "opaque-command-two-2222",
+				JSON.stringify({ canClear, firstCommand, cachedCommand, clearedCommand }),
+			);
+
+			const laterCmdFile = join(diskDir, "cmd-later.txt");
+			writeFileSync(authPath, JSON.stringify({ openai: { type: "api_key", key: `!cat ${laterCmdFile}` } }), "utf8");
+			if (canClear) oauthMod.clearCommandResultCache();
+			const failedCommand = oauthMod.readStoredApiKeyFromFile("openai", authPath);
+			writeFileSync(laterCmdFile, "opaque-command-later-3333\n", "utf8");
+			const recoveredCommand = oauthMod.readStoredApiKeyFromFile("openai", authPath);
+			check(
+				"command cache: an undefined/missing result is not cached",
+				failedCommand.kind === "absent" &&
+					recoveredCommand.kind === "api-key" &&
+					recoveredCommand.key === "opaque-command-later-3333",
+				JSON.stringify({ failedCommand, recoveredCommand }),
+			);
+
+			const realNow = Date.now;
+			let fakeNow = 1_800_000_000_000;
+			Date.now = () => fakeNow;
+			try {
+				writeFileSync(cmdFile, "opaque-command-ttl-one\n", "utf8");
+				writeFileSync(authPath, JSON.stringify({ openai: { type: "api_key", key: `!cat ${cmdFile}` } }), "utf8");
+				if (canClear) oauthMod.clearCommandResultCache();
+				const ttlFirst = oauthMod.readStoredApiKeyFromFile("openai", authPath);
+				writeFileSync(cmdFile, "opaque-command-ttl-two\n", "utf8");
+				const ttlWithin = oauthMod.readStoredApiKeyFromFile("openai", authPath);
+				fakeNow += 5_001;
+				const ttlExpired = oauthMod.readStoredApiKeyFromFile("openai", authPath);
+				check(
+					"command cache: entries expire after the short TTL",
+					ttlFirst.kind === "api-key" &&
+						ttlFirst.key === "opaque-command-ttl-one" &&
+						ttlWithin.kind === "api-key" &&
+						ttlWithin.key === "opaque-command-ttl-one" &&
+						ttlExpired.kind === "api-key" &&
+						ttlExpired.key === "opaque-command-ttl-two",
+					JSON.stringify({ ttlFirst, ttlWithin, ttlExpired }),
+				);
+			} finally {
+				Date.now = realNow;
+				if (canClear) oauthMod.clearCommandResultCache();
+			}
 		}
 	} finally {
 		rmSync(diskDir, { recursive: true, force: true });

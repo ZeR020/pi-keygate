@@ -154,7 +154,7 @@ export function parseAccountCredential(
 // ---------------------------------------------------------------------------
 
 const CONFIG_LOCK_TTL_MS = 5_000;
-const CONFIG_LOCK_WAIT_MS = 10;
+const CONFIG_LOCK_WAIT_MS = 250;
 const writeLockDepth = new Map<string, number>();
 
 type LockOwnership = { payload: string; dev: number; ino: number };

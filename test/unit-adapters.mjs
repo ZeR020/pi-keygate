@@ -803,8 +803,9 @@ is(
 			persistentExhaust: false,
 		});
 	}
-	is("oauth: bare token_expired stays refresh-failed", classify("openai", "oauth", "token_expired"), {
-		action: "refresh-failed",
+	is("oauth: bare token_expired no longer forces refresh-failed", classify("openai", "oauth", "token_expired"), {
+		action: "ignore",
+		status: 0,
 		persistentExhaust: false,
 	});
 	is("oauth: terminal 403 refresh rejection stays refresh-failed", classify("openai", "oauth", "OpenAI OAuth token request failed (403): forbidden"), {
@@ -1546,10 +1547,10 @@ is(
 		status: 403,
 		persistentExhaust: false,
 	});
-	is("xai: 429 RPM 0/0 is quota", classify("xai", "keys", 'xai API error (429): 429 "Requests per Minute (actual/limit): 0/0"'), {
-		action: "quota",
+	is("xai: 429 RPM 0/0 is rate-limited, not persistent quota", classify("xai", "keys", 'xai API error (429): 429 "Requests per Minute (actual/limit): 0/0"'), {
+		action: "rate-limited",
 		status: 429,
-		persistentExhaust: true,
+		persistentExhaust: false,
 	});
 	is("xai: ordinary 429 is rate-limited", classify("xai", "keys", 'xai API error (429): 429 "Rate limit exceeded"'), {
 		action: "rate-limited",
@@ -1567,6 +1568,158 @@ is(
 		action: "overloaded",
 		status: 529,
 		persistentExhaust: false,
+	});
+}
+// --- v0.2.2 worker 1: adapter safety fixes (H2/H3/M1-M4)
+{
+	const googleShort429 = JSON.stringify({
+		error: {
+			code: "quota_exceeded",
+			message: "Rate limit exceeded, retry in 10s",
+			details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "10s" }],
+		},
+	});
+	is("google: short quota_exceeded 429 with retryDelay uses retryDelay, not midnight", classify("google", "keys", googleShort429), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+		cooldownMs: (v) => typeof v === "number" && v >= 9_000 && v <= 11_000,
+	});
+	is("google: daily quota wording still uses Pacific midnight cooldown", classify("google", "keys", JSON.stringify({ error: { code: 429, message: "You exceeded your current daily quota.", status: "RESOURCE_EXHAUSTED" } })), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+		cooldownMs: (v) => typeof v === "number" && v > 0 && v <= 24 * 60 * MINUTE,
+	});
+
+	is("openai: policy 403 mentioning re-authenticate is ignored, not refresh-failed", classify("openai", "oauth", '403 {"code":403,"message":"chatpass_v2_scope_not_authorized: please re-authenticate"}'), {
+		action: "ignore",
+		status: 403,
+		persistentExhaust: false,
+	});
+	is("openai-codex: policy 403 mentioning re-authenticate is ignored, not refresh-failed", classify("openai-codex", "oauth", '403 {"code":403,"message":"chatpass_v2_scope_not_authorized: please re-authenticate"}'), {
+		action: "ignore",
+		status: 403,
+		persistentExhaust: false,
+	});
+	is("openai: 400 body quoting refresh_token is ignored, not refresh-failed", classify("openai", "oauth", '400 {"message":"do not re-authenticate; refresh_token is not required"}'), {
+		action: "ignore",
+		status: 400,
+		persistentExhaust: false,
+	});
+	is("openai: 429 body quoting token_expired stays rate-limited", classify("openai", "oauth", '429 {"message":"rate limit exceeded; token_expired is not the cause"}'), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+	});
+
+	for (const message of ["500 upstream forbidden content-policy refusal", "400 unauthorized prompt template rejected", "422 forbidden model parameter"]) {
+		const status = Number(message.slice(0, 3));
+		is(`generic: non-auth status mentioning forbidden/unauthorized is ignored: ${message}`, classify("gemini", "keys", message), {
+			action: "ignore",
+			status,
+			persistentExhaust: false,
+		});
+	}
+	is("generic: invalid_api_key still authorizes on a non-auth status", classify("gemini", "keys", "400 invalid_api_key"), {
+		action: "unauthorized",
+		status: 403,
+		persistentExhaust: false,
+	});
+	for (const message of [
+		'402 {"error":{"message":"This request requires more credits, or fewer max_tokens."}}',
+		'402 {"error":{"message":"Please use fewer max_tokens."}}',
+		'402 {"error":{"message":"You requested up to 1000 tokens, but can only afford 20."}}',
+	]) {
+		is(`generic: request-size 402 is ignored: ${message}`, classify("gemini", "keys", message), {
+			action: "ignore",
+			status: 402,
+			persistentExhaust: false,
+		});
+	}
+	is("generic: 429 RPM with negated insufficient_quota is rate-limited", classify("gemini", "keys", "429 Rate limit exceeded (RPM). This is not insufficient_quota."), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+	});
+	is("generic: 429 TPM with negated quota warning is rate-limited", classify("gemini", "keys", "429 Quota exceeded for TPM. This is not an insufficient_quota error."), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+	});
+
+	for (const message of [
+		'xai API error (500): 500 "spending limit"',
+		'xai API error (404): 404 "You need a Grok subscription"',
+		'xai API error (400): 400 "spending limit"',
+	]) {
+		is(`xai: billing wording on a non-billing status is ignored: ${message}`, classify("xai", "keys", message), {
+			action: "ignore",
+			persistentExhaust: false,
+		});
+	}
+
+	const lowBalanceAdvisory =
+		'402 {"type":"error","error":{"type":"billing_error","message":"Your account balance is running low. To prevent overspending, requests are rate limited. Top up to avoid running out of credits."}}';
+	is("fireworks: low-balance throttle with advisory out-of-credits wording stays rate-limited", classify("fireworks", "keys", lowBalanceAdvisory), {
+		action: "rate-limited",
+		status: 402,
+		persistentExhaust: false,
+	});
+	is("fireworks: low-balance throttle with negated billing wording stays rate-limited", classify("fireworks", "keys", "402 requests are rate limited; no credits were charged"), {
+		action: "rate-limited",
+		status: 402,
+		persistentExhaust: false,
+	});
+
+	const WEEK_MS = 7 * 24 * 60 * MINUTE;
+	const farResetMs = Date.now() + 100 * 24 * 60 * MINUTE;
+	is("openai-codex: far-future resets_at is clamped to 7 days", classify("openai-codex", "oauth", `429 {"error":{"type":"usage_limit_reached","resets_at":${farResetMs}}}`), {
+		action: "quota",
+		status: 429,
+		persistentExhaust: false,
+		cooldownMs: (v) => v === WEEK_MS,
+	});
+	is("openai-codex: giant resets_in_seconds is clamped to 7 days", classify("openai-codex", "oauth", '429 {"error":{"type":"usage_limit_reached","resets_in_seconds":999999999}}'), {
+		action: "quota",
+		status: 429,
+		persistentExhaust: false,
+		cooldownMs: (v) => v === WEEK_MS,
+	});
+	is("openai-codex: absurd Try again hours is clamped to 7 days", classify("openai-codex", "oauth", "429 You have hit your ChatGPT usage limit. Try again in ~999999 hours."), {
+		action: "quota",
+		status: 429,
+		persistentExhaust: false,
+		cooldownMs: (v) => v === WEEK_MS,
+	});
+	is("openai-codex: implausible resets_at is ignored", classify("openai-codex", "oauth", '429 {"error":{"type":"usage_limit_reached","resets_at":99999999999999999999}}'), {
+		action: "quota",
+		status: 429,
+		persistentExhaust: false,
+		cooldownMs: (v) => v === undefined,
+	});
+	const farIso = new Date(Date.now() + 100 * 24 * 60 * MINUTE).toISOString();
+	const farOpenRouter = JSON.stringify({
+		code: 403,
+		message: `$5.00 of $5.00 used; resets ${farIso}.`,
+		metadata: { limit_source: "openrouter_key_limit", resets_at: farIso },
+	});
+	is("openrouter: far-future resets_at cooldown is clamped to 7 days", classify("openrouter", "keys", `403: ${farOpenRouter}`), {
+		action: "rate-limited",
+		status: 403,
+		persistentExhaust: false,
+		cooldownMs: (v) => v === WEEK_MS,
+	});
+	const farMessageOnly = JSON.stringify({
+		code: 403,
+		message: `$5.00 of $5.00 used; resets ${farIso}.`,
+		metadata: { limit_source: "openrouter_key_limit" },
+	});
+	is("openrouter: far-future message reset cooldown is clamped to 7 days", classify("openrouter", "keys", `403: ${farMessageOnly}`), {
+		action: "rate-limited",
+		status: 403,
+		persistentExhaust: false,
+		cooldownMs: (v) => v === WEEK_MS,
 	});
 }
 console.log(`\n${checks - failures}/${checks} adapter checks pass`);

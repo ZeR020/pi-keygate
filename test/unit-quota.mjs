@@ -63,6 +63,7 @@ const {
 	readSnapshotFromBody,
 	readSnapshotFromHeaders,
 	splitPath,
+	sanitizeErrorText,
 } = await import("../src/quota.ts");
 const {
 	QuotaProbes,
@@ -285,6 +286,28 @@ for (const junk of ["daily", null, "", {}, undefined, []]) {
 // ---------------------------------------------------------------------------
 
 check("splitPath drops the brackets", sameShape(splitPath("a.b[0].c"), ["a", "b", "0", "c"]));
+{
+	const memoizedPath = splitPath("memo.a[0].b");
+	check(
+		"splitPath: repeated lookups reuse the memoized result",
+		splitPath("memo.a[0].b") === memoizedPath,
+	);
+	for (let i = 0; i < 300; i += 1) splitPath(`cap${i}.value`);
+	check(
+		"splitPath: the bounded cache stays correct after eviction",
+		sameShape(splitPath("memo.a[0].b"), ["memo", "a", "0", "b"]),
+	);
+	const sanitizedPrefixes = sanitizeErrorText(
+		"failed fw_123456789 xai-abcdef123 AIzaSyAbCdEfGhIjKlMn gsk_987654321",
+	);
+	check(
+		"sanitize: fw_, xai-, AIza and gsk_ provider prefixes are redacted",
+		["fw_123456789", "xai-abcdef123", "AIzaSyAbCdEfGhIjKlMn", "gsk_987654321"].every(
+			(token) => !sanitizedPrefixes.includes(token),
+		) && (sanitizedPrefixes.match(/\[redacted\]/g)?.length ?? 0) >= 4,
+		sanitizedPrefixes,
+	);
+}
 check(
 	"a dotted path resolves",
 	readBucket({ id: "a", usedPct: "a.b" }, { a: { b: 7 } }, NOW)?.usedPct === 7,
@@ -3406,6 +3429,10 @@ if (configImportError === undefined) {
 		const liveSaveLock = age("pz.live.quota-cache.json.save-lock", 1000, other.pid + "\n");
 		const foreignLock = age("pz.k.save-lock", 1000, dead + "\n");
 		const lease = age("pz.k.lease", 40 * DAY, "1\n");
+		const deadGuard = age("pz.k.quota-cache.json.reclaim.99999999.deadbeef", 2 * MINUTE, "99999999:deadbeef\n");
+		const recentDeadGuard = age("pz.k.quota-cache.json.reclaim.99999999.feedface", 10_000, "99999999:feedface\n");
+		const liveGuard = age(`pz.k.quota-cache.json.reclaim.${other.pid}.cafebabe`, 2 * MINUTE, `${other.pid}:cafebabe\n`);
+		const malformedGuard = age("pz.k.quota-cache.json.reclaim.junk", 2 * MINUTE, "junk");
 		const pruner = new QuotaCacheStore(dir);
 		pruner.prune(Date.now());
 		const gone = (f) => !fsm.existsSync(f);
@@ -3417,6 +3444,10 @@ if (configImportError === undefined) {
 		check("prune: another component's lock file is never touched", !gone(foreignLock));
 		check("prune: an empty claim younger than a minute may still be being written", !gone(emptyClaim));
 		check("prune: a lease is never touched", !gone(lease));
+		check("prune: a dead reclaim guard older than grace is removed", gone(deadGuard));
+		check("prune: a recent dead reclaim guard is kept", !gone(recentDeadGuard));
+		check("prune: a live reclaim guard is kept even when old", !gone(liveGuard));
+		check("prune: an old malformed reclaim guard is removed", gone(malformedGuard));
 		const stray = age("pz.k.quota-cache.json.3.abc.tmp", 2 * HOUR);
 		pruner.prune(Date.now());
 		check("prune: a second pass inside the hour does nothing", !gone(stray));
@@ -3652,6 +3683,25 @@ if (configImportError === undefined) {
 			sameOrigin.calls[1].init.redirect === "manual" &&
 			sameOrigin.result.snapshot !== undefined,
 		JSON.stringify(sameOrigin.calls.map((call) => [call.url, call.init.redirect])),
+	);
+	let redirectBodyCanceled = false;
+	const redirectWithBody = (location, status = 302) => ({
+		...redirect(location, status),
+		body: {
+			cancel: async () => {
+				redirectBodyCanceled = true;
+			},
+		},
+	});
+	const sameOriginCanceled = await run({ url: "https://usage.example/v1" }, opaqueEntry, (_url, _init, n) =>
+		n === 1 ? redirectWithBody("https://usage.example/v2") : jsonResponse(tokenharborBody),
+	);
+	check(
+		"L8 probe: a followed redirect cancels the 3xx response body before the next hop",
+		redirectBodyCanceled &&
+			sameOriginCanceled.calls.length === 2 &&
+			sameOriginCanceled.result.snapshot !== undefined,
+		JSON.stringify({ redirectBodyCanceled, calls: sameOriginCanceled.calls.length, error: sameOriginCanceled.result.error }),
 	);
 	const relative = await run({ url: "https://usage.example/v1/usage" }, opaqueEntry, (_url, _init, n) =>
 		n === 1 ? redirect("/v2/usage") : jsonResponse(tokenharborBody),

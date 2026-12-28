@@ -726,6 +726,41 @@ try {
 			);
 			fs.rmSync(liveGuard, { force: true });
 		}
+		{
+			const pruneDir = fs.mkdtempSync(join(tmpdir(), "kg-guard-prune-"));
+			try {
+				const target = join(pruneDir, "prune.claim");
+				const oldTime = new Date(Date.now() - 2 * 60_000);
+				const deadFiles = [];
+				for (let i = 0; i < 12; i += 1) {
+					const file = join(pruneDir, `prune.claim.reclaim.99999999.${i.toString(16).padStart(4, "0")}`);
+					fs.writeFileSync(file, "99999999:dead\n", { mode: 0o600 });
+					fs.utimesSync(file, oldTime, oldTime);
+					deadFiles.push(file);
+				}
+				const recentDead = join(pruneDir, "prune.claim.reclaim.99999999.cafebabe");
+				fs.writeFileSync(recentDead, "99999999:dead\n", { mode: 0o600 });
+				const oldLive = join(pruneDir, `other.claim.reclaim.${otherPid}.deadbeef`);
+				fs.writeFileSync(oldLive, `${otherPid}:live\n`, { mode: 0o600 });
+				fs.utimesSync(oldLive, oldTime, oldTime);
+				const acquired = guardModule.acquireReclaimGuard(target, process.pid);
+				if (acquired) guardModule.releaseReclaimGuard(target, acquired);
+				check(
+					"L7 lease: acquiring with many dead guards prunes old dead ones and keeps recent/live ones",
+					acquired !== undefined &&
+						deadFiles.every((file) => !fs.existsSync(file)) &&
+						fs.existsSync(recentDead) &&
+						fs.existsSync(oldLive),
+					JSON.stringify({
+						deadLeft: deadFiles.filter((file) => fs.existsSync(file)).length,
+						recent: fs.existsSync(recentDead),
+						live: fs.existsSync(oldLive),
+					}),
+				);
+			} finally {
+				fs.rmSync(pruneDir, { recursive: true, force: true });
+			}
+		}
 	}
 
 	fs.rmSync(join(dir, `${lease.safeName("p")}.${lease.safeName("race")}.lease`), { force: true });

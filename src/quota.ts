@@ -43,7 +43,7 @@ const UNSAFE_TOKEN_PATTERNS: ReadonlyArray<{ pattern: RegExp; replace: (match: s
 		replace: () => "[redacted]",
 	},
 	{
-		pattern: /\b(?:sk|pk|rk|ak)-[A-Za-z0-9_-]{4,}/gi,
+		pattern: /\b(?:(?:sk|pk|rk|ak|xai)-[A-Za-z0-9_-]{4,}|(?:fw|gsk)_[A-Za-z0-9_-]{4,}|AIza[A-Za-z0-9_-]{4,})/gi,
 		replace: () => "[redacted]",
 	},
 	{
@@ -281,12 +281,23 @@ export function quotaHasSource(cfg: QuotaConfig, source: QuotaSource): boolean {
 }
 
 
-// Split "a.b[0].c" -> ["a", "b", "0", "c"].
+// Split "a.b[0].c" -> ["a", "b", "0", "c"]. Memoized because the same configured
+// paths are resolved for every bucket on every probe/display pass.
+const SPLIT_PATH_CACHE_MAX = 256;
+const splitPathCache = new Map<string, string[]>();
 export function splitPath(path: string): string[] {
-	return path
+	const cached = splitPathCache.get(path);
+	if (cached) return cached;
+	const parts = path
 		.replace(/\[(\d+)\]/g, ".$1")
 		.split(".")
 		.filter((segment) => segment.length > 0);
+	if (splitPathCache.size >= SPLIT_PATH_CACHE_MAX) {
+		const oldest = splitPathCache.keys().next().value;
+		if (oldest !== undefined) splitPathCache.delete(oldest);
+	}
+	splitPathCache.set(path, parts);
+	return parts;
 }
 
 /**
@@ -344,6 +355,19 @@ export function normalizeReset(
 	return autoEpoch(value) ?? parseDuration(value, now) ?? parseDateOnly(value) ?? parseIso(value);
 }
 
+const DURATION_PART_RE = /(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h|d)/g;
+const DURATION_WHOLE_RE = new RegExp(`^(?:${DURATION_PART_RE.source})+$`);
+const DURATION_SCALES: Record<string, number> = {
+	ns: 1e-6,
+	us: 1e-3,
+	"µs": 1e-3,
+	ms: 1,
+	s: 1000,
+	m: 60_000,
+	h: 3_600_000,
+	d: 86_400_000,
+};
+
 /** Parse an anchored Go-style duration ("1h30m", "20ms", "1m2.4s") as a DELTA. */
 export function parseDuration(value: unknown, now: number): number | undefined {
 	if (typeof value === "number") return Number.isFinite(value) ? now + value * 1000 : undefined;
@@ -352,23 +376,12 @@ export function parseDuration(value: unknown, now: number): number | undefined {
 	if (trimmed.length === 0) return undefined;
 	// Bare non-negative number as a string means seconds.
 	if (/^\d+(?:\.\d+)?$/.test(trimmed)) return now + Number(trimmed) * 1000;
-	const pattern = /(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h|d)/g;
-	if (!new RegExp(`^(?:${pattern.source})+$`).test(trimmed)) return undefined;
-	const scales: Record<string, number> = {
-		ns: 1e-6,
-		us: 1e-3,
-		"µs": 1e-3,
-		ms: 1,
-		s: 1000,
-		m: 60_000,
-		h: 3_600_000,
-		d: 86_400_000,
-	};
+	if (!DURATION_WHOLE_RE.test(trimmed)) return undefined;
 	let total = 0;
-	for (const match of trimmed.matchAll(pattern)) {
+	for (const match of trimmed.matchAll(DURATION_PART_RE)) {
 		const amount = Number(match[1]);
 		const unit = match[2] as string;
-		const scale = scales[unit];
+		const scale = DURATION_SCALES[unit];
 		if (scale === undefined) return undefined;
 		total += amount * scale;
 	}
