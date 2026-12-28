@@ -33,7 +33,8 @@ Bare `/keygate` opens the polished 3-tab TUI with `Tab` / `Shift+Tab` switching:
   exhausted keys, and remove with confirmation.
   The **Active** column names the source in effect and masks its key — `● auth.json ••••last4` for
   pi's stored `auth.json` key, `● pool: key-1 ••••last4` for a pool entry — and a pool with
-  `useStoredLoginFirst` also lists a read-only `auth.json` row.
+  `useStoredLoginFirst` also lists a read-only `auth.json` row. At 80–88 columns the source and
+  `••••last4` stay visible; a key too long for the column continues on an indented line beneath the row.
 - **Triggers** — edit global defaults and per-provider `Inherit global` / `ON` / `OFF` overrides.
 - **Settings** — edit `maxRetries`, `cooldownMs`, `overloadedCooldownMs`, `notifications`, `leases`,
   per-provider `strategy`, `takeoverOAuth`, and quota footer toggle. A row is offered only when the
@@ -41,7 +42,9 @@ Bare `/keygate` opens the polished 3-tab TUI with `Tab` / `Shift+Tab` switching:
   `stalest-first` on a `keys` pool and `quota-first` on a pool without a `quota` block, so a setting
   that would silently degrade is never one Enter away. The global **Show full keys** toggle
   (`Reveal keys in TUI & status`) is OFF by default; when ON it reveals full API keys only in the
-  local Pools row, Provider Detail view, and `/keygate status`.
+  local Pools row, Provider Detail view, and `/keygate status`. Long full keys wrap onto continuation
+  lines in the Pools row and Provider Detail instead of being truncated; OAuth tokens stay hidden and
+  masked key entry stays masked.
 
 **Use auth.json first** (`Spend auth.json before pool`) is a global toggle that is ON by default, with a
 per-`keys`-pool `Inherit` / `ON` / `OFF` override.
@@ -55,6 +58,8 @@ unless `showFullKeys` is enabled (local TUI/status only); every other output sta
 - **Labeled** (paste box, `.txt` import) accepts `key` or `label=key` per line, trims blank lines
   and `#` comments, rejects keys shorter than 8 characters, deduplicates existing pool keys and
   duplicate input keys, and reports counts for added/duplicate/invalid rows.
+  The paste preview prints a short human label before `=` in plaintext; token-like text before `=`
+  is masked along with the value.
 - **Raw** (the TUI's "Raw keys (no labels)" card, and `import --raw`) reads every non-empty line as
   one whole key: nothing is split at `=` and nothing is a comment. Use it for any credential that
   contains `=` — base64 padding at the end, or `=` inside the key. Labeled reading rejects a padded

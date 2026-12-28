@@ -807,7 +807,7 @@ try {
 				["Multi-window leases", "Isolate keys across windows"],
 				["Use auth.json first", "Spend auth.json before pool"],
 				["Show full keys", "Reveal keys in TUI & status"],
-				["Strategy", "First key until it fails"],
+				["Strategy", "Stays; keeps prompt cache"],
 				["Leases", "Isolate keys across windows"],
 				...(pool === 1
 					? []
@@ -2455,8 +2455,8 @@ try {
 			(row) => row.id === "strategy",
 		);
 		check(
-			"the quota-first hint states the real order: soonest reset, then the fuller window",
-			quotaFirst?.hint === "Soonest reset, fuller window first",
+			"the quota-first hint states the real order and warns about prompt caches",
+			quotaFirst?.hint === "Soonest reset, fuller; resets prompt cache",
 			JSON.stringify(quotaFirst),
 		);
 	}
@@ -2471,8 +2471,8 @@ try {
 		const rowsFor = (pool) => settingsRows(session.snapshot, { ...session.view, tab: "settings", settingsProvider: pool });
 		const hintFor = (pool, id) => rowsFor(pool).find((row) => row.id === id)?.hint;
 		check(
-			"S6: stalest-first names the earliest OAuth token expiry, not least-recently-used",
-			hintFor(1, "strategy") === "Soonest token expiry first",
+			"S6: stalest-first names the earliest OAuth token expiry and warns about prompt caches",
+			hintFor(1, "strategy") === "Soonest expiry; may reset prompt cache",
 			hintFor(1, "strategy"),
 		);
 		check(
@@ -2484,8 +2484,8 @@ try {
 		local.config.providers[1].strategy = "round-robin";
 		session.refresh(createCtx());
 		check(
-			"S6: round-robin names the turn boundary it advances at, not every use",
-			hintFor(1, "strategy") === "Advances at turn boundaries",
+			"S6: round-robin names the turn boundary it advances at and warns about prompt caches",
+			hintFor(1, "strategy") === "Advances each turn; may reset prompt cache",
 			hintFor(1, "strategy"),
 		);
 		const roundRobinFrame = text(
@@ -2497,7 +2497,7 @@ try {
 		);
 		check(
 			"S6: the longest new hint fits the description column untruncated at 100 columns",
-			roundRobinFrame.includes("Advances at turn boundaries"),
+			roundRobinFrame.includes("Advances each turn; may reset prompt cache"),
 			roundRobinFrame,
 		);
 	}
@@ -2512,6 +2512,162 @@ try {
 			"L3: providers without a pool are grouped as having a credential, not as /login",
 			list.includes("Credential configured · no pool yet") && !list.includes("Logged in · no pool yet"),
 			list,
+		);
+	}
+
+	{
+		// H4: the Active column keeps ••••last4 at 80–88 columns; full keys wrap instead of disappearing.
+		const local = createController();
+		const session = new KeyGateTuiSession(local);
+		session.refresh(createCtx());
+		const poolsOf = (width, snap = session.snapshot) =>
+			text(renderTui(snap, { ...session.view, tab: "pools", poolsMode: "list" }, { width, height: 40, theme: plainTheme }));
+		const activeMissing = [];
+		for (const width of [80, 84, 88]) {
+			if (!poolsOf(width).includes("● pool: key-2 ••••2222")) activeMissing.push(width);
+		}
+		check(
+			"H4: the Pools Active column keeps ● source ••••last4 at 80–88 columns",
+			activeMissing.length === 0,
+			`missing at ${JSON.stringify(activeMissing)}`,
+		);
+		const loginPools = session.snapshot.pools.map((item) =>
+			item.providerId === "fireworks"
+				? { ...item, activeName: "/login", activeSource: "login", activeMasked: "••••9f3a" }
+				: item,
+		);
+		const loginSnap = { ...session.snapshot, pools: loginPools };
+		const loginMissing = [];
+		for (const width of [80, 84, 88]) {
+			if (!poolsOf(width, loginSnap).includes("● auth.json ••••9f3a")) loginMissing.push(width);
+		}
+		check(
+			"H4: auth.json's masked key stays visible at 80–88 columns",
+			loginMissing.length === 0,
+			`missing at ${JSON.stringify(loginMissing)}`,
+		);
+
+		const LONG_KEY = `K${"0123456789".repeat(10)}Z`; // 102 chars
+		const full = createController();
+		full.config.showFullKeys = true;
+		full.config.providers.find((pool) => pool.name === "fireworks").keys[1].value = LONG_KEY;
+		full.runtimes.get("fireworks").keys[1].value = LONG_KEY;
+		const fullSession = new KeyGateTuiSession(full);
+		fullSession.refresh(createCtx());
+		const pureKeyChunks = (frame) =>
+			frame
+				.split("\n")
+				.map((line) => stripTerminalSequences(line).replace(/^[│╭╮╰╯─\s]+|[│╭╮╰╯─\s]+$/g, ""))
+				.filter((part) => part.length >= 2 && /^[A-Za-z0-9]+$/.test(part) && LONG_KEY.includes(part))
+				.join("");
+
+		let poolsFullOk = true;
+		let poolsDetail = "";
+		for (const width of [80, 84, 88, 100]) {
+			const frame = text(
+				renderTui(fullSession.snapshot, { ...fullSession.view, tab: "pools", poolsMode: "list" }, { width, height: 40, theme: plainTheme }),
+			);
+			if (!frame.includes("● pool: key-2") || frame.includes("••••2222") || pureKeyChunks(frame) !== LONG_KEY) {
+				poolsFullOk = false;
+				poolsDetail += `\n--- ${width} ---\n${frame}`;
+			}
+		}
+		check("H4: showFullKeys wraps the full active key in the Pools row at 80–100 columns", poolsFullOk, poolsDetail);
+
+		let detailOk = true;
+		let detailShot = "";
+		for (const width of [80, 84, 88, 100]) {
+			const frame = text(
+				renderTui(
+					fullSession.snapshot,
+					{ ...fullSession.view, tab: "pools", poolsMode: "detail", detailProvider: "fireworks" },
+					{ width, height: 40, theme: plainTheme },
+				),
+			);
+			const chunks = pureKeyChunks(frame);
+			let prefix = 0;
+			for (let length = LONG_KEY.length; length >= 4; length -= 1) {
+				if (frame.includes(LONG_KEY.slice(0, length))) {
+					prefix = length;
+					break;
+				}
+			}
+			if (prefix < 16 || LONG_KEY.slice(0, prefix) + chunks !== LONG_KEY || frame.includes("••••")) {
+				detailOk = false;
+				detailShot += `\n--- ${width} (prefix ${prefix}, chunks ${chunks.length}) ---\n${frame}`;
+			}
+		}
+		check("H4: showFullKeys wraps the full key in Provider Detail at 80–100 columns", detailOk, detailShot);
+
+		const maskedFrame = text(
+			renderTui(
+				session.snapshot,
+				{ ...session.view, tab: "pools", poolsMode: "detail", detailProvider: "fireworks" },
+				{ width: 80, height: 40, theme: plainTheme },
+			),
+		);
+		check(
+			"H4: showFullKeys OFF still masks keys and never reveals a raw value",
+			maskedFrame.includes("••••2222") && !maskedFrame.includes(KEY_TWO) && !leaked(maskedFrame),
+			maskedFrame,
+		);
+	}
+
+	{
+		// L1: bulk paste preview prints only short human labels before '='; token-like text is masked.
+		const local = createController();
+		const session = new KeyGateTuiSession(local);
+		session.refresh(createCtx());
+		const buffer = [
+			"team-b=sk-live-BBBB2222",
+			"QUJDREVGR0hJSktMTU5PUA=abcdefghijklmnop",
+			"sk-live-AAAA1111=sk-live-CCCC3333",
+			"ABCDEFGHIJKLMNOP=sk-live-DDDD4444",
+		].join("\n");
+		const frame = text(
+			renderTui(
+				session.snapshot,
+				{ ...session.view, tab: "pools", poolsMode: "detail", detailProvider: "fireworks", dialog: { kind: "bulk-paste", provider: "fireworks", buffer } },
+				{ width: 100, height: 40, theme: plainTheme },
+			),
+		);
+		check(
+			"L1: bulk paste preview shows a short human label but masks token-like text before '='",
+			frame.includes("team-b=••••••••") &&
+				frame.includes("••••••••") &&
+				!frame.includes("QUJDREVGR0hJSktMTU5PUA") &&
+				!frame.includes("abcdefghijklmnop") &&
+				!frame.includes("sk-live-AAAA1111") &&
+				!frame.includes("ABCDEFGHIJKLMNOP"),
+			frame,
+		);
+	}
+
+	{
+		// H2/Perf: rotating strategy hints carry the prompt-cache warning; failover keeps the cache.
+		const expected = {
+			failover: "Stays; keeps prompt cache",
+			"round-robin": "Advances each turn; may reset prompt cache",
+			"stalest-first": "Soonest expiry; may reset prompt cache",
+			random: "Random key; may reset prompt cache",
+			"quota-first": "Soonest reset, fuller; resets prompt cache",
+		};
+		const local = createController();
+		const session = new KeyGateTuiSession(local);
+		const hintFor = (strategy) => {
+			local.config.providers[1].strategy = strategy;
+			session.refresh(createCtx());
+			return settingsRows(session.snapshot, { ...session.view, tab: "settings", settingsProvider: 1 }).find(
+				(row) => row.id === "strategy",
+			)?.hint;
+		};
+		const wrong = Object.entries(expected).filter(([strategy, hint]) => hintFor(strategy) !== hint);
+		check(
+			"Perf prompt cache: rotating strategies warn about prompt caches while failover keeps them",
+			wrong.length === 0 &&
+				["round-robin", "random", "stalest-first", "quota-first"].every((strategy) => hintFor(strategy)?.includes("prompt cache")) &&
+				hintFor("failover")?.includes("prompt cache"),
+			JSON.stringify(wrong),
 		);
 	}
 } finally {

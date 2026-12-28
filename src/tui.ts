@@ -77,12 +77,12 @@ const NOTIFICATION_HINTS: Record<NotificationLevel, string> = {
 
 const STRATEGY_ORDER = ["failover", "round-robin", "stalest-first", "random", "quota-first"] as const;
 const STRATEGY_HINTS: Record<string, string> = {
-	failover: "First key until it fails",
-	"round-robin": "Advances at turn boundaries",
+	failover: "Stays; keeps prompt cache",
+	"round-robin": "Advances each turn; may reset prompt cache",
 	// `pickStalest` orders by the earliest `credential.expires`, not by last use.
-	"stalest-first": "Soonest token expiry first",
-	random: "Pick a random live key",
-	"quota-first": "Soonest reset, fuller window first",
+	"stalest-first": "Soonest expiry; may reset prompt cache",
+	random: "Random key; may reset prompt cache",
+	"quota-first": "Soonest reset, fuller; resets prompt cache",
 };
 
 export type AuthKind = "api_key" | "oauth" | "dual" | "none";
@@ -904,6 +904,28 @@ function wrapText(text: string, width: number): string[] {
 	return lines.length > 0 ? lines : [""];
 }
 
+/** Wrap display text on fixed column boundaries, never dropping or truncating a character. */
+function wrapColumns(text: string, columns: number): string[] {
+	if (text === "") return [];
+	const width = Math.max(1, Math.floor(columns));
+	const total = visibleWidth(text);
+	if (total <= width) return [text];
+	const lines: string[] = [];
+	let offset = 0;
+	while (offset < total) {
+		const chunk = sliceByColumn(text, offset, width, true);
+		if (chunk === "") break;
+		lines.push(chunk);
+		offset += Math.max(1, visibleWidth(chunk));
+	}
+	return lines.length > 0 ? lines : [text];
+}
+
+/** Continuation lines for a wrapped display value, indented inside a card row. */
+function wrappedKeyPieces(text: string, columns: number): (readonly Piece[])[] {
+	return wrapColumns(text, columns).map((line) => [plain("    "), { text: line, color: "muted" }]);
+}
+
 // ---------------------------------------------------------------------------
 // Shell and cards: rounded outer shell, rounded inner cards, thin inset rules
 // ---------------------------------------------------------------------------
@@ -1064,7 +1086,7 @@ function gridFields(grid: Grid, card: number, compact: boolean, oauth = false, s
 	if (grid === "pools") {
 		return compact
 			? fitFields(sum(3), [13, 5, 28], [])
-			: fitFields(sum(4), [17, 9, 24, 18], [{ index: 3, max: 6 }, { index: 0, max: 4 }, { index: 2, max: 9999 }]);
+			: fitFields(sum(4), [17, 9, 20, 22], [{ index: 0, max: 5 }, { index: 2, max: 9999 }, { index: 3, max: 9999 }]);
 	}
 	if (grid === "detail") {
 		if (compact) {
@@ -1072,7 +1094,7 @@ function gridFields(grid: Grid, card: number, compact: boolean, oauth = false, s
 		}
 		return fitFields(
 			sum(3),
-			oauth ? [18, 22, 30] : showFullKeys ? [18, 24, 30] : [18, 14, 38],
+			oauth ? [18, 22, 30] : showFullKeys ? [16, 32, 24] : [18, 14, 38],
 			[{ index: 2, max: 9999 }],
 		);
 	}
@@ -1092,7 +1114,15 @@ function formGrid(card: number, compact: boolean): { widths: number[]; gap: numb
 	// The value column can spare one cell; past that the gaps close before a description is cut short.
 	const gap = card - MARKER_WIDTH - natural + 1 >= COLUMN_GAP * 2 ? COLUMN_GAP : 1;
 	// The value keeps room for `[inherit → ON]`; the description gives way only after it does.
-	return { widths: fitFields(card - MARKER_WIDTH - gap * 2, FORM_COLUMNS, [{ index: 2, max: 1 }, { index: 1, max: 9999 }]), gap };
+	const widths = fitFields(card - MARKER_WIDTH - gap * 2, FORM_COLUMNS, [{ index: 2, max: 1 }, { index: 1, max: 9999 }]);
+	// Extra room belongs to the description, not the short value column.
+	const preferredValue = FORM_COLUMNS[2] ?? 16;
+	const extra = Math.max(0, (widths[2] ?? 0) - preferredValue);
+	if (extra > 0) {
+		widths[1] = (widths[1] ?? 0) + extra;
+		widths[2] = (widths[2] ?? 0) - extra;
+	}
+	return { widths, gap };
 }
 
 interface NarrowCell {
@@ -1236,6 +1266,18 @@ function pill(kind: "on" | "off" | "inherit", effective = false): { text: string
 interface Row {
 	pieces: readonly Piece[];
 	selected: boolean;
+	/** Extra lines belonging to this row (same focus/selection), e.g. a wrapped full key. */
+	continuation?: readonly (readonly Piece[])[];
+}
+
+function rowHeight(row: Row): number {
+	return 1 + (row.continuation?.length ?? 0);
+}
+
+function totalRowHeight(rows: readonly Row[]): number {
+	let total = 0;
+	for (const row of rows) total += rowHeight(row);
+	return total;
 }
 
 interface Group {
@@ -1307,13 +1349,16 @@ function minimumHeight(groups: readonly Group[], geo: Geometry, headings: boolea
 	let total = spacers ? Math.max(0, groups.length - 1) : 0;
 	for (const group of groups) {
 		const collapsed = !group.focused && group.rows.length > 0;
-		total += groupFixed(group, geo, headings, true, false) + (collapsed ? 0 : Math.min(group.rows.length, 1));
+		const focused = group.focus >= 0 ? group.rows[group.focus] : group.rows[0];
+		const minimum = focused === undefined ? 0 : rowHeight(focused);
+		total += groupFixed(group, geo, headings, true, false) + (collapsed ? 0 : minimum);
 	}
 	return total;
 }
 
-function allocateRows(groups: readonly Group[], slots: number, collapse: boolean): number[] {
-	const counts = groups.map(() => 0);
+function allocateLines(groups: readonly Group[], slots: number, collapse: boolean): number[] {
+	const budgets = groups.map(() => 0);
+	const usedRows = groups.map(() => 0);
 	const order = groups
 		.map((_, index) => index)
 		.sort((a, b) => Number(groups[b]?.focused === true) - Number(groups[a]?.focused === true) || a - b);
@@ -1325,14 +1370,17 @@ function allocateRows(groups: readonly Group[], slots: number, collapse: boolean
 			if (remaining <= 0) break;
 			const group = groups[index];
 			if (group === undefined || (collapse && !group.focused)) continue;
-			if ((counts[index] ?? 0) < group.rows.length) {
-				counts[index] = (counts[index] ?? 0) + 1;
-				remaining -= 1;
-				progress = true;
-			}
+			const next = group.rows[usedRows[index] ?? 0];
+			if (next === undefined) continue;
+			const height = rowHeight(next);
+			if (height > remaining) continue;
+			budgets[index] = (budgets[index] ?? 0) + height;
+			usedRows[index] = (usedRows[index] ?? 0) + 1;
+			remaining -= height;
+			progress = true;
 		}
 	}
-	return counts;
+	return budgets;
 }
 
 interface RowWindow {
@@ -1341,10 +1389,43 @@ interface RowWindow {
 	hiddenBelow: number;
 }
 
-function windowRows(rows: readonly Row[], focus: number, count: number): RowWindow {
-	const shown = Math.max(0, Math.min(count, rows.length));
-	const start = focus >= 0 ? clamp(focus - Math.floor(shown / 2), 0, Math.max(0, rows.length - shown)) : 0;
-	return { rows: rows.slice(start, start + shown), hiddenAbove: start, hiddenBelow: rows.length - start - shown };
+function windowRows(rows: readonly Row[], focus: number, lineBudget: number): RowWindow {
+	const budget = Math.max(0, Math.floor(lineBudget));
+	if (rows.length === 0 || budget === 0) return { rows: [], hiddenAbove: 0, hiddenBelow: rows.length };
+	const unit = rows.every((row) => rowHeight(row) === 1);
+	if (unit) {
+		const shown = Math.min(budget, rows.length);
+		const start = focus >= 0 ? clamp(focus - Math.floor(shown / 2), 0, Math.max(0, rows.length - shown)) : 0;
+		return { rows: rows.slice(start, start + shown), hiddenAbove: start, hiddenBelow: rows.length - start - shown };
+	}
+	const focusIndex = clamp(focus >= 0 ? focus : 0, 0, rows.length - 1);
+	const focusRow = rows[focusIndex];
+	if (focusRow === undefined) return { rows: [], hiddenAbove: 0, hiddenBelow: rows.length };
+	let start = focusIndex;
+	let end = focusIndex;
+	let used = rowHeight(focusRow);
+	while (used < budget) {
+		const beforeRow = start > 0 ? rows[start - 1] : undefined;
+		const afterRow = end + 1 < rows.length ? rows[end + 1] : undefined;
+		const before = beforeRow === undefined ? Number.POSITIVE_INFINITY : rowHeight(beforeRow);
+		const after = afterRow === undefined ? Number.POSITIVE_INFINITY : rowHeight(afterRow);
+		const preferBefore = beforeRow !== undefined && (afterRow === undefined || focusIndex - start <= end - focusIndex);
+		const fitsBefore = beforeRow !== undefined && used + before <= budget;
+		const fitsAfter = afterRow !== undefined && used + after <= budget;
+		if (preferBefore && fitsBefore) {
+			start -= 1;
+			used += before;
+		} else if (fitsAfter) {
+			end += 1;
+			used += after;
+		} else if (fitsBefore) {
+			start -= 1;
+			used += before;
+		} else {
+			break;
+		}
+	}
+	return { rows: rows.slice(start, end + 1), hiddenAbove: start, hiddenBelow: rows.length - end - 1 };
 }
 
 function moreNote(arrow: "↑" | "↓", count: number, tight: boolean): RailNote {
@@ -1362,9 +1443,13 @@ function joinNotes(left: RailNote | undefined, right: RailNote | undefined): Rai
 	};
 }
 
+function paintRowPieces(theme: TuiTheme, geo: Geometry, pieces: readonly Piece[], selected: boolean): string {
+	const content = exact(paint(theme, pieces), geo.card);
+	return selected ? (theme.bg?.("selectedBg", content) ?? content) : content;
+}
+
 function paintRow(theme: TuiTheme, geo: Geometry, row: Row): string {
-	const content = exact(paint(theme, row.pieces), geo.card);
-	return row.selected ? (theme.bg?.("selectedBg", content) ?? content) : content;
+	return paintRowPieces(theme, geo, row.pieces, row.selected);
 }
 
 function drawCard(
@@ -1391,7 +1476,10 @@ function drawCard(
 		}
 		for (const row of group.lead ?? []) content.push(exact(paint(theme, row), geo.card));
 		if (group.rows.length === 0) for (const row of group.empty ?? []) content.push(exact(paint(theme, row), geo.card));
-		for (const row of shown?.rows ?? []) content.push(paintRow(theme, geo, row));
+		for (const row of shown?.rows ?? []) {
+			content.push(paintRow(theme, geo, row));
+			for (const line of row.continuation ?? []) content.push(paintRowPieces(theme, geo, line, row.selected));
+		}
 		if (pad) content.push(blankCard(geo));
 		for (const line of content) lines.push(cardLine(theme, color, geo, line));
 	}
@@ -1437,7 +1525,10 @@ function drawSection(
 	if (collapsed) return lines;
 	for (const row of group.lead ?? []) lines.push(exact(paint(theme, row), geo.lane));
 	if (group.rows.length === 0) for (const row of group.empty ?? []) lines.push(exact(paint(theme, row), geo.lane));
-	for (const row of shown?.rows ?? []) lines.push(paintRow(theme, geo, row));
+	for (const row of shown?.rows ?? []) {
+		lines.push(paintRow(theme, geo, row));
+		for (const line of row.continuation ?? []) lines.push(paintRowPieces(theme, geo, line, row.selected));
+	}
 	return lines;
 }
 
@@ -1479,12 +1570,12 @@ function drawBody(groups: readonly Group[], geo: Geometry, theme: TuiTheme, budg
 	}
 	const kept: Group[] = [];
 	for (const [index, group] of groups.entries()) if (visible[index] === true) kept.push(group);
-	const counts = allocateRows(kept, Math.max(0, budget - fixed()), collapse);
+	const budgets = allocateLines(kept, Math.max(0, budget - fixed()), collapse);
 	const lines: string[] = [];
 	for (const [index, group] of kept.entries()) {
 		if (index > 0 && spacers) lines.push(blankLane(geo));
 		const collapsed = isCollapsed(group, collapse);
-		const shown = collapsed ? undefined : windowRows(group.rows, group.focus, counts[index] ?? group.rows.length);
+		const shown = collapsed ? undefined : windowRows(group.rows, group.focus, budgets[index] ?? totalRowHeight(group.rows));
 		const drawn = geo.cards
 			? drawCard(group, geo, theme, shown, headings, collapsed, pad)
 			: drawSection(group, geo, theme, shown, collapsed);
@@ -1542,7 +1633,7 @@ function poolsDisplayItems(snapshot: TuiSnapshot): DiscoveredProviderItem[] {
 	});
 }
 
-/** Active marker plus source label; the masked key is one unit that is dropped, never cut. */
+/** Active marker plus source label; the masked key joins it when whole, else a continuation carries it. */
 function activePieces(item: DiscoveredProviderItem, available: number): Piece[] {
 	const source = activeSourceText(item);
 	if (source === undefined) return [{ text: fitText("—", available), color: "dim" }];
@@ -1569,6 +1660,37 @@ function compactPieces(item: DiscoveredProviderItem, available: number): Piece[]
 		{ text: mark, color: "accent" },
 		...(mask === undefined ? [] : [plain(" "), { text: mask, color: "muted" }]),
 	];
+}
+
+/** Secondary key line(s) for a wide Pools row whose active key cannot fit the Active column. */
+function activeKeyContinuation(
+	item: DiscoveredProviderItem,
+	available: number,
+	cardWidth: number,
+): readonly (readonly Piece[])[] {
+	const source = activeSourceText(item);
+	const mask = item.activeMasked;
+	if (source === undefined || mask === undefined) return [];
+	const mark = `● ${source}`;
+	if (visibleWidth(mark) <= available && visibleWidth(mark) + 1 + visibleWidth(mask) <= available) return [];
+	return wrappedKeyPieces(cleanText(mask), cardWidth - 4);
+}
+
+/** Compact cards show the whole active unit on a secondary line when it cannot share Availability. */
+function compactKeyContinuation(
+	item: DiscoveredProviderItem,
+	available: number,
+	cardWidth: number,
+): readonly (readonly Piece[])[] {
+	const source = activeSourceText(item);
+	if (source === undefined) return [];
+	const counts = poolCountsPieces(item, available);
+	const mask = item.activeMasked;
+	const mark = `● ${source}`;
+	const unitWidth = visibleWidth(mark) + (mask === undefined ? 0 : 1 + visibleWidth(mask));
+	if (visibleWidth(piecesText(counts)) + 3 + unitWidth <= available) return [];
+	const text = cleanText(mask === undefined ? mark : `${mark} ${mask}`);
+	return wrappedKeyPieces(text, cardWidth - 4);
 }
 
 /** Narrow columns in the card grid's reading order: name, kind, availability, active source, masked key. */
@@ -1610,30 +1732,36 @@ function poolCardRow(item: DiscoveredProviderItem, selected: boolean, geo: Geome
 		};
 	}
 	if (geo.compact) {
+		const availability = fields[2] ?? 28;
+		const continuation = compactKeyContinuation(item, availability, geo.card);
 		return {
 			selected,
 			pieces: fieldRow(
 				[
 					textField(fields[0] ?? 13, name, "text", selected),
 					textField(fields[1] ?? 5, poolKindLabel(item.poolKind, true), "muted"),
-					field(fields[2] ?? 28, (available) => compactPieces(item, available)),
+					field(availability, (available) => compactPieces(item, available)),
 				],
 				selected,
 			),
+			...(continuation.length > 0 ? { continuation } : {}),
 		};
 	}
 
+	const activeWidth = fields[3] ?? 22;
+	const continuation = activeKeyContinuation(item, activeWidth, geo.card);
 	return {
 		selected,
 		pieces: fieldRow(
 			[
 				textField(fields[0] ?? 17, name, "text", selected),
 				textField(fields[1] ?? 9, poolKindLabel(item.poolKind, false), "muted"),
-				field(fields[2] ?? 24, (available) => poolCountsPieces(item, available)),
-				field(fields[3] ?? 18, (available) => activePieces(item, available)),
+				field(fields[2] ?? 20, (available) => poolCountsPieces(item, available)),
+				field(activeWidth, (available) => activePieces(item, available)),
 			],
 			selected,
 		),
+		...(continuation.length > 0 ? { continuation } : {}),
 	};
 }
 
@@ -1828,16 +1956,30 @@ function entryNarrowCells(entry: EntryView, selected: boolean): NarrowCell[] {
 function entryCardRow(entry: EntryView, selected: boolean, geo: Geometry, showFullKeys = false): Row {
 	const oauth = entry.kind === "oauth";
 	const fields = gridFields("detail", geo.card, geo.compact, oauth, showFullKeys);
+	const keyWidth = fields[1] ?? 8;
+	const keyText = cleanText(entryDetail(entry));
+	let keyField: Field;
+	let continuation: readonly (readonly Piece[])[] = [];
+	if (!oauth && showFullKeys && visibleWidth(keyText) > keyWidth) {
+		const first = sliceByColumn(keyText, 0, Math.max(1, keyWidth), true);
+		const consumed = visibleWidth(first);
+		const rest = sliceByColumn(keyText, consumed, Math.max(0, visibleWidth(keyText) - consumed), true);
+		keyField = field(keyWidth, () => [{ text: first, color: "muted" }]);
+		continuation = wrappedKeyPieces(rest, geo.card - 4);
+	} else {
+		keyField = textField(keyWidth, keyText, "muted");
+	}
 	return {
 		selected,
 		pieces: fieldRow(
 			[
 				textField(fields[0] ?? 14, cleanText(entry.name), "text", selected),
-				textField(fields[1] ?? 8, entryDetail(entry), "muted"),
+				keyField,
 				field(fields[2] ?? 24, (available) => entryStatus(entry, available).pieces),
 			],
 			selected,
 		),
+		...(continuation.length > 0 ? { continuation } : {}),
 	};
 }
 
@@ -2314,9 +2456,23 @@ export const EDITING_MASK = "••••••••";
 
 /**
  * Masked preview of one raw line, judged by the parser that would save it: a line the parser
- * accepts shows the fixed mask (with its label in labeled mode); in raw mode nothing is ever
+ * accepts shows the fixed mask (with a short human label in labeled mode); in raw mode nothing is ever
  * read as a label, comments are keys, and short lines become bullets.
  */
+const PREVIEW_LABEL_MAX = 24;
+const PREVIEW_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9 ._-]*$/;
+const PREVIEW_LABEL_SECRET_RE = /^(?:sk|pk|rk|ak|fw|xai|gsk|ghp|gho|github_pat|aiza|akia|eyj)/i;
+const PREVIEW_LABEL_WORDS_RE = /^[a-z0-9]+(?:[-_. ][a-z0-9]+)+$/;
+
+/** A short human label is safe to preview; token-like text before `=` is masked. */
+function previewLabel(raw: string): string {
+	const label = cleanText(raw);
+	if (label === "" || label.length > PREVIEW_LABEL_MAX || !PREVIEW_LABEL_RE.test(label)) return "";
+	if (PREVIEW_LABEL_SECRET_RE.test(label)) return "";
+	if (label.length > 12 && !PREVIEW_LABEL_WORDS_RE.test(label)) return "";
+	return label;
+}
+
 function previewLine(raw: string, rawMode = false): Piece[] {
 	const line = raw.trim();
 	if (line === "") return [];
@@ -2325,7 +2481,7 @@ function previewLine(raw: string, rawMode = false): Piece[] {
 	if (saved === undefined) return [{ text: "••••", color: "muted" }];
 	if (rawMode) return [{ text: EDITING_MASK, color: "muted" }];
 	const eq = line.indexOf("=");
-	const label = eq >= 0 ? cleanText(line.slice(0, eq).trim()) : "";
+	const label = eq >= 0 ? previewLabel(line.slice(0, eq)) : "";
 	return label === ""
 		? [{ text: EDITING_MASK, color: "muted" }]
 		: [{ text: label, color: "text" }, { text: "=", color: "dim" }, { text: EDITING_MASK, color: "muted" }];

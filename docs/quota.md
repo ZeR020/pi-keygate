@@ -103,7 +103,8 @@ response is never attributed to a guessed pool:
 - within that pool only the entry **in effect** is refreshed, on the pool's TTL;
 - a `quota-first` pool additionally reads each entry **once** while it has no reading. That is an
   initialisation, not a refresh: an ordering cannot rank an entry it has never read. After that pass a
-  non-active entry is never re-read.
+  non-active entry is not refreshed routinely; the exception is a spent balance reading, which is
+  re-probed once it ages past the staleness window so a topped-up balance can rejoin rotation.
 
 So a non-active entry's reading ages on purpose: ordering is as of the last time each entry was read,
 not as of now. A window whose `resetAt` is already at or before now is stale — the reading belongs to
@@ -304,8 +305,10 @@ billing fact, about spending an allowance).
   later, it never excludes one. An entry with no reading is picked as `round-robin` would pick it —
   except that an entry whose primary bucket is known spent (`exhausted: true`, `usedPct >= 100`, or
   `remaining <= 0`, even a balance with no reset time) is excluded from the fallback too, so the
-  picker never selects a zero-balance key when nothing ranks. An *aged* reading is still a reading,
-  so it still orders until that entry is read again.
+  picker never selects a zero-balance key when nothing ranks. A balance exclusion is trusted only
+  while its reading is fresh: after the staleness window the entry is re-probed, so a topped-up
+  balance returns without `/keygate quota --all`. An *aged* window reading is still a reading and
+  still orders until that entry is read again.
 
 ## `/keygate quota`, and the footer
 
@@ -336,8 +339,9 @@ that — the rules and what the order does and does not mean are under
 [`quota-first`](#the-quota-first-strategy) above. Other buckets follow the primary reading, and
 `[headers]` or `[endpoint]` says which source produced it (the most recent one, for a merged reading).
 A cached row is shown exactly as it was read, with no age marker: after the first pass only the entry
-in effect is kept current, so a non-active row can be hours old, and that number is what the ordering
-ranks on until something promotes the entry. `--all` is how every row is made current at once. A failed
+in effect is kept current (plus a stale spent balance re-probed after the staleness window), so a
+non-active row can be hours old, and that number is what the ordering ranks on until something promotes
+the entry. `--all` is how every row is made current at once. A failed
 probe prints its reason instead of an empty row; the footer follows the same rule, showing no line
 rather than a line of zeroes.
 

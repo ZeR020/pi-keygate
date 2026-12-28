@@ -37,7 +37,6 @@ import type {
 	TriggerPolicy,
 } from "./types.ts";
 import { STORED_LOGIN_ALIASES, STORED_LOGIN_LABEL, STORED_LOGIN_NAME, STORED_LOGIN_SHORT } from "./types.ts";
-import { promptMaskedKey } from "./tui.ts";
 
 // ---------------------------------------------------------------------------
 // Subcommands & parsing
@@ -767,7 +766,7 @@ async function handleStatus(
 		const source = authSource(ctx, provider);
 		const login = rt.storedLogin;
 		const onLogin = login !== undefined && rt.installed?.name === STORED_LOGIN_NAME;
-		const installed = rt.installed !== undefined;
+		const installed = onLogin || current !== undefined;
 		// For a keys pool the source line says in words where the key in use comes from.
 		const sourceLabel =
 			rt.kind === "keys" ? (onLogin ? STORED_LOGIN_LABEL : installed ? "pool (pi-keygate.json)" : source) : source;
@@ -939,6 +938,8 @@ async function handleKeysAdd(
 	// Never `ctx.ui.input` for a secret: it renders what is typed, so the key would sit on
 	// screen, in scrollback and in recordings. The masked prompt shows nothing of the key
 	// while it is entered; the whole line is the key — one containing `=` is never cut in two.
+	// Loaded on demand so headless commands (/keygate status, etc.) never pull in the TUI.
+	const { promptMaskedKey } = await import("./tui.ts");
 	const prompt = await promptMaskedKey(ctx, {
 		title: `API key for ${poolName}${requestedName ? `/${requestedName}` : ""}`,
 	});
@@ -1677,9 +1678,7 @@ async function handleQuota(
 			active: rt.installed?.name === key.name,
 			snapshot: key.quota,
 			error: (() => {
-				const raw =
-					controller.quotaErrorFor?.(rt.providerId, key.name) ??
-					(key.quota === undefined ? rt.quotaError : undefined);
+				const raw = controller.quotaErrorFor?.(rt.providerId, key.name);
 				return raw === undefined ? undefined : sanitizeErrorText(raw);
 			})(),
 		}));

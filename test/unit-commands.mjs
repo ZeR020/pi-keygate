@@ -1904,10 +1904,11 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 	// The pool key's probe failed with 401; auth.json is never probed, so it has no error of its own.
 	const failed = await run(onLogin({}, { quotaError: "HTTP 401" }));
 	check(
-		"S4: a pool-wide probe error stays on the pool's own rows and header, never on the auth.json row",
-		/^ {2}pool-key\s+ERR: HTTP 401$/m.test(failed) &&
+		"S4: a pool-wide probe error stays in the header, never on unrelated rows",
+		/^ {2}pool-key\s+no reading yet$/m.test(failed) &&
 			/^▶ auth\.json\s+no reading yet$/m.test(failed) &&
-			/last probe failed: HTTP 401/.test(failed),
+			/last probe failed: HTTP 401/.test(failed) &&
+			!failed.includes("ERR:"),
 		failed,
 	);
 	check(
@@ -2069,6 +2070,84 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 	check("completions: the scoped --all is unchanged", JSON.stringify(scoped) === JSON.stringify(["quota fireworks --all"]), JSON.stringify(scoped));
 	const other = commandCompletions("status --", pools);
 	check("completions: no other subcommand gains an unscoped --all", other === null, JSON.stringify(other));
+}
+
+
+// ---------------------------------------------------------------------------
+// L2: each quota row shows only its own probe error; the pool header keeps rt.quotaError
+// ---------------------------------------------------------------------------
+{
+	const quotaBlock = { from: "headers", quotas: [{ id: "credits", kind: "balance", unit: "usd", remaining: "x" }] };
+	const config = makeConfig([
+		{
+			name: "fireworks",
+			kind: "keys",
+			keys: [
+				{ name: "key-1", value: "sk-one-1111" },
+				{ name: "key-2", value: "sk-two-2222" },
+			],
+		},
+	]);
+	setupScenario(config);
+	const rt = runtimeState(
+		"fireworks",
+		"keys",
+		[keyState("key-1", "sk-one-1111"), keyState("key-2", "sk-two-2222")],
+		{ quota: quotaBlock, quotaError: "HTTP 500" },
+	);
+	const env = makeCtx();
+	const { controller } = makeController({ config, runtimes: new Map([["fireworks", rt]]) });
+	controller.quotaErrorFor = (providerId, entryName) =>
+		providerId === "fireworks" && entryName === "key-1" ? "GET https://api.example/usage?key=sk-secret-1234 failed" : undefined;
+	await handleKeyGateCommand("quota fireworks", env.ctx, controller);
+	const output = env.notifications.map((entry) => entry.message).join("\n");
+	check(
+		"L2: only the failed entry's row carries its own sanitized probe error",
+		/last probe failed: HTTP 500/.test(output) &&
+			/^ {2}key-1\s+ERR: GET https:\/\/api\.example.*failed$/m.test(output) &&
+			/^ {2}key-2\s+no reading yet$/m.test(output) &&
+			!output.includes("sk-secret-1234"),
+		output,
+	);
+}
+
+// ---------------------------------------------------------------------------
+// M5: a stale __stored_login__ pointer after /logout is not reported as installed
+// ---------------------------------------------------------------------------
+{
+	const config = makeConfig([{ name: "fireworks", kind: "keys", keys: [{ name: "key-1", value: "opaque-pool-aaaa" }] }]);
+	setupScenario(config);
+	const providers = { fireworks: { id: "fireworks", auth: { apiKey: {} } } };
+	const env = makeCtx({ providers, statuses: { fireworks: { configured: false, source: "none" } } });
+	const stale = runtimeState("fireworks", "keys", [keyState("key-1", "opaque-pool-aaaa")], {
+		currentIndex: 0,
+		installed: { name: "__stored_login__", fingerprint: "f", owned: false },
+		storedLogin: undefined,
+	});
+	const { controller } = makeController({ config, runtimes: new Map([["fireworks", stale]]) });
+	await handleKeyGateCommand("status", env.ctx, controller);
+	const output = env.notifications.find((entry) => entry.message.includes("active ("))?.message ?? "";
+	check(
+		"M5: a stale __stored_login__ pointer after /logout reports installed: no",
+		output.includes("active: (none)") &&
+			output.includes("installed: no") &&
+			!output.includes("source: pool (pi-keygate.json)") &&
+			output.includes("source: none"),
+		output,
+	);
+}
+
+// ---------------------------------------------------------------------------
+// Perf H2: commands.ts never statically imports tui.ts; key entry loads it on demand
+// ---------------------------------------------------------------------------
+{
+	const source = readFileSync(new URL("../src/commands.ts", import.meta.url), "utf8");
+	check(
+		"Perf H2: commands.ts has no eager tui.ts import and loads it dynamically inside key entry",
+		!/^\s*import\s+[^;\n]*from\s+["']\.\/tui\.ts["']/m.test(source) &&
+			/await import\(\s*["']\.\/tui\.ts["']\s*\)/.test(source),
+		source.slice(0, 2500),
+	);
 }
 
 // ---------------------------------------------------------------------------

@@ -55,7 +55,7 @@ Top-level fields:
 | `overloadedCooldownMs` | `30000` | Provider-wide pause on `529` / overloaded responses (no key change). Non-negative whole number, as above. |
 | `leases` | `true` | Global default for cross-process entry leases. |
 | `useStoredLoginFirst` | `true` | Global default for `keys` pools: spend pi's stored `auth.json` API key before the pool's own keys — see [`auth.json` first](#authjson-first). |
-| `showFullKeys` | `false` | Reveal full API keys in the local TUI (Pools row and Provider Detail) and `/keygate status`. Never affects trace logs, notifications, errors, or masked key entry. |
+| `showFullKeys` | `false` | Reveal full API keys in the local TUI (Pools row and Provider Detail) and `/keygate status`. Long keys wrap onto continuation lines in the TUI instead of truncating; never affects trace logs, notifications, errors, or masked key entry. |
 | `notifications` | `"all"` | `"all"`, `"quiet"`, or `"silent"` — see [commands.md](commands.md#notifications). |
 
 ## `auth.json` first
@@ -179,7 +179,7 @@ per provider when you want 429 failover (common for OAuth subscription pools).
    `spend_limit_reached`, `usage_not_included`, `credit_balance_exhausted`,
    `organization_usage_limit_exceeded`, `billing_not_active`, `billing_hard_limit_reached`,
    `insufficient_quota`, any `*_spend_limit_exceeded` code, or `"You have hit your ChatGPT usage limit"`
-   → quota, honoring `resets_at` / `"Try again in ~N min"` for cooldown. Generic `429` → rate-limited;
+   → quota, honoring `resets_at` / `"Try again in ~N min"` for cooldown (parsed delays capped at 7 days). Generic `429` → rate-limited;
    policy/region/eligibility/route `403` codes (`subscription_sharing_user_not_eligible`,
    `subscription_sharing_route_not_supported`, `chatpass_v2_*`, unsupported country/region) → **ignore**;
    other `401`/`403` → unauthorized; terminal refresh errors → refresh-failed. `accountId` is preserved
@@ -213,7 +213,7 @@ per provider when you want 429 failover (common for OAuth subscription pools).
 8. **`openrouter`** (built-in): parses `error_type`, `limit_source`, `reason`, and `provider_code` fields
    safely from serialized JSON. `401` / authentication / exact 401 messages (including statusless) →
    unauthorized; `402` in-flight budget and request-affordability errors → **ignore**, other `402` →
-   quota; `403` `openrouter_key_limit` with `resets_at` → rate-limited with reset cooldown, without a
+   quota; `403` `openrouter_key_limit` with `resets_at` → rate-limited with reset cooldown (capped at 7 days), without a
    reset → quota, all other `403` (moderation/policy/budget/routing) → **ignore** (never unauthorized);
    `429` with `X-Should-Retry: false` or request-too-large → **ignore**, upstream `provider_code` →
    overloaded, otherwise rate-limited without falling into generic billing-text depletion; `503`
@@ -228,9 +228,10 @@ per provider when you want 429 failover (common for OAuth subscription pools).
    `API key not valid`, `401` / `UNAUTHENTICATED`, `403` leaked or blocked key → unauthorized; `402` /
    Prepay depletion wording or `429` monthly spending cap → quota; `FREE_TIER_VERIFICATION_REQUIRED` /
    `400` free tier unavailable in country / `429` `limit: 0` → **ignore**; `403` billing/project denial →
-   **ignore**; `429` / `RESOURCE_EXHAUSTED` `PerDay` or daily `quota_exceeded` → rate-limited with
-   cooldown until next midnight Pacific, other `429`/`RESOURCE_EXHAUSTED` → rate-limited with
-   `RetryInfo.retryDelay` / `Please retry in Xs` cooldown (falling back to the config default when absent);
+   **ignore**; `429` / `RESOURCE_EXHAUSTED` with `PerDay` or `daily quota` wording → rate-limited with
+   cooldown until next midnight Pacific; other `429`/`RESOURCE_EXHAUSTED` (including a short
+   `quota_exceeded` code without a daily reset) → rate-limited with `RetryInfo.retryDelay` /
+   `Please retry in Xs` cooldown (falling back to the config default when absent);
    `503` / `UNAVAILABLE` / high-demand / overloaded → overloaded; `400` malformed / `404` / `409` / `499` /
    `500` / `501` / `504` → **ignore**. **Scope:** Gemini quotas and billing are per project/billing
    account, not per API key, so rotation only helps when pooled keys belong to distinct projects or
@@ -239,7 +240,8 @@ per provider when you want 429 failover (common for OAuth subscription pools).
     credit/spending/entitlement exhaustion (team credits or monthly spending limit, Grok subscription
     wording, `personal-team-blocked:spending-limit`, `free-usage-exhausted`, no credits) → quota;
     `400` incorrect/invalid API key → unauthorized 400; ordinary `401`/`403` → unauthorized; `429`
-    `Requests per Minute (actual/limit): 0/0` → quota, other `429` → rate-limited; other statuses fall
+    `Requests per Minute (actual/limit): 0/0` → rate-limited (not permanent `quota`), other `429` →
+    rate-limited; other statuses fall
     through. **Notes:** credit limits can be team-scoped, so a keys pool on one exhausted team will
     bench each key as it is tried; Pi's OpenAI SDK path strips xAI's flat `code` field, so the adapter
     matches status plus human-readable message text.
@@ -307,7 +309,7 @@ independent of strategy and still applies.
 | `"round-robin"` | Advance to the next available entry at each turn boundary; keeps OAuth accounts exercised/refreshed. |
 | `"stalest-first"` | Serve the available account whose OAuth token expires soonest. `accounts` pools only; on `keys` warns and behaves as `round-robin`. |
 | `"random"` | Uniformly random available entry other than current. |
-| `"quota-first"` | Serve the entry whose primary quota is most urgent to spend: soonest-resetting window, then fuller window, then largest balance. Needs a `quota` block; initializes with one probe per entry, then refreshes only the active entry. |
+| `"quota-first"` | Serve the entry whose primary quota is most urgent to spend: soonest-resetting window, then fuller window, then largest balance. Needs a `quota` block; initializes with one probe per entry, then refreshes the active entry (and re-probes a spent balance reading after the staleness window). |
 
 Rules that hold for every strategy:
 
@@ -325,6 +327,12 @@ Rules that hold for every strategy:
   while a rotated-in replacement awaits its retry turn.
 - **Strategy advancement respects notifications:** swap notices appear at `notifications: "all"`
   (routine), hidden in `quiet`/`silent`. Trace records `advance <provider> <from> -> <to> (<strategy>)`.
+
+**Prompt caches:** `failover` holds the same credential until it fails, so provider prompt caches stay
+intact. The rotating strategies (`round-robin`, `random`, `stalest-first`, `quota-first`) switch entries
+at turn boundaries; providers scope prompt caches by API key, account, or project, so rotations may reset
+the provider's prompt cache and increase latency and token cost. Prefer `failover` when prompt-cache
+reuse matters.
 
 ## Leases — one credential per concurrent worker
 

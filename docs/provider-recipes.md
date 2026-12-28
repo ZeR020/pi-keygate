@@ -15,13 +15,17 @@ and the cost model are in [quota.md](quota.md).
 | `river` | Allows keys over stored pseudo-OAuth; `402` quota; `503` provider-wide overloaded; `429` rate-limited; `401`/`403` unauthorized; status-less `insufficient_funds` / `Invalid API key` fallbacks. |
 | `neuralwatt` | Distinguishes `402` `economic_hold_exceeded`/scoped allowance (ignore) from real balance depletion (quota); `429 tpm_uncached_request_too_large` → ignore (never rotate/continue); `503 fleet_capacity`/`model_overloaded` → overloaded (no key rotation); other `429`/`503` → rate-limited; free `X-Allowance-Remaining-USD` header. |
 | `fireworks` | Low-balance `402` throttles and `429`/`503` → rate-limited. Explicit depletion, other `402`s and `412` `Account … is suspended` → quota; other `412` ignored. |
-| `openai-codex` | ChatGPT usage-limit and billing/spend `429` codes → quota with reset cooldown; generic `429` → rate-limited; policy/region/route `403` → ignore; preserves `accountId`. |
+| `openai-codex` | ChatGPT usage-limit and billing/spend `429` codes → quota with reset cooldown (capped at 7 days); generic `429` → rate-limited; policy/region/route `403` → ignore; preserves `accountId`. |
 | `openai` | ChatGPT subscription usage-limit and billing/spend `429` codes → quota; generic `429` → rate-limited; policy/region/route `403` → ignore; preserves `clientId`/`scopes` and clears stale API-key overlays on accounts pools. |
 | `deepseek` | `402`/balance wording → quota; `401`/auth wording → unauthorized; `429`/`rate_limit_reached` → rate-limited; `503`/overload wording → overloaded; `403` ignored; other `4xx`/`5xx` fall through to ignore. |
 | `anthropic` | `429`/statusless spend-limit codes and `400` specified/workspace usage-limit or low credit balance → quota; `402` quota; CORS `401` ignored; auth → unauthorized; linked-billing/policy/config `403` ignored, other `403` unauthorized; other `429` rate-limited; overloaded. |
-| `openrouter` | Auth/401 → unauthorized; transient in-flight/affordability `402` ignored, other `402` quota; key-limit `403` with reset rate-limited, without reset quota, all other `403` ignored; non-retryable 429 ignored, upstream `provider_code` overloaded, else rate-limited; 503 overloaded vs routing ignored; explicit ignores and statusless mid-stream fallbacks. |
-| `google` | JSON envelope extraction; invalid/leaked/blocked key → unauthorized; 402/Prepay/monthly cap → quota; free-tier verification/country/`limit: 0` ignored; billing/project 403 ignored; `429` PerDay midnight-Pacific cooldown vs PerMinute/RetryInfo cooldown; 503 overloaded; listed 4xx/5xx ignored. |
-| `xai` | Negated billing wording stripped; explicit credit/spending/entitlement exhaustion (team monthly limit, Grok subscription, free-usage) → quota; 400 invalid key → unauthorized; 401/403 unauthorized; 429 RPM `0/0` → quota, ordinary 429 rate-limited. |
+| `openrouter` | Auth/401 → unauthorized; transient in-flight/affordability `402` ignored, other `402` quota; key-limit `403` with reset rate-limited (cooldown capped at 7 days), without reset quota, all other `403` ignored; non-retryable 429 ignored, upstream `provider_code` overloaded, else rate-limited; 503 overloaded vs routing ignored; explicit ignores and statusless mid-stream fallbacks. |
+| `google` | JSON envelope extraction; invalid/leaked/blocked key → unauthorized; 402/Prepay/monthly cap → quota; free-tier verification/country/`limit: 0` ignored; billing/project 403 ignored; `429` PerDay/daily wording midnight-Pacific cooldown, other `429` (including short `quota_exceeded`) rate-limited with RetryInfo/`Please retry in` cooldown; 503 overloaded; listed 4xx/5xx ignored. |
+| `xai` | Negated billing wording stripped; explicit credit/spending/entitlement exhaustion (team monthly limit, Grok subscription, free-usage) → quota; 400 invalid key → unauthorized; 401/403 unauthorized; 429 RPM `0/0` → rate-limited (not permanent `quota`), ordinary 429 rate-limited. |
+
+> **Reset cooldown ceiling:** OpenAI-Codex and OpenRouter reset times (`resets_at`, `resets_in_seconds`,
+> `Try again in …`) are clamped to at most 7 days, so a malformed or far-future timestamp cannot bench an
+> account indefinitely.
 
 > **Anthropic subscription 429 limitation:** 5-hour/weekly usage-limit `429`s share the ordinary throttle
 > body and are distinguished only by `anthropic-ratelimit-unified-*` headers, which Pi does not pass into
@@ -156,7 +160,8 @@ bucket that some plans never populate: the reading is simply absent until the pl
 One caution about this endpoint. It is the endpoint Claude Code itself uses, and community clients cache
 it for minutes rather than seconds, so a pool of logins should not be asking it often. A `quota-first`
 pool reads every account once at session start — that one-time pass is what gives the ordering numbers
-to compare — and only the entry in effect after that, so the steady cost is one request a minute. The
+to compare — and only the entry in effect after that (a spent balance reading is re-probed once it ages
+past the staleness window, so a top-up is noticed), so the steady cost is one request a minute. The
 initialisation still spends one request per account, which is why `ttlMs` (300000 is a common choice)
 is worth raising once a pool has more than a couple of logins.
 
