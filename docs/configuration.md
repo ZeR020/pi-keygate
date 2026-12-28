@@ -36,7 +36,7 @@ fields. `identityPath` applies only to `accounts` pools; `takeoverOAuth` only to
 | `accounts` | `[]` | OAuth logins `{ name, credential }`. Mutually exclusive with `keys`. |
 | `triggers` | inherit global | Per-provider trigger overrides: `quota`, `rateLimit`, `authError`, `refreshFailed` (booleans). Merged over top-level `triggers`; omit a key to inherit. |
 | `takeoverOAuth` | `false` | `keys` pool only: inject pooled keys even when pi holds a stored OAuth login for that provider. On an `accounts` pool it is ignored with a warning, the TUI does not offer it, and `/keygate` refuses to set it. |
-| `useStoredLoginFirst` | top-level `useStoredLoginFirst` (`true`) | `keys` pool only: spend pi's stored `/login` API key (auth.json) before the pool's own keys — see [pi's `/login` key first](#pis-login-key-first). On an `accounts` pool it is ignored with a warning, the TUI does not offer it, and `/keygate` refuses to set it. |
+| `useStoredLoginFirst` | top-level `useStoredLoginFirst` (`true`) | `keys` pool only: spend pi's stored `auth.json` API key before the pool's own keys — see [`auth.json` first](#authjson-first). On an `accounts` pool it is ignored with a warning, the TUI does not offer it, and `/keygate` refuses to set it. |
 | `rotateOnQuota` | — | Legacy alias for `triggers.quota` (boolean). Prefer `triggers`. It applies only while `triggers.quota` is absent for that provider: beside a modern value it is ignored with a warning, and setting or clearing `triggers.quota` through the TUI or `/keygate triggers` removes the legacy property. |
 | `rotationTriggers` | — | Extra error regex patterns per reason — see [Custom triggers](#custom-triggers). |
 | `strategy` | `"failover"` | Turn-boundary selection strategy — see [Strategies](#strategies). |
@@ -54,21 +54,22 @@ Top-level fields:
 | `cooldownMs` | `60000` | Cooldown for temporary rate-limit / auth / OAuth quota failures. Non-negative whole number, as above. |
 | `overloadedCooldownMs` | `30000` | Provider-wide pause on `529` / overloaded responses (no key change). Non-negative whole number, as above. |
 | `leases` | `true` | Global default for cross-process entry leases. |
-| `useStoredLoginFirst` | `true` | Global default for `keys` pools: spend pi's stored `/login` API key before the pool's own keys — see [pi's `/login` key first](#pis-login-key-first). |
+| `useStoredLoginFirst` | `true` | Global default for `keys` pools: spend pi's stored `auth.json` API key before the pool's own keys — see [`auth.json` first](#authjson-first). |
+| `showFullKeys` | `false` | Reveal full API keys in the local TUI (Pools row and Provider Detail) and `/keygate status`. Never affects trace logs, notifications, errors, or masked key entry. |
 | `notifications` | `"all"` | `"all"`, `"quiet"`, or `"silent"` — see [commands.md](commands.md#notifications). |
 
-## pi's `/login` key first
+## `auth.json` first
 
 With `useStoredLoginFirst` (default `true`, keys pools only), the API key pi itself stores for a
-provider — what `/login` wrote to `auth.json` — is the pool's **first** source. While it can serve,
+provider in `auth.json` (what `/login` writes) is the pool's **first** source. While it can serve,
 keygate installs **no runtime overlay** and pi uses its own key directly. Nothing is copied into
-`pi-keygate.json` or `pi-keygate-state.json`: auth.json is only ever read.
+`pi-keygate.json` or `pi-keygate-state.json`: `auth.json` is only ever read.
 
-The `/login` key is not a pool entry. It is skipped when pi has none, when the value is the anonymous
+That stored key is not a pool entry. It is skipped when pi has none, when the value is the anonymous
 `-` placeholder, or when the pool already holds that same key (no double counting). A manual pin
 (`/keygate account`) wins over it until the pinned key fails, a reload, a reset or a new session.
 
-When the `/login` key fails:
+When that key fails:
 
 - **Credits exhausted** (the pool's quota trigger): it is recorded in `pi-keygate-state.json` under
   the virtual entry `__stored_login__` with `pool: "login"` and a non-secret SHA-256 fingerprint, and
@@ -77,9 +78,10 @@ When the `/login` key fails:
 - **Temporary failure** (401/403, or 429 when the rate-limit trigger is on): it is benched for the
   rest of the session only.
 
-Either way keygate goes straight to the pool's first live key. `/keygate enable <provider> /login`
-(or `--all`) clears the bench and returns the `/login` key to first priority. Setting
-`useStoredLoginFirst: false` (globally or on one pool) restores pool-first routing.
+Either way keygate goes straight to the pool's first live key. `/keygate enable <provider> auth.json`
+(or `--all`) clears the bench and returns the `auth.json` key to first priority; the old `/login` and
+`login` aliases still work internally. Setting `useStoredLoginFirst: false` (globally or on one pool)
+restores pool-first routing.
 
 ## Runtime state (`pi-keygate-state.json`)
 

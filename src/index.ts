@@ -2050,7 +2050,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				const cleared = clearExhausted(rt.providerId, STORED_LOGIN_NAME);
 				if (!cleared.ok) notifyStateError(cleared.error);
 				rememberClearedExhausted(rt.providerId, STORED_LOGIN_NAME);
-				trace(`cleared exhausted ${rt.providerId} ${STORED_LOGIN_NAME} (/login key replaced; fingerprint mismatch)`);
+				trace(`cleared exhausted ${rt.providerId} ${STORED_LOGIN_NAME} (auth.json key replaced; fingerprint mismatch)`);
 			} else {
 				bench = { ...record };
 			}
@@ -2110,7 +2110,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		// This process no longer serves with the pool key it had claimed.
 		releaseCurrentLease(rt);
 		markLoginInstalled(rt);
-		trace(`login ${rt.providerId} -> pi's /login key (no overlay)`);
+		trace(`login ${rt.providerId} -> auth.json (no overlay)`);
 		return true;
 	}
 
@@ -2454,18 +2454,33 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 
 	async function seedQuotaFromCache(providerId?: string): Promise<boolean> {
 		if (!config) return false;
-		const pools = [...runtimes.values()].filter(
-			(rt) =>
-				(providerId === undefined || rt.providerId === providerId) &&
-				rt.quota !== undefined &&
-				quotaHasSource(rt.quota, "endpoint"),
-		);
+		const lifecycle = lifecycleEpoch;
+		const pools = [...runtimes.values()]
+			.filter(
+				(rt) =>
+					(providerId === undefined || rt.providerId === providerId) &&
+					rt.quota !== undefined &&
+					quotaHasSource(rt.quota, "endpoint"),
+			)
+			.map((rt) => ({
+				rt,
+
+				quotaKey: quotaConfigKey(rt.quota),
+			}));
 		if (pools.length === 0) return false;
 		const cache = await quotaCacheStore();
-		if (!cache) return false;
+		if (!cache || lifecycleEpoch !== lifecycle) return false;
 		const now = Date.now();
 		let anySeeded = false;
-		for (const rt of pools) {
+		for (const { rt, quotaKey } of pools) {
+			if (
+				lifecycleEpoch !== lifecycle ||
+				runtimes.get(rt.providerId) !== rt ||
+
+				quotaConfigKey(rt.quota) !== quotaKey
+			) {
+				continue;
+			}
 			const cfg = rt.quota;
 			if (!cfg) continue;
 			let poolSeeded = false;
@@ -2546,11 +2561,20 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		opts?: { force?: boolean; all?: boolean },
 	): Promise<void> {
 		if (!config) return;
+		const lifecycle = lifecycleEpoch;
 		const activeId = servingProviderId(ctx);
 		let refreshed = false;
-		for (const rt of runtimes.values()) {
+		for (const rt of [...runtimes.values()]) {
+			if (lifecycleEpoch !== lifecycle) break;
 			const cfg = rt.quota;
 			if (!cfg || !quotaHasSource(cfg, "endpoint")) continue;
+
+			const poolQuotaKey = quotaConfigKey(rt.quota);
+			const poolCurrent = (): boolean =>
+				lifecycleEpoch === lifecycle &&
+				runtimes.get(rt.providerId) === rt &&
+
+				quotaConfigKey(rt.quota) === poolQuotaKey;
 			const targets: KeyState[] = [];
 			if (opts?.all) {
 				targets.push(...rt.keys);
@@ -2569,12 +2593,14 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			let enginePromise: Promise<QuotaProbes> | undefined;
 			const engineFor = (): Promise<QuotaProbes> => (enginePromise ??= probeEngine());
 			const cache = await quotaCacheStore();
+			if (!poolCurrent()) continue;
 			cache?.store.prune(Date.now());
 			const failures: Array<string | undefined> = new Array(targets.length);
 			let attempted = 0;
 			let nextTarget = 0;
 			const worker = async (): Promise<void> => {
 				for (;;) {
+					if (!poolCurrent()) return;
 					const position = nextTarget++;
 					const entry = targets[position];
 					if (!entry) return;
@@ -2625,6 +2651,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 						continue;
 					}
 					const engine = await engineFor();
+					if (!poolCurrent()) return;
 					if (record?.retryAfterUntil !== undefined) {
 						engine.seedCooldown(rt.providerId, record.retryAfterUntil);
 					}
@@ -2655,6 +2682,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 							{ providerId: rt.providerId, poolKind: rt.kind, entry, cfg },
 							dispatchedAt,
 						);
+						if (!poolCurrent()) return;
 						if (claimed && cache && origin && identity) {
 							const until = engine.cooldownUntil(rt.providerId);
 							const next: QuotaCacheRecord = {
@@ -2677,7 +2705,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 							cache.store.save(next);
 						}
 					} finally {
-						if (claimed) cache?.store.release(rt.providerId, entry.name);
+						if (claimed && poolCurrent()) cache?.store.release(rt.providerId, entry.name);
 					}
 					if (!result.snapshot) {
 						failures[position] = result.error ?? "no reading";
@@ -2701,7 +2729,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				),
 			);
 			const firstError = failures.find((failure) => failure !== undefined);
-			if (attempted > 0) rt.quotaError = firstError;
+			if (attempted > 0 && poolCurrent()) rt.quotaError = firstError;
 		}
 		if (refreshed) renderQuotaFooter(ctx);
 	}
@@ -2919,7 +2947,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		}
 		const nextIdx = pickNextKey(rt.keys, fromLogin ? 0 : currentIndex + 1, now, leasedIndices(rt));
 		const nextCandidate = nextIdx >= 0 ? rt.keys[nextIdx] : undefined;
-		if (nextCandidate && nextIdx !== currentIndex && !isAvailable(nextCandidate, now)) {
+		if (nextCandidate && (fromLogin || nextIdx !== currentIndex) && !isAvailable(nextCandidate, now)) {
 			// Every remaining entry is still cooling down/benched: never install it early.
 			rt.pendingContinue = false;
 			if (rt.kind === "oauth") {
@@ -2932,7 +2960,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			}
 			return;
 		}
-		if (nextIdx < 0 || nextIdx === currentIndex) {
+		if (nextIdx < 0 || (!fromLogin && nextIdx === currentIndex)) {
 			const failed = rt.keys
 				.filter((key) => key.exhausted !== undefined || key.failures > 0)
 				.map((key) => key.name);
@@ -3072,7 +3100,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			if (rt.kind === "keys" && isStoredLoginLabel(label)) {
 				return {
 					ok: false,
-					error: `pi's /login key for ${rt.providerId} cannot be pinned — it is already first while "useStoredLoginFirst" is on. Turn that off in /keygate settings to use a pool key first.`,
+					error: `pi's auth.json key for ${rt.providerId} cannot be pinned — it is already first while "useStoredLoginFirst" is on. Turn that off in /keygate settings to use a pool key first.`,
 				};
 			}
 			const names = rt.keys.map((key) => key.name);
@@ -3401,6 +3429,9 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			}
 			if (typeof patch.useStoredLoginFirst === "boolean") {
 				config.useStoredLoginFirst = patch.useStoredLoginFirst;
+			}
+			if (typeof patch.showFullKeys === "boolean") {
+				config.showFullKeys = patch.showFullKeys;
 			}
 		}
 		return { ok: true, updated: result.updated };
@@ -3808,7 +3839,10 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			if (activeName !== undefined) item.activeName = activeName;
 			if (activeEntry !== undefined) {
 				item.activeSource = activeEntry === login ? "login" : "pool";
-				if (rt?.kind === "keys") item.activeMasked = maskKey(activeEntry.value);
+				if (rt?.kind === "keys") {
+					item.activeMasked =
+						config?.showFullKeys === true ? activeEntry.value : maskKey(activeEntry.value);
+				}
 			}
 			if (pool) poolItems.push(item);
 			else loggedInItems.push(item);

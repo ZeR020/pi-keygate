@@ -226,14 +226,14 @@ const oauthPlanCases = [
 		{ kind: "prompt", targetName: "slot", addName: undefined },
 	],
 	[
-		"without identityPath the distinct email is a new account",
+		"without identityPath a shared accountId still matches despite the distinct email",
 		{
 			credential: oauthCred("new@example.com", { accountId: "acct-1", refresh: "r-new", expires: 2 }),
 			accounts: [{ name: "slot", credential: oauthCred("old@example.com", { accountId: "acct-1", refresh: "r-old", expires: 1 }) }],
 			requestedName: undefined,
 			identityPath: undefined,
 		},
-		{ kind: "add", name: undefined },
+		{ kind: "prompt", targetName: "slot", addName: undefined },
 	],
 	[
 		"new identity with explicit name adds",
@@ -956,14 +956,14 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 	const byPath = { type: "oauth", access: "opaque-access", id_token: jwt({ account_id: "acct-1" }) };
 	const refreshed = await run({
 		target: { ...byPath, refresh: "opaque-r-old", expires: 1 },
-		incoming: { ...byPath, refresh: "opaque-r-new", expires: 2 },
+		incoming: { ...byPath, refresh: "opaque-r-new", expires: 4 },
 		concurrent: { ...byPath, refresh: "opaque-r-old-2", expires: 3 },
 		identityPath: "id_token:account_id",
 		confirm: false,
 	});
 	check(
 		"M1: a slot another session refreshed is replaced when the pool's identityPath proves it is the same account",
-		refreshed.updated && same(refreshed.disk, { ...byPath, refresh: "opaque-r-new", expires: 2 }),
+		refreshed.updated && same(refreshed.disk, { ...byPath, refresh: "opaque-r-new", expires: 4 }),
 		JSON.stringify({ disk: refreshed.disk, notifications: refreshed.notifications }),
 	);
 }
@@ -1369,13 +1369,13 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 		{ fireworks: { configured: true, source: "stored", label: "stored" } },
 	);
 	check(
-		"login status: the source in effect reads as /login (auth.json)",
-		onLogin.includes("source: /login (auth.json)") && onLogin.includes("active: /login"),
+		"login status: the source in effect reads as auth.json",
+		onLogin.includes("source: auth.json") && onLogin.includes("active: auth.json"),
 		onLogin,
 	);
 	check(
 		"login status: the /login row is listed, masked, and marked as the active one",
-		/→ \/login \(auth\.json\)\s+••••9f3a/.test(onLogin) &&
+		/→ auth\.json\s+••••9f3a/.test(onLogin) &&
 			!/\n {4}→ key-1/.test(onLogin) &&
 			/\n {4}• key-1\s+••••aaaa/.test(onLogin) &&
 			!onLogin.includes("opaque-login-key-9f3a"),
@@ -1404,7 +1404,7 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 	);
 	check(
 		"login status: a benched /login key is listed as exhausted next to the pool keys",
-		/• \/login \(auth\.json\)\s+••••9f3a.*exhausted \(402 credits depleted\)/.test(onPool) &&
+		/• auth\.json\s+••••9f3a.*exhausted \(402 credits depleted\)/.test(onPool) &&
 			!onPool.includes("opaque-login-key-9f3a"),
 		onPool,
 	);
@@ -1418,7 +1418,101 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 			env.notifications.some((entry) => entry.message.includes("cleared 1 exhausted entry(ies) in fireworks.")),
 		JSON.stringify({ calls: calls.enableExhausted, notifications: env.notifications }),
 	);
+	await handleKeyGateCommand("enable fireworks auth.json", env.ctx, controller);
+	await handleKeyGateCommand("enable fireworks login", env.ctx, controller);
+	check(
+		"login enable: auth.json and login aliases still reach the controller",
+		same(calls.enableExhausted, [
+			{ provider: "fireworks", name: "/login" },
+			{ provider: "fireworks", name: "auth.json" },
+			{ provider: "fireworks", name: "login" },
+		]),
+		JSON.stringify(calls.enableExhausted),
+	);
 }
+// ---------------------------------------------------------------------------
+// showFullKeys: default masked everywhere, true reveals only in /keygate status
+// ---------------------------------------------------------------------------
+{
+	const FULL_POOL = "sk-pool-full-1111";
+	const FULL_LOGIN = "sk-login-full-9f3a";
+	const baseConfig = makeConfig([
+		{ name: "fireworks", kind: "keys", keys: [{ name: "key-1", value: FULL_POOL }] },
+	]);
+	const providers = { fireworks: { id: "fireworks", auth: { apiKey: {} } } };
+	const runtimeFor = () =>
+		new Map([
+			[
+				"fireworks",
+				runtimeState("fireworks", "keys", [keyState("key-1", FULL_POOL)], {
+					installed: { name: "__stored_login__", fingerprint: "f", owned: false },
+					storedLogin: keyState("__stored_login__", FULL_LOGIN, { uses: 1 }),
+				}),
+			],
+		]);
+	const statusFor = async (showFullKeys) => {
+		const config = showFullKeys === undefined ? baseConfig : { ...baseConfig, showFullKeys };
+		setupScenario(config);
+		const env = makeCtx({ providers, statuses: { fireworks: { configured: true, source: "stored", label: "stored" } } });
+		const { controller } = makeController({ config, runtimes: runtimeFor() });
+		await handleKeyGateCommand("status", env.ctx, controller);
+		return env.notifications.find((entry) => entry.message.includes("active ("))?.message ?? "";
+	};
+
+	const masked = await statusFor(false);
+	check(
+		"showFullKeys false: /keygate status masks both the auth.json and pool keys",
+		masked.includes("source: auth.json") &&
+			masked.includes("active: auth.json") &&
+			/→ auth\.json\s+••••9f3a/.test(masked) &&
+			/• key-1\s+••••1111/.test(masked) &&
+			!masked.includes(FULL_POOL) &&
+			!masked.includes(FULL_LOGIN),
+		masked,
+	);
+	const defaultMasked = await statusFor(undefined);
+	check(
+		"showFullKeys omitted: /keygate status defaults to masking",
+		defaultMasked === masked && !defaultMasked.includes(FULL_POOL) && !defaultMasked.includes(FULL_LOGIN),
+		defaultMasked,
+	);
+	const revealed = await statusFor(true);
+	check(
+		"showFullKeys true: /keygate status shows the full API keys without sanitizer redaction",
+		revealed.includes("source: auth.json") &&
+			revealed.includes(FULL_POOL) &&
+			revealed.includes(FULL_LOGIN) &&
+			!revealed.includes("••••") &&
+			!revealed.includes("[redacted]"),
+		revealed,
+	);
+
+	const { notifyRotation, notifyExhausted } = await import("../src/notification.ts");
+	const noticeEnv = makeCtx();
+	notifyRotation(
+		noticeEnv.ctx.ui,
+		{
+			provider: "fireworks",
+			fromKey: "auth.json",
+			toKey: "key-1",
+			reason: "quota",
+			status: 402,
+			attempt: 1,
+			remainingLive: 1,
+		},
+		"all",
+	);
+	notifyExhausted(noticeEnv.ctx.ui, "fireworks", ["auth.json", "key-1"], "keys");
+	check(
+		"showFullKeys true: rotation and exhaustion notices still name entries only, never key values",
+		noticeEnv.notifications.some((entry) => entry.message.includes("fireworks auth.json → key-1")) &&
+			noticeEnv.notifications.some((entry) => entry.message.includes("all keys exhausted")) &&
+			!JSON.stringify(noticeEnv.notifications).includes(FULL_POOL) &&
+			!JSON.stringify(noticeEnv.notifications).includes(FULL_LOGIN),
+		JSON.stringify(noticeEnv.notifications),
+	);
+}
+
 // ---------------------------------------------------------------------------
 // H2: a name that contains spaces can never be truncated onto a shorter entry
 // ---------------------------------------------------------------------------
@@ -1593,13 +1687,13 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 	const statusLogin = await run("status", onLogin);
 	const quotaLogin = await run("quota fireworks", onLogin);
 	check(
-		"M2 status: /login in effect reads as /login in every line",
-		statusLogin.text.includes("active: /login") && /→ \/login/.test(statusLogin.text) && !/→ key-1/.test(statusLogin.text),
+		"M2 status: auth.json in effect reads as auth.json in every line",
+		statusLogin.text.includes("active: auth.json") && /→ auth\.json/.test(statusLogin.text) && !/→ key-1/.test(statusLogin.text),
 		statusLogin.text,
 	);
 	check(
-		"M2 quota: the stored-login row is listed and marked while /login is in effect",
-		/^▶ \/login \(auth\.json\)/m.test(quotaLogin.text) && !/▶ key-1/.test(quotaLogin.text),
+		"M2 quota: the stored-login row is listed and marked while auth.json is in effect",
+		/^▶ auth\.json/m.test(quotaLogin.text) && !/▶ key-1/.test(quotaLogin.text),
 		quotaLogin.text,
 	);
 }

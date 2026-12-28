@@ -308,6 +308,11 @@ const CONFIGS = {
 	abc: withRateLimit(POOL(["A", "sk-a"], ["B", "sk-b"], ["C", "sk-c"])),
 	// The same pool with pi's stored /login key taken out of the picture entirely.
 	abcNoLogin: { ...withRateLimit(POOL(["A", "sk-a"], ["B", "sk-b"], ["C", "sk-c"])), useStoredLoginFirst: false },
+	// The same pool with full-key display enabled: only local TUI/status may show values.
+	"abc-show-full-keys": {
+		...withRateLimit(POOL(["A", "sk-a"], ["B", "sk-b"], ["C", "sk-c"])),
+		showFullKeys: true,
+	},
 	// The same pool with pure default triggers (quota ON, rateLimit OFF).
 	"abc-default": POOL(["A", "sk-a"], ["B", "sk-b"], ["C", "sk-c"]),
 	// A provider-specific trigger makes an otherwise non-rotatable API-key error
@@ -545,7 +550,10 @@ const CONFIGS = {
 	// Credential shapes that must come from the POOL: the first account is
 	// installed at session start, replacing anything seeded into auth.json.
 	"accounts-expiring-first": ACCOUNTS(OAUTH_ACCOUNTS_EXPIRING_FIRST),
-	"accounts-expiring-first-rate-limit": ACCOUNTS(OAUTH_ACCOUNTS_EXPIRING_FIRST, { triggers: { rateLimit: true } }),
+	"accounts-expiring-first-rate-limit": {
+		...ACCOUNTS(OAUTH_ACCOUNTS_EXPIRING_FIRST, { triggers: { rateLimit: true } }),
+		cooldownMs: 0,
+	},
 	"accounts-dead-first": ACCOUNTS(OAUTH_ACCOUNTS_DEAD_FIRST),
 	"accounts-dead-second": ACCOUNTS(OAUTH_ACCOUNTS_DEAD_SECOND),
 	"accounts-dead-only": ACCOUNTS(OAUTH_ACCOUNTS_DEAD_ONLY),
@@ -1180,7 +1188,7 @@ const cases = [
 			["pi printed PONG", pi.code === 0 && /PONG/.test(pi.stdout)],
 			["the only request carried pi's stored /login key", keys.join(",") === "opaque-login-key"],
 			["no pool overlay was installed", !traceHas(trace, "bootstrap") && !traceHas(trace, "setRuntimeApiKey")],
-			["trace: pi's /login key is in effect", traceHas(trace, "login krtest -> pi's /login key")],
+			["trace: pi's /login key is in effect", traceHas(trace, "login krtest -> auth.json")],
 			["pi's auth.json is untouched", authAfter?.krtest?.type === "api_key" && authAfter.krtest.key === "opaque-login-key"],
 			[
 				"neither config nor state ever holds the /login key",
@@ -1199,7 +1207,7 @@ const cases = [
 				["pi recovered and printed PONG", /PONG/.test(pi.stdout)],
 				["the first request carried the /login key", keys[0] === "opaque-login-key"],
 				["the continuation went straight to pool key A", keys[1] === "sk-a"],
-				["trace: rotate /login -> A", traceHas(trace, "rotate krtest /login -> A")],
+				["trace: rotate /login -> A", traceHas(trace, "rotate krtest auth.json -> A")],
 				[
 					"the record names the virtual entry, its kind and the status",
 					record?.pool === "login" && record.status === 402 && typeof record.fingerprint === "string",
@@ -1274,11 +1282,57 @@ const cases = [
 				["the request carried pi's /login key", keys.join(",") === "opaque-login-key"],
 				[
 					"/keygate status prints source: /login (auth.json)",
-					status.includes("source: /login (auth.json)") && status.includes("active: /login"),
+					status.includes("source: auth.json") && status.includes("active: auth.json"),
 					status,
 				],
-				["...and lists the masked /login row", /\/login \(auth\.json\)\s+••••-key/.test(status), status],
+				["...and lists the masked /login row", /→ auth\.json\s+••••-key/.test(status), status],
 				["never the key itself", !status.includes("opaque-login-key"), status],
+			];
+		},
+	},
+	{
+		name: "show-full-keys-status-full-and-trace-masked",
+		config: "abc-show-full-keys",
+		rpc: true,
+		prompts: ["Reply with exactly: PONG", "/keygate status"],
+		auth: { krtest: { type: "api_key", key: "opaque-login-key" } },
+		plan: { byKey: { "opaque-login-key": 402 }, default: "ok", text: "PONG" },
+		expect: ({ events, keys, trace }) => {
+			const notices = events
+				.filter((event) => event.type === "extension_ui_request" && event.method === "notify" && typeof event.message === "string")
+				.map((event) => event.message);
+			const status = lastNotify(events, "active (");
+			const rotation = notices.find((message) => message.includes("auth.json → A")) ?? "";
+			const nonStatus = notices.filter((message) => !message.includes("active ("));
+			return [
+				["pi recovered with pool key A", keys[0] === "opaque-login-key" && keys[1] === "sk-a"],
+				[
+					"/keygate status shows the full API keys when showFullKeys is ON",
+					status.includes("source: pool (pi-keygate.json)") &&
+						status.includes("sk-a") &&
+						status.includes("opaque-login-key") &&
+						!status.includes("••••"),
+					status,
+				],
+				[
+					"the rotation notice names auth.json → A without either key value",
+					rotation.includes("auth.json → A") &&
+						!rotation.includes("opaque-login-key") &&
+						!rotation.includes("sk-a"),
+					rotation,
+				],
+				[
+					"no toast/notification leaks a key value under showFullKeys",
+					nonStatus.length > 0 &&
+						nonStatus.every((message) => !message.includes("opaque-login-key") && !message.includes("sk-a")),
+					JSON.stringify(nonStatus),
+				],
+				[
+					"the trace log never holds a full key value",
+					trace.length > 0 &&
+						trace.every((line) => !line.includes("opaque-login-key") && !line.includes("sk-a")),
+					trace.filter((line) => line.includes("opaque-login-key") || line.includes("sk-a")).join(" | "),
+				],
 			];
 		},
 	},
@@ -1302,7 +1356,7 @@ const cases = [
 				],
 				[
 					"the benched /login key is listed as exhausted, masked",
-					/• \/login \(auth\.json\)\s+••••-key.*exhausted/.test(status) && !status.includes("opaque-login-key"),
+					/• auth\.json\s+••••-key.*exhausted/.test(status) && !status.includes("opaque-login-key"),
 					status,
 				],
 			];
@@ -1343,7 +1397,7 @@ const cases = [
 			["after /login with a new key, keygate handed pi back to it", keys[1] === "opaque-login-key-2"],
 			[
 				"trace: the stale bench was cleared and /login is in effect",
-				traceHas(trace, "cleared exhausted krtest __stored_login__") && traceHas(trace, "login krtest -> pi's /login key"),
+				traceHas(trace, "cleared exhausted krtest __stored_login__") && traceHas(trace, "login krtest -> auth.json"),
 			],
 		],
 	},
@@ -1645,9 +1699,10 @@ const cases = [
 			["pi surfaced an error", pi.code !== 0 || /401|unauthorized|Incorrect API/i.test(joined(pi))],
 			["pool walked A -> B -> C", keys.slice(0, 3).join(",") === "sk-a,sk-b,sk-c"],
 			["exactly three requests (loop stopped)", keys.length === 3],
-			["three rotations logged (last one to a cooled key)", traceCount(trace, "rotate") === 3],
+			["two rotations logged; the pick after C is cooled and never installed", traceCount(trace, "rotate") === 2],
+			["the cooled pick is reported as cooldown, not a rotation", traceHas(trace, "cooldown krtest (A is benched; no key installed)")],
 			["only two continuations asked (third was suppressed)", traceCount(trace, "continue ") === 2],
-			["the suppressed leg was the last one (no request after it)", lastRotateAfterLastContinue(trace)],
+			["the suppressed leg was the last one (no request after it)", trace.findLastIndex((line) => line.startsWith("continue")) < trace.findLastIndex((line) => line.startsWith("cooldown krtest"))],
 			["override cleared in the end", traceHas(trace, "clear krtest")],
 		],
 	},

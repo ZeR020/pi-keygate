@@ -39,7 +39,7 @@ import type {
 import { STORED_LOGIN_ALIASES, STORED_LOGIN_LABEL, STORED_LOGIN_NAME } from "./types.ts";
 
 /** Row hint for a pool key whose name is one the controller also reads as pi's `/login` key. */
-const POOL_KEY_NAMED_LIKE_LOGIN = "pool key named like pi's /login";
+const POOL_KEY_NAMED_LIKE_LOGIN = "pool key named like auth.json";
 
 // ---------------------------------------------------------------------------
 // Tabs, triggers and other fixed vocabularies
@@ -201,6 +201,8 @@ interface EntryInput {
 	active: boolean;
 	pinned: boolean;
 	now: number;
+	/** Local display only: reveal the full API key instead of masking it. */
+	showFullKeys?: boolean;
 	/** Row qualifier for a pool entry the user could mistake for pi's `/login` key. */
 	hint?: string;
 }
@@ -218,7 +220,12 @@ function toEntryView(input: EntryInput): EntryView {
 	return {
 		name: input.name,
 		kind: input.kind,
-		masked: input.kind === "keys" && input.value !== "" ? maskKey(input.value) : "",
+		masked:
+			input.kind === "keys" && input.value !== ""
+				? input.showFullKeys === true
+					? input.value
+					: maskKey(input.value)
+				: "",
 		expiry: input.kind === "oauth" ? expiryLabel(input.credential, input.now) : "",
 		state,
 		reason,
@@ -329,6 +336,7 @@ export function buildEntryViews(snapshot: TuiSnapshot, providerId: string, now: 
 	const runtime = snapshot.runtimes.get(providerId);
 	const pool = poolFor(snapshot, providerId);
 	const persisted = snapshot.state.providers?.[providerId]?.exhausted ?? {};
+	const showFullKeys = snapshot.config.showFullKeys === true;
 
 	if (runtime) {
 		const onLogin = runtime.installed?.name === STORED_LOGIN_NAME;
@@ -343,6 +351,7 @@ export function buildEntryViews(snapshot: TuiSnapshot, providerId: string, now: 
 				active: !onLogin && runtime.installed?.name === entry.name,
 				pinned: !onLogin && runtime.pinned === true && runtime.installed?.name === entry.name,
 				hint: STORED_LOGIN_ALIASES.includes(entry.name) ? POOL_KEY_NAMED_LIKE_LOGIN : undefined,
+				showFullKeys,
 				now,
 			}),
 		);
@@ -361,10 +370,11 @@ export function buildEntryViews(snapshot: TuiSnapshot, providerId: string, now: 
 					benchUntil: loginBenchUntil,
 					active: runtime.installed?.name === STORED_LOGIN_NAME,
 					pinned: false,
+					showFullKeys,
 					now,
 				}),
 				readOnly: true,
-				hint: login.exhausted !== undefined ? "Benched · [r] re-enable" : "Used first · /login",
+				hint: login.exhausted !== undefined ? "Benched · [r] re-enable" : "Used first · auth.json",
 			},
 			...rows,
 		];
@@ -385,6 +395,7 @@ export function buildEntryViews(snapshot: TuiSnapshot, providerId: string, now: 
 			active: false,
 			pinned: false,
 			hint: STORED_LOGIN_ALIASES.includes(entry.name) ? POOL_KEY_NAMED_LIKE_LOGIN : undefined,
+			showFullKeys,
 			now,
 		}),
 	);
@@ -534,6 +545,7 @@ export type SettingsAction =
 	| { type: "toggle-quota-footer" }
 	| { type: "toggle-global-login-first" }
 	| { type: "cycle-provider-login-first" }
+	| { type: "toggle-global-show-full-keys" }
 	| { type: "none"; reason: string };
 
 export type ValueTone = "success" | "muted" | "dim" | "text";
@@ -619,11 +631,21 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 	rows.push({
 		section: "global",
 		id: "useStoredLoginFirst",
-		label: "Use /login first",
-		hint: "Spend /login before pool",
+		label: "Use auth.json first",
+		hint: "Spend auth.json before pool",
 		value: loginFirst ? "ON" : "OFF",
 		tone: loginFirst ? "success" : "muted",
 		action: { type: "toggle-global-login-first" },
+	});
+	const showFullKeys = config.showFullKeys === true;
+	rows.push({
+		section: "global",
+		id: "showFullKeys",
+		label: "Show full keys",
+		hint: "Reveal keys in TUI & status",
+		value: showFullKeys ? "ON" : "OFF",
+		tone: showFullKeys ? "success" : "muted",
+		action: { type: "toggle-global-show-full-keys" },
 	});
 
 	const pool = providerPools(snapshot)[view.settingsProvider];
@@ -669,8 +691,8 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 		rows.push({
 			section: "provider",
 			id: "useStoredLoginFirst",
-			label: "Use /login first",
-			hint: "Spend /login before pool",
+			label: "Use auth.json first",
+			hint: "Spend auth.json before pool",
 			value: loginOverride === undefined ? formatTriggerOverride(loginFirst, undefined) : loginOverride ? "ON" : "OFF",
 			tone: loginOverride === undefined ? "dim" : loginOverride ? "success" : "muted",
 			action: { type: "cycle-provider-login-first" },
@@ -1027,7 +1049,7 @@ function fitFields(sum: number, base: readonly number[], shrink: readonly { inde
 type Grid = "pools" | "detail" | "picker" | "kind";
 
 /** Column widths for a card lane: the 88-column grid, reclaimed, or the compact grid. */
-function gridFields(grid: Grid, card: number, compact: boolean, oauth = false): number[] {
+function gridFields(grid: Grid, card: number, compact: boolean, oauth = false, showFullKeys = false): number[] {
 	const sum = (count: number): number => card - MARKER_WIDTH - COLUMN_GAP * (count - 1);
 	if (grid === "pools") {
 		return compact
@@ -1035,8 +1057,14 @@ function gridFields(grid: Grid, card: number, compact: boolean, oauth = false): 
 			: fitFields(sum(4), [17, 9, 24, 18], [{ index: 3, max: 6 }, { index: 0, max: 4 }, { index: 2, max: 9999 }]);
 	}
 	if (grid === "detail") {
-		if (compact) return fitFields(sum(3), oauth ? [14, 14, 18] : [14, 8, 24], []);
-		return fitFields(sum(3), oauth ? [18, 22, 30] : [18, 14, 38], [{ index: 2, max: 9999 }]);
+		if (compact) {
+			return fitFields(sum(3), oauth ? [14, 14, 18] : showFullKeys ? [14, 28, 18] : [14, 8, 24], []);
+		}
+		return fitFields(
+			sum(3),
+			oauth ? [18, 22, 30] : showFullKeys ? [18, 24, 30] : [18, 14, 38],
+			[{ index: 2, max: 9999 }],
+		);
 	}
 	if (grid === "picker") {
 		return compact ? fitFields(sum(2), [21, 27], []) : fitFields(sum(2), [34, 38], [{ index: 0, max: 10 }, { index: 1, max: 9999 }]);
@@ -1483,6 +1511,27 @@ function activeSourceText(item: DiscoveredProviderItem): string | undefined {
 	return undefined;
 }
 
+/** Full active API key for local display when showFullKeys is ON; undefined otherwise. */
+function activeFullKey(snapshot: TuiSnapshot, item: DiscoveredProviderItem): string | undefined {
+	if (snapshot.config.showFullKeys !== true) return undefined;
+	const runtime = snapshot.runtimes.get(item.providerId);
+	if (!runtime || runtime.kind !== "keys") return undefined;
+	if (item.activeSource === "login") return runtime.storedLogin?.value;
+	if (item.activeSource === "pool") {
+		return runtime.keys.find((key) => key.name === item.activeName)?.value;
+	}
+	return undefined;
+}
+
+/** Pools rows with full active keys substituted only when showFullKeys is ON. */
+function poolsDisplayItems(snapshot: TuiSnapshot): DiscoveredProviderItem[] {
+	if (snapshot.config.showFullKeys !== true) return snapshot.pools;
+	return snapshot.pools.map((item) => {
+		const full = activeFullKey(snapshot, item);
+		return full === undefined ? item : { ...item, activeMasked: full };
+	});
+}
+
 /** Active marker plus source label; the masked key is one unit that is dropped, never cut. */
 function activePieces(item: DiscoveredProviderItem, available: number): Piece[] {
 	const source = activeSourceText(item);
@@ -1631,7 +1680,7 @@ function poolsContext(
 }
 
 function poolsBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): Board {
-	const items = snapshot.pools;
+	const items = poolsDisplayItems(snapshot);
 	const selectedIndex = clamp(view.selected, 0, Math.max(0, items.length - 1));
 	const selectedItem = items[selectedIndex];
 	const context = poolsContext(snapshot, items, selectedItem, geo);
@@ -1765,9 +1814,9 @@ function entryNarrowCells(entry: EntryView, selected: boolean): NarrowCell[] {
 	];
 }
 
-function entryCardRow(entry: EntryView, selected: boolean, geo: Geometry): Row {
+function entryCardRow(entry: EntryView, selected: boolean, geo: Geometry, showFullKeys = false): Row {
 	const oauth = entry.kind === "oauth";
-	const fields = gridFields("detail", geo.card, geo.compact, oauth);
+	const fields = gridFields("detail", geo.card, geo.compact, oauth, showFullKeys);
 	return {
 		selected,
 		pieces: fieldRow(
@@ -1781,12 +1830,12 @@ function entryCardRow(entry: EntryView, selected: boolean, geo: Geometry): Row {
 	};
 }
 
-function detailHeading(geo: Geometry, oauth: boolean): Piece[] {
-	const fields = gridFields("detail", geo.card, geo.compact, oauth);
+function detailHeading(geo: Geometry, oauth: boolean, showFullKeys = false): Piece[] {
+	const fields = gridFields("detail", geo.card, geo.compact, oauth, showFullKeys);
 	return fieldRow(
 		[
 			textField(fields[0] ?? 14, "Name", "muted"),
-			textField(fields[1] ?? 8, oauth ? "Expiry" : "Masked key", "muted"),
+			textField(fields[1] ?? 8, oauth ? "Expiry" : showFullKeys ? "Key" : "Masked key", "muted"),
 			textField(fields[2] ?? 24, "Status", "muted"),
 		],
 		false,
@@ -1818,7 +1867,7 @@ function detailBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): 
 	const counts = [`${live} live`, ...(cooldown > 0 ? [`${cooldown} cooldown`] : []), ...(exhausted > 0 ? [`${exhausted} exhausted`] : [])];
 	const selectedIndex = clamp(view.detailSelected, 0, Math.max(0, entries.length - 1));
 	const rows = geo.cards
-		? entries.map((entry, index) => entryCardRow(entry, index === selectedIndex, geo))
+		? entries.map((entry, index) => entryCardRow(entry, index === selectedIndex, geo, snapshot.config.showFullKeys === true))
 		: narrowRows(
 				geo.lane,
 				entries.map((entry, index) => ({ selected: index === selectedIndex, cells: entryNarrowCells(entry, index === selectedIndex) })),
@@ -1867,7 +1916,7 @@ function detailBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): 
 			{
 				title: oauth ? "Accounts" : "Keys",
 				note: dimNote(counts.join(" · ")),
-				heading: geo.cards ? detailHeading(geo, oauth) : undefined,
+				heading: geo.cards ? detailHeading(geo, oauth, snapshot.config.showFullKeys === true) : undefined,
 				rows,
 				focus: entries.length === 0 ? -1 : selectedIndex,
 				focused: true,
@@ -3304,7 +3353,7 @@ export class KeyGateTuiComponent implements Component {
 				else if (matchesKey(data, "enter") || matchesKey(data, "space")) {
 					if (!selected) this.setStatus("info", "No entries yet — press n to add one.");
 					else if (selected.readOnly === true) {
-						this.setStatus("info", "pi's /login key is already used first — it cannot be pinned. Turn off Use /login first in Settings to use a pool key first.");
+						this.setStatus("info", "auth.json is already used first — it cannot be pinned. Turn off Use auth.json first in Settings to use a pool key first.");
 					} else this.run(() => this.pinEntry(target, selected.name));
 				} else if (matchesKey(data, "n")) {
 					if (!pool || pool.kind === "keys") this.openDialog({ kind: "single-key", provider: target, buffer: "" });
@@ -3319,7 +3368,7 @@ export class KeyGateTuiComponent implements Component {
 						// The controller reads this name as pi's /login key, not as the pool key it is.
 						this.setStatus(
 							"warning",
-							`"${selected.name}" is a pool key named like pi's /login — re-enabling it by name would re-enable pi's login key instead. Press R to re-enable every exhausted entry in this pool, this one included.`,
+							`"${selected.name}" is a pool key named like auth.json — re-enabling it by name would re-enable pi's auth.json key instead. Press R to re-enable every exhausted entry in this pool, this one included.`,
 						);
 					} else this.run(() => this.enableExhausted(target, selected.name));
 				} else if (matchesKey(data, "shift+r")) {
@@ -3328,7 +3377,7 @@ export class KeyGateTuiComponent implements Component {
 				} else if (matchesKey(data, "d")) {
 					if (!selected) this.setStatus("info", "No entry selected.");
 					else if (selected.readOnly === true) {
-						this.setStatus("info", "pi's /login key cannot be removed — it lives in pi's auth.json. Run /logout to remove it.");
+						this.setStatus("info", "auth.json cannot be removed — it is pi's stored auth file. Run /logout to remove it.");
 					} else this.openDialog({ kind: "confirm-remove", provider: target, entry: selected.name });
 				}
 				return;
@@ -3736,7 +3785,7 @@ export class KeyGateTuiComponent implements Component {
 				const next = !(config.useStoredLoginFirst ?? true);
 				const result = await controller.setGlobalSetting(this.ctx, { useStoredLoginFirst: next });
 				if (!result.ok) fail(result.error, "Could not save the setting.");
-				else saved(`Use /login first → ${next ? "ON" : "OFF"}.`);
+				else saved(`Use auth.json first → ${next ? "ON" : "OFF"}.`);
 				return;
 			}
 			case "cycle-provider-login-first": {
@@ -3745,7 +3794,14 @@ export class KeyGateTuiComponent implements Component {
 				const next = cycleTriggerOverride(pool?.useStoredLoginFirst);
 				const result = await controller.setProviderSetting(this.ctx, providerName, { useStoredLoginFirst: next });
 				if (!result.ok) fail(result.error, "Could not save the setting.");
-				else saved(`${providerName} Use /login first → ${next === undefined ? "Inherit" : next ? "ON" : "OFF"}.`);
+				else saved(`${providerName} Use auth.json first → ${next === undefined ? "Inherit" : next ? "ON" : "OFF"}.`);
+				return;
+			}
+			case "toggle-global-show-full-keys": {
+				const next = !(config.showFullKeys === true);
+				const result = await controller.setGlobalSetting(this.ctx, { showFullKeys: next });
+				if (!result.ok) fail(result.error, "Could not save the setting.");
+				else saved(`Show full keys → ${next ? "ON" : "OFF"}.`);
 				return;
 			}
 			default:

@@ -1364,6 +1364,62 @@ try {
 			}),
 		);
 	}
+	// ---------------------------------------------------------------------------
+	// showFullKeys: OFF by default, strict boolean, persisted and schema-aligned
+	// ---------------------------------------------------------------------------
+	{
+		const configMod = await import("../src/config.ts");
+		const file = join(root, "show-full-keys.json");
+		const write = (config) => {
+			writeFileSync(file, JSON.stringify(config), "utf8");
+			process.env.PI_KEYGATE_CONFIG = file;
+		};
+
+		check("showFullKeys: defaultConfig sets it OFF", configMod.defaultConfig().showFullKeys === false, JSON.stringify(configMod.defaultConfig()));
+		write({ providers: [] });
+		const defaults = loadConfig();
+		check("showFullKeys: absent in the file loads as OFF", defaults.showFullKeys === false, JSON.stringify(defaults));
+
+		write({ showFullKeys: true, providers: [] });
+		check("showFullKeys: true loads as true", loadConfig().showFullKeys === true);
+		write({ showFullKeys: false, providers: [] });
+		check("showFullKeys: false loads as false", loadConfig().showFullKeys === false);
+
+		write({ showFullKeys: "yes", providers: [] });
+		const invalid = loadConfig();
+		check(
+			"showFullKeys: a non-boolean falls back to OFF with a warning",
+			invalid.showFullKeys === false &&
+				(invalid.warnings ?? []).some((warning) => warning.includes('"showFullKeys"')),
+			JSON.stringify({ value: invalid.showFullKeys, warnings: invalid.warnings }),
+		);
+
+		write({ providers: [] });
+		const on = writeBackSettings({ showFullKeys: true });
+		const onFile = JSON.parse(readFileSync(file, "utf8"));
+		const off = writeBackSettings({ showFullKeys: false });
+		const offFile = JSON.parse(readFileSync(file, "utf8"));
+		const refused = writeBackSettings({ showFullKeys: "yes" });
+		const refusedFile = JSON.parse(readFileSync(file, "utf8"));
+		check(
+			"showFullKeys: writeBackSettings persists only booleans and ignores invalid values",
+			on.updated === 1 &&
+				onFile.showFullKeys === true &&
+				off.updated === 1 &&
+				offFile.showFullKeys === false &&
+				refused.updated === 0 &&
+				refusedFile.showFullKeys === false,
+			JSON.stringify({ on, off, refused, onFile, offFile, refusedFile }),
+		);
+
+		const schema = JSON.parse(readFileSync(new URL("../schema.json", import.meta.url), "utf8"));
+		check(
+			"showFullKeys: the schema documents a boolean defaulting to false",
+			schema.properties.showFullKeys?.type === "boolean" && schema.properties.showFullKeys?.default === false,
+			JSON.stringify(schema.properties.showFullKeys),
+		);
+	}
+
 	// -----------------------------------------------------------------------
 	// Storage review regressions (fix/storage)
 	// -----------------------------------------------------------------------

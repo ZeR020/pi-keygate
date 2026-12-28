@@ -568,9 +568,11 @@ function emit(
 	ctx: ExtensionContext,
 	message: string,
 	kind: "info" | "warning" | "error" = "info",
+	options?: { preserveSecrets?: boolean },
 ): void {
 	try {
-		ctx.ui.notify(sanitizeErrorText(message), kind);
+		const text = options?.preserveSecrets === true ? message : sanitizeErrorText(message);
+		ctx.ui.notify(text, kind);
 	} catch {
 		// No UI available (print mode, headless).
 	}
@@ -580,8 +582,9 @@ function notify(
 	ctx: ExtensionContext,
 	message: string,
 	kind: "info" | "warning" | "error" = "info",
+	options?: { preserveSecrets?: boolean },
 ): void {
-	emit(ctx, `🔑 keygate: ${message}`, kind);
+	emit(ctx, `🔑 keygate: ${message}`, kind, options);
 }
 
 function usageWarning(ctx: ExtensionContext, parsed: ParsedCommandArgs, detail?: string): void {
@@ -740,6 +743,8 @@ async function handleStatus(
 		`active (${config.providers.length} provider(s))${levelSuffix}${pausedSuffix}`,
 	];
 	const now = Date.now();
+	const showFullKeys = config.showFullKeys === true;
+	const displayKey = (value: string) => (showFullKeys ? value : maskKey(value));
 	for (const [provider, rt] of runtimes) {
 		if (providerId && provider !== providerId) continue;
 		// `installed` is the credential in effect; `currentIndex` is only the last selection
@@ -767,7 +772,7 @@ async function handleStatus(
 				: `status=${login.lastStatus}`;
 			const loginBench = login.exhausted === undefined && !isAvailable(login, now) ? " (cooldown)" : "";
 			lines.push(
-				`    ${marker} ${STORED_LOGIN_LABEL}  ${maskKey(login.value)}  uses=${login.uses} fails=${login.failures} ${loginStatus}${loginBench}`,
+				`    ${marker} ${STORED_LOGIN_LABEL}  ${displayKey(login.value)}  uses=${login.uses} fails=${login.failures} ${loginStatus}${loginBench}`,
 			);
 		}
 		for (let index = 0; index < rt.keys.length; index++) {
@@ -776,7 +781,7 @@ async function handleStatus(
 			const marker = key === current ? "→" : "•";
 			let identity: string;
 			if (rt.kind === "keys") {
-				identity = `  ${maskKey(key.value)}`;
+				identity = `  ${displayKey(key.value)}`;
 			} else {
 				const expires = key.credential?.expires;
 				if (typeof expires === "number") {
@@ -825,7 +830,7 @@ async function handleStatus(
 			);
 		}
 	}
-	notify(ctx, lines.join("\n"), "info");
+	notify(ctx, lines.join("\n"), "info", { preserveSecrets: showFullKeys });
 }
 
 async function handleAccount(
@@ -1257,7 +1262,7 @@ async function handleEnable(
 		if (entries.some((entry) => entry.name === name)) {
 			notify(
 				ctx,
-				`"${name}" is also a pool key in ${found?.pool.name}: that name reaches pi's /login key, so nothing was re-enabled. ` +
+				`"${name}" is also a pool key in ${found?.pool.name}: that name reaches pi's auth.json key, so nothing was re-enabled. ` +
 					`Use /keygate enable ${wanted} --all (every exhausted entry, this one included) or rename the pool key.`,
 				"warning",
 			);

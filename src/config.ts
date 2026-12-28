@@ -639,6 +639,7 @@ const SETTING_KEYS = [
 	"notifications",
 	"leases",
 	"useStoredLoginFirst",
+	"showFullKeys",
 ] as const;
 type SettingKey = (typeof SETTING_KEYS)[number];
 
@@ -660,7 +661,7 @@ export function writeBackSettings(
 			const value = safePatch[key];
 			if (key === "notifications") {
 				if (value === "all" || value === "quiet" || value === "silent") parsed[key] = value;
-			} else if (key === "leases" || key === "useStoredLoginFirst") {
+			} else if (key === "leases" || key === "useStoredLoginFirst" || key === "showFullKeys") {
 				if (typeof value === "boolean") parsed[key] = value;
 			} else if (isValidSettingNumber(value)) {
 				parsed[key] = value;
@@ -923,6 +924,7 @@ export function defaultConfig(): KeyGateConfig {
 		leases: true,
 		notifications: "all" satisfies NotificationLevel,
 		useStoredLoginFirst: true,
+		showFullKeys: false,
 	};
 }
 
@@ -1891,7 +1893,7 @@ function normalize(input: unknown, configDir?: string): KeyGateConfig {
 			const loginFirst = resolveLoginFirstOverride(raw.useStoredLoginFirst, raw.name, warnings);
 			if (uniqueKeys.some((key) => key.name === STORED_LOGIN_NAME)) {
 				warnings.push(
-					`"${raw.name}": an entry named "${STORED_LOGIN_NAME}" is reserved for pi's /login key — "useStoredLoginFirst" is ignored for this pool.`,
+					`"${raw.name}": an entry named "${STORED_LOGIN_NAME}" is reserved for pi's auth.json key — "useStoredLoginFirst" is ignored for this pool.`,
 				);
 			}
 			const pool: ProviderConfig = {
@@ -2006,6 +2008,14 @@ function normalize(input: unknown, configDir?: string): KeyGateConfig {
 			warnings.push(`"useStoredLoginFirst" must be true or false — using true.`);
 		}
 	}
+	let showFullKeys = false;
+	if (source.showFullKeys !== undefined) {
+		if (typeof source.showFullKeys === "boolean") {
+			showFullKeys = source.showFullKeys;
+		} else {
+			warnings.push(`"showFullKeys" must be true or false — using false.`);
+		}
+	}
 
 	return {
 		providers,
@@ -2014,6 +2024,7 @@ function normalize(input: unknown, configDir?: string): KeyGateConfig {
 		leases: topLeases,
 		notifications,
 		useStoredLoginFirst,
+		showFullKeys,
 		warnings,
 	};
 }

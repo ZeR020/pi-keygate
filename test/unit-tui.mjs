@@ -19,6 +19,7 @@ const {
 	formatBulkSummary,
 	formatTriggerOverride,
 	openKeyGateTui,
+	EDITING_MASK,
 	renderTui,
 	parseSettingNumber,
 	settingsRows,
@@ -803,14 +804,15 @@ try {
 				["Overload cooldown", "Provider-wide backoff"],
 				["Notifications", "Every rotation"],
 				["Multi-window leases", "Isolate keys across windows"],
-				["Use /login first", "Spend /login before pool"],
+				["Use auth.json first", "Spend auth.json before pool"],
+				["Show full keys", "Reveal keys in TUI & status"],
 				["Strategy", "First key until it fails"],
 				["Leases", "Isolate keys across windows"],
 				...(pool === 1
 					? []
 					: [
 							["Takeover OAuth", "Keys override saved OAuth"],
-							["Use /login first", "Spend /login before pool"],
+							["Use auth.json first", "Spend auth.json before pool"],
 						]),
 				["Quota footer", quota],
 			];
@@ -833,7 +835,7 @@ try {
 				const grid = columns(view, width);
 				check(
 					`settings pool ${pool}: label, description and value share one untruncated column grid at ${width} cols`,
-					grid.length === (pool === 1 ? 9 : 11) &&
+					grid.length === (pool === 1 ? 10 : 12) &&
 						pairs(grid) === JSON.stringify(settingsHints(quota, pool)) &&
 						grid.every((row) => row.hintColumn === grid[0].hintColumn && row.valueEnd === grid[0].valueEnd),
 					JSON.stringify(grid.map((row) => [row.hintColumn, row.valueEnd])),
@@ -858,7 +860,7 @@ try {
 			pairs(triggerRowsSeen),
 		);
 
-		const overrideSettings = columns(settingsView({ settingsSelected: 6 }), 100).find((row) => row.label === "Leases");
+		const overrideSettings = columns(settingsView({ settingsSelected: 8 }), 100).find((row) => row.label === "Leases");
 		const overrideTrigger = columns(triggersView({ triggersSelected: 4 }), 100)[4];
 		check(
 			"a selected override row keeps its description instead of a pool name",
@@ -1070,7 +1072,7 @@ try {
 			JSON.stringify(local.calls.setNotifications),
 		);
 
-		for (let i = 0; i < 3; i += 1) component.handleInput("\u001b[B");
+		for (let i = 0; i < 4; i += 1) component.handleInput("\u001b[B");
 		component.handleInput("\r");
 		await component.flush();
 		check(
@@ -1079,7 +1081,7 @@ try {
 			JSON.stringify(local.calls.setProviderSetting),
 		);
 
-		for (let i = 0; i < 4; i += 1) component.handleInput("\u001b[A");
+		for (let i = 0; i < 5; i += 1) component.handleInput("\u001b[A");
 		component.handleInput("\r");
 		component.handleInput("7");
 		component.handleInput("\r");
@@ -1124,7 +1126,7 @@ try {
 			const session = new KeyGateTuiSession(local);
 			const { component } = mount(session, createCtx());
 			component.handleInput("\u001b[Z");
-			for (let i = 0; i < 7; i += 1) component.handleInput("\u001b[B");
+			for (let i = 0; i < 8; i += 1) component.handleInput("\u001b[B");
 			component.handleInput("\r");
 			await component.flush();
 			component.handleInput("\r");
@@ -1812,7 +1814,7 @@ try {
 		check(
 			"login: the detail view lists /login (auth.json) first, read-only, active and masked",
 			views.length === 5 &&
-				views[0]?.name === "/login (auth.json)" &&
+				views[0]?.name === "auth.json" &&
 				views[0]?.masked === "••••9f3a" &&
 				views[0]?.readOnly === true &&
 				views[0]?.active === true &&
@@ -1839,7 +1841,7 @@ try {
 		const cooling = buildEntryViews(session.snapshot, "fireworks", session.snapshot.now)[0];
 		check(
 			"login: a cooling /login row does not promise a re-enable key that would do nothing",
-			cooling?.state === "cooldown" && cooling.hint === "Used first · /login" && !String(cooling.hint).includes("[r]"),
+			cooling?.state === "cooldown" && cooling.hint === "Used first · auth.json" && !String(cooling.hint).includes("[r]"),
 			JSON.stringify({ state: cooling?.state, hint: cooling?.hint }),
 		);
 		runtime.storedLogin.overloadedUntil = 0;
@@ -1850,10 +1852,10 @@ try {
 		const detail = render(session);
 		check(
 			"login: the /login row reads ACTIVE with its hint and no raw key",
-			detail.includes("/login (auth.json)") &&
+			detail.includes("auth.json") &&
 				detail.includes("••••9f3a") &&
 				detail.includes("ACTIVE") &&
-				detail.includes("Used first · /login") &&
+				detail.includes("Used first · auth.json") &&
 				!detail.includes(LOGIN_KEY),
 			detail,
 		);
@@ -1889,7 +1891,7 @@ try {
 		await component.flush();
 		check(
 			"login: r on the benched /login row re-enables that entry",
-			JSON.stringify(local.calls.enableExhausted) === JSON.stringify([["fireworks", "/login (auth.json)"]]),
+			JSON.stringify(local.calls.enableExhausted) === JSON.stringify([["fireworks", "auth.json"]]),
 			JSON.stringify(local.calls.enableExhausted),
 		);
 
@@ -1900,10 +1902,10 @@ try {
 		const oauthRows = settingsRows(mounted.snapshot, { ...mounted.view, tab: "settings", settingsProvider: 1 });
 		check(
 			"login: Settings offers Use /login first globally (ON by default) and per keys pool only",
-			globalRow?.label === "Use /login first" &&
-				globalRow.hint === "Spend /login before pool" &&
+			globalRow?.label === "Use auth.json first" &&
+				globalRow.hint === "Spend auth.json before pool" &&
 				globalRow.value === "ON" &&
-				poolRow?.label === "Use /login first" &&
+				poolRow?.label === "Use auth.json first" &&
 				poolRow.value === "Inherit (ON)" &&
 				!oauthRows.some((row) => row.section === "provider" && row.id === "useStoredLoginFirst"),
 			JSON.stringify({ globalRow, poolRow, oauth: oauthRows.map((row) => `${row.section}.${row.id}`) }),
@@ -1922,7 +1924,7 @@ try {
 			JSON.stringify(settingsController.calls.setGlobalSetting) === JSON.stringify([{ useStoredLoginFirst: false }]),
 			JSON.stringify(settingsController.calls.setGlobalSetting),
 		);
-		for (let i = 0; i < 4; i += 1) settingsComponent.handleInput("\u001b[B");
+		for (let i = 0; i < 5; i += 1) settingsComponent.handleInput("\u001b[B");
 		for (let i = 0; i < 3; i += 1) {
 			settingsComponent.handleInput("\r");
 			await settingsComponent.flush();
@@ -1938,6 +1940,142 @@ try {
 			JSON.stringify(settingsController.calls.setProviderSetting),
 		);
 	}
+	// ------------------------------------------------------------------------
+	// showFullKeys: OFF by default; ON reveals full API keys only in local TUI
+	// ------------------------------------------------------------------------
+	{
+		const local = createController();
+		const session = new KeyGateTuiSession(local);
+		session.refresh(createCtx());
+		const rowOf = (snap) =>
+			settingsRows(snap, { ...session.view, tab: "settings", settingsProvider: 0 }).find(
+				(candidate) => candidate.section === "global" && candidate.id === "showFullKeys",
+			);
+		const offRow = rowOf(session.snapshot);
+		check(
+			"showFullKeys: Settings exposes a global Show full keys toggle, OFF by default",
+			offRow?.label === "Show full keys" &&
+				offRow.hint === "Reveal keys in TUI & status" &&
+				offRow.value === "OFF" &&
+				offRow.tone === "muted" &&
+				offRow.action.type === "toggle-global-show-full-keys",
+			JSON.stringify(offRow),
+		);
+		const maskedViews = buildEntryViews(session.snapshot, "fireworks", NOW);
+		check(
+			"showFullKeys false: Provider Detail masks every key",
+			maskedViews.length === 4 &&
+				maskedViews[0]?.masked === "••••1111" &&
+				maskedViews[1]?.masked === "••••2222" &&
+				!leaked(JSON.stringify(maskedViews)),
+			JSON.stringify(maskedViews),
+		);
+
+		// Toggle it on through the Settings card: the controller persists and the snapshot applies live.
+		const settingsController = createController();
+		const settingsSession = new KeyGateTuiSession(settingsController);
+		const { component } = mount(settingsSession, createCtx());
+		component.handleInput("\t");
+		component.handleInput("\t");
+		const globalRows = settingsRows(settingsSession.snapshot, {
+			...settingsSession.view,
+			tab: "settings",
+			settingsProvider: 0,
+		}).filter((candidate) => candidate.section === "global");
+		const targetIndex = globalRows.findIndex((candidate) => candidate.id === "showFullKeys");
+		for (let i = 0; i < targetIndex; i += 1) component.handleInput("\u001b[B");
+		component.handleInput("\r");
+		await component.flush();
+		const onRow = settingsRows(settingsSession.snapshot, {
+			...settingsSession.view,
+			tab: "settings",
+			settingsProvider: 0,
+		}).find((candidate) => candidate.section === "global" && candidate.id === "showFullKeys");
+		check(
+			"showFullKeys: Enter calls setGlobalSetting and flips the row live to ON",
+			JSON.stringify(settingsController.calls.setGlobalSetting) === JSON.stringify([{ showFullKeys: true }]) &&
+				settingsController.getConfig().showFullKeys === true &&
+				onRow?.value === "ON" &&
+				onRow.tone === "success",
+			JSON.stringify({ calls: settingsController.calls.setGlobalSetting, onRow, config: settingsController.getConfig() }),
+		);
+
+		const fullViews = buildEntryViews(settingsSession.snapshot, "fireworks", NOW);
+		check(
+			"showFullKeys true: Provider Detail shows full API keys while OAuth tokens stay hidden",
+			fullViews.length === 4 &&
+				fullViews.some((view) => view.masked === KEY_ONE) &&
+				fullViews.some((view) => view.masked === KEY_TWO) &&
+				!JSON.stringify(fullViews).includes(ACCESS_TOKEN) &&
+				!JSON.stringify(fullViews).includes(REFRESH_TOKEN),
+			JSON.stringify(fullViews),
+		);
+
+		const poolsFrame = text(
+			renderTui(
+				settingsSession.snapshot,
+				{ ...settingsSession.view, tab: "pools", poolsMode: "list" },
+				{ width: 100, height: 40, theme: plainTheme },
+			),
+		);
+		check(
+			"showFullKeys true: the Pools row shows the full active key",
+			poolsFrame.includes(`● pool: key-2 ${KEY_TWO}`) && !poolsFrame.includes("••••2222"),
+			poolsFrame,
+		);
+
+		const detailFrame = text(
+			renderTui(
+				settingsSession.snapshot,
+				{ ...settingsSession.view, tab: "pools", poolsMode: "detail", detailProvider: "fireworks" },
+				{ width: 100, height: 40, theme: plainTheme },
+			),
+		);
+		check(
+			"showFullKeys true: Provider Detail renders the full key values",
+			detailFrame.includes(KEY_ONE) &&
+				detailFrame.includes(KEY_TWO) &&
+				detailFrame.includes(KEY_THREE) &&
+				detailFrame.includes(KEY_FOUR) &&
+				!detailFrame.includes("••••"),
+			detailFrame,
+		);
+
+		const oauthFrame = text(
+			renderTui(
+				settingsSession.snapshot,
+				{ ...settingsSession.view, tab: "pools", poolsMode: "detail", detailProvider: "openai" },
+				{ width: 100, height: 40, theme: plainTheme },
+			),
+		);
+		check(
+			"showFullKeys true: OAuth accounts still expose no access or refresh token",
+			oauthFrame.includes("alice@example.com") &&
+				!oauthFrame.includes(ACCESS_TOKEN) &&
+				!oauthFrame.includes(REFRESH_TOKEN),
+			oauthFrame,
+		);
+
+		// Masked input stays fixed even with showFullKeys ON.
+		const inputController = createController();
+		inputController.config.showFullKeys = true;
+		const inputSession = new KeyGateTuiSession(inputController);
+		const { component: inputComponent } = mount(inputSession, createCtx());
+		inputComponent.handleInput("\r"); // open the selected pool (fireworks)
+		inputComponent.handleInput("n"); // single-key card
+		const TYPED_SECRET = "sk-typing-secret-9999";
+		typed(inputComponent, TYPED_SECRET);
+		const typingFrame = text(inputComponent.render(100));
+		check(
+			"showFullKeys true: masked key entry keeps EDITING_MASK and reveals nothing typed",
+			typingFrame.includes(EDITING_MASK) &&
+				!typingFrame.includes(TYPED_SECRET) &&
+				!typingFrame.includes("9999") &&
+				!maskShows(typingFrame),
+			typingFrame,
+		);
+	}
+
 	// ------------------------------------------------------------------------
 	// M2–M8, L1–L3: usability — the credential in effect, the selected provider, primary actions
 	// ------------------------------------------------------------------------
@@ -1976,7 +2114,7 @@ try {
 			text(
 				renderTui(
 					session.snapshot,
-					{ ...session.view, tab: "settings", settingsProvider: provider, settingsSelected: 6 },
+					{ ...session.view, tab: "settings", settingsProvider: provider, settingsSelected: 8 },
 					{ width, height, theme: plainTheme },
 				),
 			);
@@ -2040,7 +2178,7 @@ try {
 		const after = frame();
 		check(
 			"M5: after an import the detail view opens the canonical provider id",
-			session.view.detailProvider === "fireworks" && after.includes("/login (auth.json)") && after.includes("● active"),
+			session.view.detailProvider === "fireworks" && after.includes("auth.json") && after.includes("● active"),
 			`${session.view.detailProvider}\n${after}`,
 		);
 	}
@@ -2104,9 +2242,9 @@ try {
 		check(
 			"M8: r on a pool key named like pi's /login never re-enables pi's login key",
 			row >= 0 &&
-				frame.includes("named like pi's /login") &&
+				frame.includes("named like auth.json") &&
 				local.calls.enableExhausted.length === 0 &&
-				/named like pi's \/login/.test(session.view.status?.text ?? ""),
+				/named like auth\.json/.test(session.view.status?.text ?? ""),
 			`${JSON.stringify(local.calls.enableExhausted)} | ${session.view.status?.text}\n${frame}`,
 		);
 	}

@@ -38,7 +38,7 @@ pi install /path/to/pi-keygate
 - **Provider adapters** — includes specific error handling for `river`, `neuralwatt`, `fireworks`, `openai-codex`, and `openai`, along with a conservative fallback and custom regex triggers for other providers.
 - **Tabbed TUI (`/keygate`)** — manage pools, triggers, and settings in three tabs (`Pools`, `Triggers`, `Settings`), including bulk key paste and `.txt` file import.
 - **Rotation strategies** — `failover` (default), `round-robin`, `stalest-first`, `random`, and `quota-first`.
-- **Credential handling** — keys are masked in the UI and notifications (`••••last4`), state and config files are written atomically with mode `0600`, and corrupt JSON files are never overwritten.
+- **Credential handling** — keys are masked in the UI and notifications (`••••last4`), state and config files are written atomically with mode `0600`, and corrupt JSON files are never overwritten. The global `showFullKeys` setting (OFF by default) can reveal full API keys in the local TUI and `/keygate status` only; traces, notifications, errors, and masked entry stay masked.
 
 ## Default Triggers
 

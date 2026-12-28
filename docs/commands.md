@@ -32,16 +32,18 @@ Bare `/keygate` opens the polished 3-tab TUI with `Tab` / `Shift+Tab` switching:
   key / capture OAuth login, **bulk add keys** (multi-line paste box or `.txt` file import), re-enable
   exhausted keys, and remove with confirmation.
   The **Active** column names the source in effect and masks its key — `● auth.json ••••last4` for
-  pi's `/login` key, `● pool: key-1 ••••last4` for a pool entry — and a pool with
-  `useStoredLoginFirst` also lists a read-only `/login (auth.json)` row.
+  pi's stored `auth.json` key, `● pool: key-1 ••••last4` for a pool entry — and a pool with
+  `useStoredLoginFirst` also lists a read-only `auth.json` row.
 - **Triggers** — edit global defaults and per-provider `Inherit global` / `ON` / `OFF` overrides.
 - **Settings** — edit `maxRetries`, `cooldownMs`, `overloadedCooldownMs`, `notifications`, `leases`,
   per-provider `strategy`, `takeoverOAuth`, and quota footer toggle. A row is offered only when the
   selected pool can use it: `takeoverOAuth` for `keys` pools only, and a strategy list that leaves out
   `stalest-first` on a `keys` pool and `quota-first` on a pool without a `quota` block, so a setting
-  that would silently degrade is never one Enter away.
+  that would silently degrade is never one Enter away. The global **Show full keys** toggle
+  (`Reveal keys in TUI & status`) is OFF by default; when ON it reveals full API keys only in the
+  local Pools row, Provider Detail view, and `/keygate status`.
 
-**Use /login first** (`Spend /login before pool`) is a global toggle that is ON by default, with a
+**Use auth.json first** (`Spend auth.json before pool`) is a global toggle that is ON by default, with a
 per-`keys`-pool `Inherit` / `ON` / `OFF` override.
 
 Every action persists atomically to `~/.pi/agent/pi-keygate.json` (creating it with mode `0600` if
@@ -138,8 +140,8 @@ Clears `exhausted` in `pi-keygate-state.json`, resets cooldown/status/failures, 
 usable key immediately unless routing is paused. Replacing a key's secret also clears exhaustion.
 
 For a `keys` pool with `useStoredLoginFirst`, naming the virtual entry — `/keygate enable fireworks
-/login` (`login` and `auth.json` work too) — or `--all` clears pi's `/login` bench (persistent or
-session-only) and returns that key to first priority.
+auth.json` (`/login` and `login` still work as aliases) — or `--all` clears the `auth.json` bench
+(persistent or session-only) and returns that key to first priority.
 
 ### `remove`
 
@@ -198,12 +200,12 @@ now, and `(none)` means nothing is. `exhausted` carries over via `pi-keygate-sta
 the entry a new session resumes from. For `accounts` pools, expiry is shown but secrets/tokens never are.
 
 For a `keys` pool the `source` is written in words: `pool (pi-keygate.json)` while a pool key is
-installed, `/login (auth.json)` while pi's own `/login` key is in effect (with a masked
-`/login (auth.json)` row), and pi's own source when keygate installs nothing.
+installed, `auth.json` while pi's stored `auth.json` key is in effect (with a masked `auth.json` row),
+and pi's own source when keygate installs nothing.
 
 ### `quota`
 
-Prints what each entry of every pool with a `quota` block reads, one row per entry, the credential in effect marked `▶` (for a keys pool with pi's own `/login` key in effect, that key gets its own `/login (auth.json)` row):
+Prints what each entry of every pool with a `quota` block reads, one row per entry, the credential in effect marked `▶` (for a keys pool with pi's stored `auth.json` key in effect, that key gets its own `auth.json` row):
 
 ```
 /keygate quota        → 🔑 keygate: quota

@@ -27,7 +27,7 @@ export type PoolKind = "keys" | "oauth";
 export type ExhaustedRecordPool = PoolKind | "login";
 
 /**
- * pi's own stored `/login` API key, as a source in front of a keys pool.
+ * pi's own stored API key in `auth.json`, as a source in front of a keys pool.
  *
  * It is never a pool entry: it has no name in pi-keygate.json, claims no lease and
  * cannot be pinned or removed. Its exhaustion record is keyed by this name, carries
@@ -35,16 +35,16 @@ export type ExhaustedRecordPool = PoolKind | "login";
  */
 export const STORED_LOGIN_NAME = "__stored_login__";
 /** What the TUI and `/keygate status` call it. */
-export const STORED_LOGIN_LABEL = "/login (auth.json)";
+export const STORED_LOGIN_LABEL = "auth.json";
 /** What a rotation notice and a trace call it. */
-export const STORED_LOGIN_SHORT = "/login";
-/** Labels `/keygate enable` accepts for that record. */
+export const STORED_LOGIN_SHORT = "auth.json";
+/** Labels `/keygate enable` accepts for that record (old labels stay valid). */
 export const STORED_LOGIN_ALIASES: readonly string[] = [
 	STORED_LOGIN_NAME,
 	STORED_LOGIN_SHORT,
-	STORED_LOGIN_LABEL,
+	"/login",
+	"/login (auth.json)",
 	"login",
-	"auth.json",
 ];
 
 export type RotationStrategy =
@@ -128,7 +128,7 @@ export interface ProviderConfig {
 	identityPath?: string;
 	/** Explicit per-provider override; undefined inherits the top-level `leases` default. */
 	leases?: boolean;
-	/** Keys pools only. Spend pi's stored `/login` API key before the pool's; undefined inherits the top-level default. */
+	/** Keys pools only. Spend pi's stored auth.json API key before the pool's; undefined inherits the top-level default. */
 	useStoredLoginFirst?: boolean;
 }
 
@@ -142,8 +142,10 @@ export interface KeyGateConfig {
 	overloadedCooldownMs: number;
 	leases: boolean;
 	notifications?: NotificationLevel;
-	/** Global default for keys pools: spend pi's stored `/login` API key before the pool's. Defaults to true. */
+	/** Global default for keys pools: spend pi's stored auth.json API key before the pool's. Defaults to true. */
 	useStoredLoginFirst?: boolean;
+	/** Reveal full API keys in the local TUI and /keygate status. Defaults to false (masked). */
+	showFullKeys?: boolean;
 	warnings?: string[];
 }
 

@@ -1976,7 +1976,7 @@ try {
 				"login: discovery reports the /login source, its masked key and a live count that includes it",
 				discovered?.activeSource === "login" &&
 					discovered.activeMasked === "••••9f3a" &&
-					discovered.activeName === "/login" &&
+					discovered.activeName === "auth.json" &&
 					discovered.liveCount === 3 &&
 					discovered.exhaustedCount === 0,
 				JSON.stringify(discovered),
@@ -2007,7 +2007,7 @@ try {
 			);
 			check(
 				"login: the rotation notice names the switch from /login into the pool",
-				mock.notifications.some((entry) => entry.message.includes("fireworks /login → A (quota, 2 left)")),
+				mock.notifications.some((entry) => entry.message.includes("fireworks auth.json → A (quota, 2 left)")),
 				JSON.stringify(mock.notifications),
 			);
 			check(
@@ -2222,7 +2222,7 @@ try {
 			const refused = await mock.controller.pinEntry(mock.ctx, "fireworks", "/login");
 			check(
 				"login: pinning the /login key is refused",
-				refused.ok === false && /login/.test(refused.error ?? "") && mock.setCalls.length === 0,
+				refused.ok === false && /auth\.json/.test(refused.error ?? "") && mock.setCalls.length === 0,
 				JSON.stringify({ refused, sets: mock.setCalls }),
 			);
 			const pinned = await mock.controller.pinEntry(mock.ctx, "fireworks", "B");
@@ -2242,7 +2242,7 @@ try {
 				rtOf(mock)?.pinned === false &&
 					rtOf(mock)?.installed?.name === "__stored_login__" &&
 					mock.removeCalls.length === 1 &&
-					mock.notifications.some((entry) => entry.message.includes("fireworks B → /login (unauthorized, 2 left)")),
+					mock.notifications.some((entry) => entry.message.includes("fireworks B → auth.json (unauthorized, 2 left)")),
 				JSON.stringify({ removes: mock.removeCalls, installed: rtOf(mock)?.installed, notifications: mock.notifications }),
 			);
 		}
@@ -2282,7 +2282,7 @@ try {
 					rtOf(mock)?.installed === undefined &&
 					state?.providers?.fireworks?.exhausted?.__stored_login__ !== undefined &&
 					state?.providers?.fireworks?.exhausted?.A !== undefined &&
-					mock.notifications.some((entry) => entry.kind === "error" && entry.message.includes("exhausted") && entry.message.includes("/login")),
+					mock.notifications.some((entry) => entry.kind === "error" && entry.message.includes("exhausted") && entry.message.includes("auth.json")),
 				JSON.stringify({ removes: mock.removeCalls, state, notifications: mock.notifications }),
 			);
 		}
@@ -3131,6 +3131,220 @@ try {
 				!JSON.stringify(mock.notifications).includes("opaque-config-secret-4d1e") &&
 					mock.notifications.some((entry) => /config/.test(entry.message)),
 				JSON.stringify(mock.notifications),
+			);
+		}
+	}
+
+	// -----------------------------------------------------------------------
+	// 16. Final polish pass: auth.json rotation at index 0 and retired quota workers
+	// -----------------------------------------------------------------------
+	{
+		// 16.1: active=key-1 (currentIndex 0) + auth.json serving 402 must rotate to key-1,
+		// never report the whole pool exhausted.
+		{
+			const LOGIN_KEY = "opaque-login-key-9f3a";
+			const POOL_KEY = "opaque-pool-key-aaaa";
+			const files = scenario(
+				"polish-login-current-index-zero",
+				{ leases: false, providers: [{ name: "fireworks", keys: [{ name: "key-1", value: POOL_KEY }] }] },
+				{ state: { version: 1, providers: { fireworks: { active: "key-1" } } } },
+			);
+			const agentDir = process.env.PI_CODING_AGENT_DIR;
+			const authFile = join(agentDir, "auth.json");
+			// Start on pool key-1 so selectedIndex/currentIndex is 0 and active=key-1.
+			const mock = makeMock({
+				providers: { fireworks: defaultProvider("fireworks") },
+				activeProvider: "fireworks",
+				stored: {},
+			});
+			await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+			// pi's /login lands mid-session: auth.json and the credential store now hold the key.
+			writeFileSync(authFile, JSON.stringify({ fireworks: { type: "api_key", key: LOGIN_KEY } }, null, 2));
+			mock.setStored("fireworks", { type: "api_key", key: LOGIN_KEY });
+			await mock.call("before_agent_start", { type: "before_agent_start" }, mock.ctx);
+			const rt = mock.controller.getRuntimes().get("fireworks");
+			const setup =
+				rt?.currentIndex === 0 &&
+				rt.installed?.name === "__stored_login__" &&
+				rt.storedLogin?.value === LOGIN_KEY &&
+				readState(files.stateFile)?.providers?.fireworks?.active === "key-1";
+			await mock.call("before_provider_request", { type: "before_provider_request", payload: {} }, mock.ctx);
+			await mock.call("message_end", errorMessage("fireworks", "402 Payment Required"), mock.ctx);
+			check(
+				"polish: auth.json 402 with currentIndex 0 rotates cleanly to funded key-1 instead of notifying exhausted",
+				setup &&
+					rt?.installed?.name === "key-1" &&
+					mock.setCalls.at(-1)?.apiKey === POOL_KEY &&
+					rt?.storedLogin?.exhausted !== undefined &&
+					!mock.notifications.some((entry) => entry.kind === "error" && /exhausted/.test(entry.message)) &&
+					mock.notifications.some((entry) => entry.message.includes("→ key-1 (quota")),
+				JSON.stringify({
+					setup,
+					installed: rt?.installed,
+					storedLoginExhausted: rt?.storedLogin?.exhausted !== undefined,
+					sets: mock.setCalls,
+					notifications: mock.notifications,
+				}),
+			);
+		}
+
+		// 16.2: a quota worker retired by reload cannot dispatch queued entries, overwrite a newer
+		// cache record, or release a newer claim.
+		{
+			const POOL_A = "opaque-pool-key-aaaa";
+			const POOL_B = "opaque-pool-key-bbbb";
+			const endpoint = (url) => ({
+				url,
+				authFrom: "key",
+				concurrency: 1,
+				timeoutMs: 5_000,
+			});
+			const provider = (url) => ({
+				name: "fireworks",
+				keys: [
+					{ name: "A", value: POOL_A },
+					{ name: "B", value: POOL_B },
+				],
+				quota: {
+					from: ["endpoint"],
+					endpoint: endpoint(url),
+					quotas: [{ id: "w", primary: true, usedPct: "p" }],
+				},
+			});
+			const files = scenario("polish-quota-worker-retired", {
+				providers: [provider("https://quota-old.example.test/usage")],
+			});
+			const mock = makeMock({ providers: { fireworks: defaultProvider("fireworks") }, activeProvider: "fireworks" });
+			await mock.controller.prepare(mock.ctx);
+			const oldRuntime = mock.controller.getRuntimes().get("fireworks");
+			const originalFetch = globalThis.fetch;
+			const requests = [];
+			let releaseFirst;
+			let firstReached;
+			const firstSeen = new Promise((resolve) => {
+				firstReached = resolve;
+			});
+			globalThis.fetch = async (url, init) => {
+				requests.push({ url: String(url), headers: init?.headers ?? {} });
+				if (requests.length === 1) {
+					await new Promise((resolve) => {
+						releaseFirst = resolve;
+						firstReached();
+					});
+				}
+				return {
+					ok: true,
+					status: 200,
+					headers: { get: () => null },
+					json: async () => ({ p: 40 }),
+					text: async () => JSON.stringify({ p: 40 }),
+				};
+			};
+			try {
+				const refreshPromise = mock.controller.refreshQuota(mock.ctx, { force: true, all: true });
+				await firstSeen;
+				// A reload replaces the runtime generation and endpoint while A's probe is in flight.
+				writeFileSync(
+					files.configFile,
+					JSON.stringify({ providers: [provider("https://quota-new.example.test/usage")] }, null, 2),
+				);
+				await mock.controller.reloadAll(mock.ctx);
+				const newRuntime = mock.controller.getRuntimes().get("fireworks");
+				const newCfg = newRuntime?.quota;
+				const { leaseDir } = await import("../src/config.ts");
+				const { QuotaCacheStore, probeIdentity, endpointOrigin } = await import("../src/quota-cache.ts");
+				const store = new QuotaCacheStore(leaseDir());
+				const newEntry = { value: POOL_A };
+				const newIdentity = probeIdentity(newCfg, newEntry, newRuntime.kind);
+				const newerAt = Date.now();
+				const newerRecord = {
+					v: 2,
+					providerId: "fireworks",
+					entry: "A",
+					origin: endpointOrigin(newCfg.endpoint.url),
+					credential: newIdentity.credential,
+					config: newIdentity.config,
+					attemptedAt: newerAt,
+					snapshot: {
+						buckets: [
+							{
+								id: "w",
+								kind: "window",
+								unit: "percent",
+								usedPct: 55,
+								observedAt: newerAt,
+								source: "endpoint",
+							},
+						],
+						primary: "w",
+						source: "endpoint",
+						fetchedAt: newerAt,
+					},
+					error: "newer-record-sentinel",
+				};
+				store.save(newerRecord);
+				const claimFile = store.claimFile("fireworks", "A");
+				writeFileSync(claimFile, `${process.pid}\n`, { mode: 0o600 });
+				releaseFirst();
+				await refreshPromise;
+				const persistedRaw = JSON.parse(readFileSync(store.recordFile("fireworks", "A"), "utf8"));
+				const persisted = store.load(
+					"fireworks",
+					"A",
+					endpointOrigin(newCfg.endpoint.url),
+					newIdentity,
+					Date.now(),
+				);
+				check(
+					"polish: quota worker retired by reload dispatches no queued entry and leaves newer cache/claim intact",
+					requests.length === 1 &&
+						persisted?.snapshot?.buckets?.[0]?.usedPct === 55 &&
+						persisted?.error === "newer-record-sentinel" &&
+						persistedRaw.error === "newer-record-sentinel" &&
+						existsSync(claimFile) &&
+						oldRuntime?.keys[0]?.quota === undefined &&
+						newRuntime?.keys[0]?.quota === undefined,
+					JSON.stringify({
+						requests: requests.map((request) => request.url),
+						persisted,
+						claimStill: existsSync(claimFile),
+						oldQuota: oldRuntime?.keys[0]?.quota?.buckets?.[0]?.usedPct,
+						newQuota: newRuntime?.keys[0]?.quota?.buckets?.[0]?.usedPct,
+					}),
+				);
+			} finally {
+				globalThis.fetch = originalFetch;
+			}
+		}
+
+		// 16.3: showFullKeys persists through setGlobalSetting and applies live to discovery.
+		{
+			const KEY = "sk-pool-visible-1234";
+			const files = scenario("polish-show-full-keys", {
+				providers: [{ name: "fireworks", keys: [{ name: "A", value: KEY }] }],
+			});
+			const mock = makeMock({ providers: { fireworks: defaultProvider("fireworks") }, activeProvider: "fireworks" });
+			await mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+			const masked = mock.controller.discoverProviders(mock.ctx).find((item) => item.hasPool)?.activeMasked;
+			const on = await mock.controller.setGlobalSetting(mock.ctx, { showFullKeys: true });
+			const onFile = readConfig(files.configFile);
+			const liveOn = mock.controller.getConfig()?.showFullKeys;
+			const full = mock.controller.discoverProviders(mock.ctx).find((item) => item.hasPool)?.activeMasked;
+			const off = await mock.controller.setGlobalSetting(mock.ctx, { showFullKeys: false });
+			const offFile = readConfig(files.configFile);
+			const maskedAgain = mock.controller.discoverProviders(mock.ctx).find((item) => item.hasPool)?.activeMasked;
+			check(
+				"polish: showFullKeys persists, applies live to discovery, and never reaches notifications",
+				masked === "••••1234" &&
+					on.ok === true &&
+					onFile.showFullKeys === true &&
+					liveOn === true &&
+					full === KEY &&
+					off.ok === true &&
+					offFile.showFullKeys === false &&
+					maskedAgain === "••••1234" &&
+					!JSON.stringify(mock.notifications).includes(KEY),
+				JSON.stringify({ masked, on, onFile, liveOn, full, off, offFile, maskedAgain, notifications: mock.notifications }),
 			);
 		}
 	}
