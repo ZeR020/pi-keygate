@@ -6,6 +6,8 @@ Manage multiple API keys and OAuth accounts per provider in [pi](https://pi.dev)
 
 [![CI](https://github.com/ZeR020/pi-keygate/actions/workflows/ci.yml/badge.svg)](https://github.com/ZeR020/pi-keygate/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ZeR020/pi-keygate)](https://github.com/ZeR020/pi-keygate/releases)
+[![npm version](https://img.shields.io/npm/v/pi-keygate)](https://www.npmjs.com/package/pi-keygate)
+[![npm downloads](https://img.shields.io/npm/dm/pi-keygate)](https://www.npmjs.com/package/pi-keygate)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![TypeScript](https://img.shields.io/badge/TypeScript-6-3178c6.svg)](./tsconfig.json)
 
@@ -35,7 +37,7 @@ pi install /path/to/pi-keygate
 - **API-key and OAuth pools** — keep separate lists of API keys (`keys`) or OAuth logins (`accounts`) for each provider.
 - **Configurable failover triggers** — control whether quota exhaustion, rate limits (`429`), auth errors (`401`/`403`), and OAuth refresh failures rotate credentials, globally or per provider.
 - **Persistent exhaustion tracking** — exhausted API keys are recorded in `~/.pi/agent/pi-keygate-state.json` so they stay skipped across restarts until you re-enable or replace them.
-- **Provider adapters** — includes specific error handling for `river`, `neuralwatt`, `fireworks`, `openai-codex`, and `openai`, along with a conservative fallback and custom regex triggers for other providers.
+- **Provider adapters** — includes specific error handling for `river`, `neuralwatt`, `fireworks`, `openai-codex`, `openai`, `deepseek`, `anthropic`, `openrouter`, `google`, and `xai`, along with a conservative fallback and custom regex triggers for other providers.
 - **Tabbed TUI (`/keygate`)** — manage pools, triggers, and settings in three tabs (`Pools`, `Triggers`, `Settings`), including bulk key paste and `.txt` file import.
 - **Rotation strategies** — `failover` (default), `round-robin`, `stalest-first`, `random`, and `quota-first`.
 - **Credential handling** — keys are masked in the UI and notifications (`••••last4`), state and config files are written atomically with mode `0600`, and corrupt JSON files are never overwritten. The global `showFullKeys` setting (OFF by default) can reveal full API keys in the local TUI and `/keygate status` only; traces, notifications, errors, and masked entry stay masked.
