@@ -60,8 +60,9 @@ missing) and applies live without `/reload`. Raw keys never leak in the rendered
 
 Single-key entry — the TUI's "Add a single key" card and `/keygate add <provider> [name]` — is
 always whole-line (raw): whatever you type or paste is the key. Both ask through a masked prompt
-that shows only the last four characters, so a key never appears on screen, in scrollback or in a
-recording.
+that shows nothing of the key while you type (a fixed row of bullets), so a key never appears on
+screen, in scrollback or in a recording. Its last four characters (`••••last4`) are shown only
+after it is stored — in the pool list, `/keygate status` and `/keygate quota`.
 
 ## Commands reference
 

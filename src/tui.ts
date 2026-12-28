@@ -2197,8 +2197,17 @@ const DIALOG_LABELS: Record<TuiDialog["kind"], string> = {
 const CARET: Piece = { text: "▏", color: "accent" };
 
 /**
+ * What every secret shows while it is being entered: a fixed row of bullets.
+ *
+ * A rolling "last four characters" preview looks harmless per frame, but each keystroke
+ * replaces the suffix, so a recording of the frames spells out the whole secret after its
+ * first few characters. `••••last4` (`maskKey`) is shown only once the secret is stored.
+ */
+export const EDITING_MASK = "••••••••";
+
+/**
  * Masked preview of one raw line, judged by the parser that would save it: a line the parser
- * accepts shows `••••last4` (with its label in labeled mode); in raw mode nothing is ever
+ * accepts shows the fixed mask (with its label in labeled mode); in raw mode nothing is ever
  * read as a label, comments are keys, and short lines become bullets.
  */
 function previewLine(raw: string, rawMode = false): Piece[] {
@@ -2207,12 +2216,12 @@ function previewLine(raw: string, rawMode = false): Piece[] {
 	if (!rawMode && line.startsWith("#")) return [{ text: "# comment", color: "dim" }];
 	const saved = parseBulkKeys(line, [], { raw: rawMode }).added[0];
 	if (saved === undefined) return [{ text: "••••", color: "muted" }];
-	if (rawMode) return [{ text: maskKey(saved.value), color: "muted" }];
+	if (rawMode) return [{ text: EDITING_MASK, color: "muted" }];
 	const eq = line.indexOf("=");
 	const label = eq >= 0 ? cleanText(line.slice(0, eq).trim()) : "";
 	return label === ""
-		? [{ text: maskKey(saved.value), color: "muted" }]
-		: [{ text: label, color: "text" }, { text: "=", color: "dim" }, { text: maskKey(saved.value), color: "muted" }];
+		? [{ text: EDITING_MASK, color: "muted" }]
+		: [{ text: label, color: "text" }, { text: "=", color: "dim" }, { text: EDITING_MASK, color: "muted" }];
 }
 
 /** Rail note for the paste card: what the lines would add. Counts only, never key material. */
@@ -3710,8 +3719,9 @@ export interface MaskedKeyPromptOptions {
 export type MaskedKeyResult = { status: "entered"; value: string } | { status: "cancelled" } | { status: "unavailable" };
 
 /**
- * One-line key entry that never shows more than the last four characters of what was
- * entered. Pasted text — bracketed paste, even split across several inputs — is inserted as
+ * One-line key entry that shows nothing of what is entered, not even its last characters:
+ * a rolling suffix would let a recording of the frames rebuild the key. The whole line is the
+ * key. Pasted text — bracketed paste, even split across several inputs — is inserted as
  * text and never read as key presses. Deliberately NOT `ctx.ui.input`: that renders its
  * value as typed, so a key would sit on screen, in scrollback and in recordings.
  */
@@ -3771,12 +3781,12 @@ export class MaskedKeyInput implements Component {
 
 	render(width: number): string[] {
 		const fit = (line: string): string => truncateToWidth(line, Math.max(1, width));
-		const shown = this.#value === "" ? "" : maskKey(this.#value);
+		const shown = this.#value === "" ? "" : EDITING_MASK;
 		return [
 			this.#theme.fg("text", this.#options.title),
 			this.#theme.fg(
 				"muted",
-				this.#options.hint ?? "The key stays masked — only its last four characters are shown.",
+				this.#options.hint ?? "Nothing of the key is shown while you type — its last four characters appear once it is stored.",
 			),
 			`${this.#theme.fg("text", shown)}${this.#theme.fg("accent", "▏")}`,
 			this.#theme.fg("dim", "[Enter] Add   [Esc] Cancel"),

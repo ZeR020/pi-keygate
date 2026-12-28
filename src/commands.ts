@@ -80,19 +80,84 @@ export interface ParsedCommandArgs {
 	sub: Subcommand | "tui";
 	args: string[];
 	usage: string;
+	/** Set when the text cannot be read as a command; the dispatcher reports it and stops. */
+	error?: string;
 }
+
+/** Words already closed by whitespace, plus the word still open at the very end of the text. */
+interface ScannedArgs {
+	words: string[];
+	trailing?: { text: string; unterminated: boolean };
+}
+
+/**
+ * Split command text into words. A word wrapped in `"` or `'` stays one word, so a pool or
+ * entry name and a file path may contain spaces; inside quotes `\` escapes that quote or
+ * itself and is literal otherwise (Windows paths). Quotes inside an unquoted word are literal.
+ *
+ * Names may contain spaces (bulk import keeps `label=key` labels whole), and a name that
+ * arrived unquoted as two words must never be read as its first word alone — the handlers
+ * refuse extra words instead.
+ */
+function scanArgs(text: string): ScannedArgs {
+	const words: string[] = [];
+	let index = 0;
+	while (index < text.length) {
+		while (index < text.length && /\s/.test(text[index] as string)) index += 1;
+		if (index >= text.length) break;
+		let quote: '"' | "'" | undefined =
+			text[index] === '"' || text[index] === "'" ? (text[index] as '"' | "'") : undefined;
+		if (quote !== undefined) index += 1;
+		let word = "";
+		while (index < text.length) {
+			const char = text[index] as string;
+			if (quote !== undefined) {
+				const next = text[index + 1];
+				if (char === "\\" && (next === quote || next === "\\")) {
+					word += next;
+					index += 2;
+					continue;
+				}
+				if (char === quote) {
+					quote = undefined;
+					index += 1;
+					continue;
+				}
+				word += char;
+				index += 1;
+				continue;
+			}
+			if (/\s/.test(char)) break;
+			word += char;
+			index += 1;
+		}
+		if (quote !== undefined) return { words, trailing: { text: word, unterminated: true } };
+		if (index >= text.length) return { words, trailing: { text: word, unterminated: false } };
+		words.push(word);
+	}
+	return { words };
+}
+
+/** Quote a word for a completion value when it would otherwise read as two words. */
+function completionWord(value: string): string {
+	return /\s/.test(value) ? `"${value.replace(/[\\"]/g, (char) => `\\${char}`)}"` : value;
+}
+
+const UNTERMINATED_QUOTE = "unterminated quote";
 
 /** Parse the raw text after `/keygate`; a bare command selects the TUI. */
 export function parseCommandArgs(args: string): ParsedCommandArgs {
-	const tokens = String(args ?? "").trim().split(/\s+/).filter(Boolean);
+	const scan = scanArgs(String(args ?? ""));
+	const tokens = [...scan.words, ...(scan.trailing === undefined ? [] : [scan.trailing.text])];
+	const error = scan.trailing?.unterminated === true ? UNTERMINATED_QUOTE : undefined;
 	const first = tokens[0]?.toLowerCase() ?? "";
 	if (!first) return { sub: "tui", args: [], usage: USAGE.tui };
 	if (first === "--help" || first === "-h") return { sub: "help", args: [], usage: USAGE.help };
 	if (!(SUBCOMMANDS as readonly string[]).includes(first)) {
-		return { sub: "status", args: tokens, usage: USAGE.status };
+		return { sub: "status", args: tokens, usage: USAGE.status, ...(error === undefined ? {} : { error }) };
 	}
 	const sub = first as Subcommand;
-	return { sub, args: tokens.slice(1), usage: USAGE[sub] };
+	return { sub, args: tokens.slice(1), usage: USAGE[sub], ...(error === undefined ? {} : { error }) };
 }
 
 export const COMMAND_HELP = [
@@ -336,16 +401,15 @@ export function commandCompletions(
 	prefix: string,
 	pools: readonly ProviderConfig[],
 ): CommandCompletion[] | null {
-	const parts = prefix.split(/\s+/);
-	const typing = !/\s$/.test(prefix) && prefix.length > 0;
-	const done = (typing ? parts.slice(0, -1) : parts).filter(Boolean);
-	const current = (typing ? (parts[parts.length - 1] ?? "") : "").toLowerCase();
+	const scan = scanArgs(String(prefix ?? ""));
+	const done = scan.words;
+	const current = (scan.trailing?.text ?? "").toLowerCase();
 	const items = (matches: CommandCompletion[]) => (matches.length > 0 ? matches : null);
 	const poolItems = (sub: string): CommandCompletion[] =>
 		pools
 			.filter((pool) => pool.name.toLowerCase().startsWith(current))
 			.map((pool) => ({
-				value: `${sub} ${pool.name} `,
+				value: `${sub} ${completionWord(pool.name)} `,
 				label: pool.name,
 				description: pool.kind === "oauth" ? "oauth pool" : "keys pool",
 			}));
@@ -384,14 +448,14 @@ export function commandCompletions(
 				candidates
 					.filter((candidate) => candidate.name.toLowerCase().startsWith(current))
 					.map((candidate) => ({
-						value: `triggers ${candidate.name} `,
+						value: `triggers ${completionWord(candidate.name)} `,
 						label: candidate.name,
 						description: candidate.description,
 					})),
 			);
 		}
 		if (done.length === 2) {
-			const provider = done[1] ?? "";
+			const provider = completionWord(done[1] ?? "");
 			return items(
 				TRIGGER_KEYS.filter((key) => key.toLowerCase().startsWith(current)).map((key) => ({
 					value: `triggers ${provider} ${key} `,
@@ -424,12 +488,12 @@ export function commandCompletions(
 		const entries = pool.kind === "oauth" ? (pool.accounts ?? []) : (pool.keys ?? []);
 		const candidates = [
 			...entries.map((entry) => ({
-				value: `enable ${pool.name} ${entry.name}`,
+				value: `enable ${completionWord(pool.name)} ${completionWord(entry.name)}`,
 				label: entry.name,
 				description: pool.kind === "oauth" ? "existing account" : "existing key",
 			})),
 			{
-				value: `enable ${pool.name} --all`,
+				value: `enable ${completionWord(pool.name)} --all`,
 				label: "--all",
 				description: "re-enable every exhausted entry",
 			},
@@ -457,7 +521,7 @@ export function commandCompletions(
 		if (!"--all".startsWith(current)) return null;
 		return items([
 			{
-				value: `quota ${pool.name} --all`,
+				value: `quota ${completionWord(pool.name)} --all`,
 				label: "--all",
 				description: "probe every entry for fresh readings",
 			},
@@ -470,7 +534,7 @@ export function commandCompletions(
 				.filter((value) => !(value === "quota-first" && pool.quota === undefined))
 				.filter((value) => value.startsWith(current))
 				.map((value) => ({
-					value: `strategy ${pool.name} ${value}`,
+					value: `strategy ${completionWord(pool.name)} ${value}`,
 					label: value,
 					description: STRATEGY_DESCRIPTIONS[value],
 				})),
@@ -482,7 +546,7 @@ export function commandCompletions(
 		entries
 			.filter((entry) => entry.name.toLowerCase().startsWith(current))
 			.map((entry) => ({
-				value: `${sub} ${pool.name} ${entry.name}`,
+				value: `${sub} ${completionWord(pool.name)} ${completionWord(entry.name)}`,
 				label: entry.name,
 				description:
 					sub === "add" ? (pool.kind === "oauth" ? "existing account" : "existing key") : undefined,
@@ -519,8 +583,20 @@ function notify(
 	emit(ctx, `🔑 keygate: ${message}`, kind);
 }
 
-function usageWarning(ctx: ExtensionContext, parsed: ParsedCommandArgs): void {
-	notify(ctx, `usage — /keygate ${parsed.usage}`, "warning");
+function usageWarning(ctx: ExtensionContext, parsed: ParsedCommandArgs, detail?: string): void {
+	notify(ctx, `usage — /keygate ${parsed.usage}${detail === undefined ? "" : ` (${detail})`}`, "warning");
+}
+
+const SPACED_WORD_HINT = 'quote a name or path that contains spaces, e.g. "work west"';
+
+/**
+ * Refuse extra words instead of reading the first one as the name. Every command with
+ * operands gates on this: a name like `work west` must never land on an entry called `work`.
+ */
+function tooManyArgs(ctx: ExtensionContext, parsed: ParsedCommandArgs, max: number): boolean {
+	if (parsed.args.length <= max) return false;
+	usageWarning(ctx, parsed, `got ${parsed.args.length} arguments; ${SPACED_WORD_HINT}`);
+	return true;
 }
 
 function onOff(value: boolean): string {
@@ -611,6 +687,7 @@ async function handleStatus(
 	controller: KeyGateController,
 ): Promise<void> {
 	const wanted = parsed.args[0];
+	if (tooManyArgs(ctx, parsed, 1)) return;
 	if (wanted?.startsWith("--")) {
 		usageWarning(ctx, parsed);
 		return;
@@ -748,6 +825,7 @@ async function handleAccount(
 	controller: KeyGateController,
 ): Promise<void> {
 	const [wanted, label] = parsed.args;
+	if (tooManyArgs(ctx, parsed, 2)) return;
 	if (!wanted) {
 		usageWarning(ctx, parsed);
 		return;
@@ -830,8 +908,8 @@ async function handleKeysAdd(
 ): Promise<void> {
 	const requestedName = parsed.args[1]?.trim() || undefined;
 	// Never `ctx.ui.input` for a secret: it renders what is typed, so the key would sit on
-	// screen, in scrollback and in recordings. The masked prompt shows only the last four
-	// characters, and the whole line is the key — one containing `=` is never cut in two.
+	// screen, in scrollback and in recordings. The masked prompt shows nothing of the key
+	// while it is entered; the whole line is the key — one containing `=` is never cut in two.
 	const prompt = await promptMaskedKey(ctx, {
 		title: `API key for ${poolName}${requestedName ? `/${requestedName}` : ""}`,
 	});
@@ -1055,6 +1133,7 @@ async function handleAdd(
 	controller: KeyGateController,
 ): Promise<void> {
 	const wanted = parsed.args[0];
+	if (tooManyArgs(ctx, parsed, 2)) return;
 	if (!wanted) {
 		usageWarning(ctx, parsed);
 		return;
@@ -1086,7 +1165,12 @@ async function handleImport(
 	// `--raw` reads every line as one whole key (keeping `=` and `#`); without it the
 	// labeled parser reads `key` or `label=key` and skips `#` comments.
 	const raw = parsed.args.includes("--raw");
-	const [wanted, filePath] = parsed.args.filter((arg) => arg !== "--raw");
+	const operands = parsed.args.filter((arg) => arg !== "--raw");
+	if (operands.length > 2) {
+		usageWarning(ctx, parsed, `got ${operands.length} arguments; ${SPACED_WORD_HINT}`);
+		return;
+	}
+	const [wanted, filePath] = operands;
 	if (!wanted || !filePath) {
 		usageWarning(ctx, parsed);
 		return;
@@ -1133,7 +1217,8 @@ async function handleEnable(
 	controller: KeyGateController,
 ): Promise<void> {
 	const wanted = parsed.args[0];
-	if (!wanted || parsed.args.length > 2) {
+	if (tooManyArgs(ctx, parsed, 2)) return;
+	if (!wanted) {
 		usageWarning(ctx, parsed);
 		return;
 	}
@@ -1269,6 +1354,7 @@ async function handleRemove(
 	controller: KeyGateController,
 ): Promise<void> {
 	const [wanted, label] = parsed.args;
+	if (tooManyArgs(ctx, parsed, 2)) return;
 	if (!wanted) {
 		usageWarning(ctx, parsed);
 		return;
@@ -1327,6 +1413,7 @@ async function handleStrategy(
 	controller: KeyGateController,
 ): Promise<void> {
 	const [wanted, tokenRaw] = parsed.args;
+	if (tooManyArgs(ctx, parsed, 2)) return;
 	if (!wanted) {
 		await controller.prepare(ctx);
 		const lines: string[] = [];
@@ -1444,7 +1531,12 @@ async function handleQuota(
 	controller: KeyGateController,
 ): Promise<void> {
 	const flags = parsed.args.filter((arg) => arg.startsWith("--"));
-	const wanted = parsed.args.find((arg) => !arg.startsWith("--"));
+	const operands = parsed.args.filter((arg) => !arg.startsWith("--"));
+	if (operands.length > 1) {
+		usageWarning(ctx, parsed, `got ${operands.length} arguments; ${SPACED_WORD_HINT}`);
+		return;
+	}
+	const wanted = operands[0];
 	if (flags.some((flag) => flag !== "--all")) {
 		usageWarning(ctx, parsed);
 		return;
@@ -1534,6 +1626,10 @@ export async function handleKeyGateCommand(
 	openTui?: OpenKeyGateTui,
 ): Promise<void> {
 	const parsed = parseCommandArgs(args);
+	if (parsed.error !== undefined) {
+		notify(ctx, `${parsed.error} — nothing was changed (usage — /keygate ${parsed.usage}; ${SPACED_WORD_HINT})`, "warning");
+		return;
+	}
 	switch (parsed.sub) {
 		case "tui":
 			if (openTui && ctx.mode === "tui" && ctx.hasUI !== false) {

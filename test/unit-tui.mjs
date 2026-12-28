@@ -41,6 +41,20 @@ const REFRESH_TOKEN = "tok-REFRESH-SECRET";
 const SECRETS = [KEY_ONE, KEY_TWO, KEY_THREE, KEY_FOUR, ACCESS_TOKEN, REFRESH_TOKEN];
 const leaked = (value) => SECRETS.some((secret) => String(value).includes(secret));
 
+/** Frame chrome around a masked row: borders, padding, the caret and the clip ellipsis. */
+const CHROME = /^[\s│╭╮╰╯─▏…]*$/;
+/**
+ * True when a masked row shows anything but its bullets: text after the mask (a rolling
+ * "last four" suffix), or — in a raw row, where the whole line is the key — text before it.
+ * Applied to every frame of a sequence, it is what a recording of that sequence would see.
+ * Labeled rows may show `label=` before the mask; that label is not the secret.
+ */
+const maskShows = (frame, labeled = false) =>
+	frame.split("\n").some((line) => {
+		const at = line.indexOf("•");
+		if (at === -1) return false;
+		return !CHROME.test(line.slice(at).replace(/^•+/, "")) || !(labeled || CHROME.test(line.slice(0, at)));
+	});
 const plainTheme = { fg: (_color, text) => text, bold: (text) => text };
 const ANSI = { accent: 36, muted: 90, success: 32, warning: 33, error: 31, dim: 2, text: 37, border: 90 };
 const ansiTheme = {
@@ -1359,15 +1373,17 @@ try {
 		const singleFrame = text(frame(dialogs["single-key"]));
 		const menuFrame = text(frame(dialogs["import-mode"]));
 		check(
-			"pasted lines preview as label=••••last4, while comments and short lines become bullets",
-			pasteFrame.includes("••••1111") &&
-				pasteFrame.includes("team-b=••••2222") &&
+			"pasted lines preview as a fixed mask with no key characters, while comments stay readable",
+			pasteFrame.includes("••••••••") &&
+				pasteFrame.includes("team-b=••••••••") &&
 				pasteFrame.includes("# comment") &&
 				!pasteFrame.includes("short") &&
-				singleFrame.includes("••••3333") &&
+				singleFrame.includes("••••••••") &&
 				!singleFrame.includes("team-c") &&
 				!leaked(pasteFrame) &&
-				!leaked(singleFrame),
+				!leaked(singleFrame) &&
+				!maskShows(pasteFrame, true) &&
+				!maskShows(singleFrame),
 			pasteFrame,
 		);
 		check(
@@ -1433,7 +1449,11 @@ try {
 			const { session: live, component } = opened(ctl);
 			component.handleInput("b");
 			component.handleInput("\r");
-			typed(component, "sk-typed-0001");
+			const typedFrames = [liveFrame(live)];
+			for (const ch of "sk-typed-0001") {
+				component.handleInput(ch);
+				typedFrames.push(liveFrame(live));
+			}
 			component.handleInput("\r");
 			component.handleInput(pasted("team-b=sk-paste-0002\r\n# note\r\n"));
 			component.handleInput("\u007f"); // backspace removes the pasted line break
@@ -1452,7 +1472,7 @@ try {
 			component.handleInput("\u0004");
 			await component.flush();
 			check(
-				"the paste card edits lines, imports with Ctrl+S and Ctrl+D, and never shows a raw key",
+				"the paste card edits lines, imports with Ctrl+S and Ctrl+D, and no frame sequence reveals a key",
 				buffer === "sk-typed-0001\nteam-b=sk-paste-0002\n# note" &&
 					backToMenu &&
 					reopened &&
@@ -1462,6 +1482,8 @@ try {
 							["fireworks", [{ name: "key-6", value: "sk-second-0003" }]],
 						]) &&
 					!leaked(whileEditing) &&
+					!typedFrames.some((frame) => maskShows(frame, true)) &&
+					!maskShows(whileEditing, true) &&
 					live.view.dialog === undefined &&
 					live.view.status?.tone === "success",
 				`${JSON.stringify(buffer)} | ${JSON.stringify(ctl.calls.addKeysBulk)} | ${live.view.status?.text}`,
@@ -1472,15 +1494,15 @@ try {
 			const ctl = createController();
 			const { session: live, component } = opened(ctl);
 			component.handleInput("n");
-			let exposed = false;
-			for (const ch of `label-1=${KEY_FOUR}`) {
+			const seen = [liveFrame(live)];
+			for (const ch of KEY_FOUR) {
 				component.handleInput(ch);
-				const shown = liveFrame(live);
-				// The preview shows the last four characters as typed, never more: anything
-				// beyond four characters of the key (`sk-live…`) would be a leak.
-				if (leaked(shown) || shown.includes("sk-live")) exposed = true;
+				seen.push(liveFrame(live));
 			}
-			const masked = liveFrame(live).includes("••••4444") && !liveFrame(live).includes("label-1");
+			// Checked on every frame of the sequence: a rolling "last four" preview hid
+			// nothing per frame, yet a recording of all frames rebuilt the whole key.
+			const exposed = leaked(text(seen)) || seen.some((frame) => maskShows(frame));
+			const masked = !exposed && liveFrame(live).includes("••••••••");
 			component.handleInput("\u001b");
 			const cancelled = live.view.dialog === undefined && ctl.calls.addKeysBulk.length === 0 && live.view.status?.text === "No key added.";
 			component.handleInput("n");
@@ -1491,15 +1513,21 @@ try {
 			component.handleInput(pasted("solo=sk-single-0009\nignored-second-line"));
 			component.handleInput("\r");
 			await component.flush();
+			// Stored: the runtime now knows the key, and only now may its last four show.
+			ctl.runtimes.get("fireworks").keys.push(keyState("key-5", "solo=sk-single-0009"));
+			live.refresh(createCtx());
+			const stored = liveFrame(live);
 			check(
-				"the single-key card masks every keystroke, cancels, and adds one key with Enter",
+				"the single-key card shows no key character while typing, and its last four only once added",
 				!exposed &&
 					masked &&
 					cancelled &&
 					empty &&
 					JSON.stringify(ctl.calls.addKeysBulk) ===
 						JSON.stringify([["fireworks", [{ name: "key-5", value: "solo=sk-single-0009" }]]]) &&
-					live.view.status?.tone === "success",
+					live.view.status?.tone === "success" &&
+					stored.includes("••••0009") &&
+					!seen.some((frame) => frame.includes("0009")),
 				`exposed=${exposed} masked=${masked} cancelled=${cancelled} empty=${empty} ${JSON.stringify(ctl.calls.addKeysBulk)} | ${live.view.status?.text}`,
 			);
 		}
@@ -1647,13 +1675,15 @@ try {
 			`${rawDialog} | ${JSON.stringify(bulk)} | ${session.view.status?.text}`,
 		);
 		check(
-			"L3: the raw preview shows only the last four characters of each line",
+			"L3: the raw preview shows a fixed mask for every line and no part of any of them",
 			!preview.includes("QUJD") &&
 				!preview.includes("ab=") &&
 				!preview.includes("not-a") &&
-				preview.includes("UA==") &&
-				preview.includes("mnop") &&
-				preview.includes("ment"),
+				!preview.includes("#not-a-comment") &&
+				!preview.includes("UA==") &&
+				!preview.includes("mnop") &&
+				preview.includes("••••••••") &&
+				!maskShows(preview),
 			preview,
 		);
 	}
@@ -1680,8 +1710,8 @@ try {
 			JSON.stringify(bulk),
 		);
 		check(
-			"L3: the single-key card never shows a key prefix as a label",
-			!preview.includes("QUJD") && !preview.includes("ignored") && preview.includes("UA=="),
+			"L3: the single-key card never shows a key prefix as a label or any part of the key",
+			!preview.includes("QUJD") && !preview.includes("ignored") && !preview.includes("UA==") && preview.includes("••••••••") && !maskShows(preview),
 			preview,
 		);
 	}

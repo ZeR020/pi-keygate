@@ -26,6 +26,13 @@ const check = (label, ok, detail) => {
 	console.log(`${pass ? "PASS" : "FAIL"}  ${label}${!pass && detail !== undefined ? `  (${detail})` : ""}`);
 };
 const same = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
+/**
+ * The masked prompt's value line, across every frame of a sequence: it may show bullets and
+ * the caret and nothing else. A rolling "last four" suffix looked harmless per frame, yet a
+ * recording of all frames spelled out the key.
+ */
+const maskedValueLine = (frame) => frame.split("\n").find((line) => line.includes("▏")) ?? "";
+const maskShows = (frame) => !/^•*▏$/.test(maskedValueLine(frame));
 const eqCase = (label, actual, expected) => {
 	check(label, same(actual, expected), `got ${JSON.stringify(actual)} want ${JSON.stringify(expected)}`);
 };
@@ -63,6 +70,11 @@ const parseCases = [
 	["reload", "reload", [], "reload"],
 	["fireworks", "status", ["fireworks"], "status [provider]"],
 	["  STATUS   fireworks  ", "status", ["fireworks"], "status [provider]"],
+	["add fireworks \"work west\"", "add", ["fireworks", "work west"], "add <provider> [name]"],
+	["remove fireworks 'work west'", "remove", ["fireworks", "work west"], "remove <provider> <name|index>"],
+	["import fireworks \"my keys.txt\" --raw", "import", ["fireworks", "my keys.txt", "--raw"], "import <provider> <filePath> [--raw]"],
+	["account fireworks \"say \\\"hi\\\"\"", "account", ["fireworks", 'say "hi"'], "account <provider> [name|index]"],
+	["status C:\\Users\\me", "status", ["C:\\Users\\me"], "status [provider]"],
 ];
 for (const [input, sub, args, usage] of parseCases) {
 	const parsed = parseCommandArgs(input);
@@ -72,7 +84,14 @@ for (const [input, sub, args, usage] of parseCases) {
 		JSON.stringify(parsed),
 	);
 }
-
+for (const input of ['remove fireworks "work west', "remove fireworks 'work", 'add fireworks "a" "b']) {
+	const parsed = parseCommandArgs(input);
+	check(
+		`parseCommandArgs(${JSON.stringify(input)}) is refused, not truncated`,
+		parsed.error !== undefined && parsed.error !== "",
+		JSON.stringify(parsed),
+	);
+}
 // ---------------------------------------------------------------------------
 // 2. matchEntry — exact, unique case-insensitive, ambiguous refusal, ordinal
 // ---------------------------------------------------------------------------
@@ -274,6 +293,34 @@ check("completions: triggers filters values", same(values("triggers fireworks ra
 check("completions: completed trigger command stops suggesting", labels("triggers fireworks rateLimit on ") === null);
 check("completions: quota offers --all", same(labels("quota fireworks "), ["--all"]), JSON.stringify(labels("quota fireworks ")));
 check("completions: unknown prefix yields null", labels("bogus ") === null);
+// Entry and pool names may contain spaces (bulk import keeps `label=key` labels whole).
+const spaced = [
+	{ name: "fireworks", kind: "keys", keys: [{ name: "work", value: "sk-1" }, { name: "work west", value: "sk-2" }] },
+	{ name: "my provider", kind: "keys", keys: [{ name: "a b", value: "sk-3" }] },
+];
+const spacedValues = (prefix) => commandCompletions(prefix, spaced)?.map((item) => item.value) ?? null;
+check(
+	"completions: an entry name with spaces is inserted quoted, never as two bare words",
+	same(spacedValues("add fireworks w"), ["add fireworks work", 'add fireworks "work west"']),
+	JSON.stringify(spacedValues("add fireworks w")),
+);
+check(
+	"completions: a quoted prefix completes to the quoted name",
+	same(spacedValues('add fireworks "work w'), ['add fireworks "work west"']) &&
+		same(spacedValues("remove fireworks 'work "), ['remove fireworks "work west"']),
+	JSON.stringify([spacedValues('add fireworks "work w'), spacedValues("remove fireworks 'work ")]),
+);
+check(
+	"completions: `work` alone never completes into `work west` (unquoted)",
+	spacedValues("add fireworks work")?.includes("add fireworks work west") === false,
+	JSON.stringify(spacedValues("add fireworks work")),
+);
+check(
+	"completions: a pool name with spaces is quoted too",
+	same(spacedValues("add my"), ["add \"my provider\" "]) &&
+		same(spacedValues('add "my provider" '), ['add "my provider" "a b"']),
+	JSON.stringify([spacedValues("add my"), spacedValues('add "my provider" ')]),
+);
 
 // ---------------------------------------------------------------------------
 // 6. Handler fixture helpers
@@ -1082,14 +1129,26 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 	);
 	check("M3: a key is never requested through ctx.ui.input", inputCalls.length === 0, JSON.stringify(inputCalls));
 	check(
-		"M3: no rendered frame shows more than the last four characters",
-		frames.length > 2 && frames.every((frame) => !frame.includes(opaque) && !frame.includes(opaque.slice(0, -4))),
+		"M3: no frame shows a character of the key — a recording of every frame reveals nothing",
+		frames.length > 2 && !frames.some(maskShows) && !frames.some((frame) => frame.includes(opaque)),
 		JSON.stringify(frames),
 	);
+	const statusEnv = makeCtx();
+	const { controller: statusController } = makeController({
+		config,
+		runtimes: new Map([["fireworks", runtimeState("fireworks", "keys", [keyState("key-1", opaque)])]]),
+	});
+	await handleKeyGateCommand("status fireworks", statusEnv.ctx, statusController);
 	check(
-		"M3: the prompt says so and the result is still reported",
-		frames.length > 0 && frames[0].includes("masked") && notifications.some((entry) => /updated key-1 in fireworks/.test(entry.message)),
-		JSON.stringify({ first: frames[0], notifications }),
+		"M3: the last four characters show only after the key was stored (status)",
+		statusEnv.notifications.some((entry) => /\bkey-1\s+••••1234\b/.test(entry.message)),
+		JSON.stringify(statusEnv.notifications),
+	);
+	check(
+		"M3: the prompt says nothing of the key is shown and the result is still reported",
+		frames.length > 0 &&
+			frames[0].includes("Nothing of the key is shown") &&
+			notifications.some((entry) => /updated key-1 in fireworks/.test(entry.message)),
 	);
 }
 
@@ -1114,7 +1173,7 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 	);
 	check(
 		"M3: a split paste is never read as key presses and stays masked",
-		inputCalls.length === 0 && frames.every((frame) => !frame.includes("QUJD")),
+		inputCalls.length === 0 && frames.every((frame) => !frame.includes("QUJD") && !maskShows(frame)),
 		JSON.stringify(frames),
 	);
 
@@ -1259,6 +1318,100 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 			env.notifications.some((entry) => entry.message.includes("cleared 1 exhausted entry(ies) in fireworks.")),
 		JSON.stringify({ calls: calls.enableExhausted, notifications: env.notifications }),
 	);
+}
+// ---------------------------------------------------------------------------
+// H2: a name that contains spaces can never be truncated onto a shorter entry
+// ---------------------------------------------------------------------------
+
+{
+	const REPLACEMENT = "sk-replacement-9999";
+	const freshConfig = () =>
+		makeConfig([
+			{
+				name: "fireworks",
+				kind: "keys",
+				keys: [
+					{ name: "work", value: "sk-work-1111" },
+					{ name: "work west", value: "sk-west-2222" },
+				],
+			},
+		]);
+	const scenario = setupScenario(freshConfig());
+	const onDisk = () =>
+		scenario
+			.read()
+			.providers[0].keys.map((entry) => `${entry.name}=${entry.value}`)
+			.join(",");
+	const untouched = "work=sk-work-1111,work west=sk-west-2222";
+	const run = async (args, runtimes = new Map()) => {
+		const frames = [];
+		const env = makeCtx({ custom: drive(frames, [...REPLACEMENT, "\r"]), confirm: true });
+		const { controller, calls } = makeController({ config: freshConfig(), runtimes });
+		await handleKeyGateCommand(args, env.ctx, controller);
+		return { ...env, calls, frames, disk: onDisk() };
+	};
+	const refused = (result) =>
+		result.frames.length === 0 &&
+		result.calls.removeEntry.length === 0 &&
+		result.calls.pinEntry.length === 0 &&
+		result.calls.enableExhausted.length === 0 &&
+		result.calls.addKeysBulk.length === 0 &&
+		result.notifications.some((entry) => /usage/.test(entry.message) && /quote/.test(entry.message));
+
+	const addUnquoted = await run("add fireworks work west");
+	check("H2: `add … work west` unquoted is refused and never overwrites `work`", refused(addUnquoted) && addUnquoted.disk === untouched, `${addUnquoted.disk} | ${JSON.stringify(addUnquoted.notifications)}`);
+	const addQuoted = await run('add fireworks "work west"');
+	check(
+		"H2: the quoted name updates `work west` and leaves `work` alone",
+		addQuoted.disk === `work=sk-work-1111,work west=${REPLACEMENT}` &&
+			addQuoted.notifications.some((entry) => /updated work west in fireworks/.test(entry.message)),
+		`${addQuoted.disk} | ${JSON.stringify(addQuoted.notifications)}`,
+	);
+	const addUnterminated = await run('add fireworks "work west');
+	check("H2: an unterminated quote is refused and writes nothing", refused(addUnterminated) && addUnterminated.disk === `work=sk-work-1111,work west=${REPLACEMENT}`, `${addUnterminated.disk}`);
+	const poolRuntime = () =>
+		new Map([
+			[
+				"fireworks",
+				runtimeState("fireworks", "keys", [keyState("work", "sk-work-1111"), keyState("work west", "sk-west-2222")]),
+			],
+		]);
+
+	const removeUnquoted = await run("remove fireworks work west");
+	check("H2: `remove … work west` unquoted is refused, not applied to `work`", refused(removeUnquoted), JSON.stringify(removeUnquoted.calls.removeEntry));
+	const removeQuoted = await run('remove fireworks "work west"');
+	check(
+		"H2: the quoted remove names `work west`",
+		same(removeQuoted.calls.removeEntry, [{ provider: "fireworks", name: "work west" }]),
+		JSON.stringify(removeQuoted.calls.removeEntry),
+	);
+
+	const accountUnquoted = await run("account fireworks work west", poolRuntime());
+	check("H2: `account … work west` unquoted is refused, not pinned as `work`", refused(accountUnquoted), JSON.stringify(accountUnquoted.calls.pinEntry));
+	const accountQuoted = await run('account fireworks "work west"', poolRuntime());
+	check(
+		"H2: the quoted account pins `work west`",
+		same(accountQuoted.calls.pinEntry, [{ provider: "fireworks", label: "work west" }]),
+		JSON.stringify(accountQuoted.calls.pinEntry),
+	);
+
+	const enableUnquoted = await run("enable fireworks work west");
+	check("H2: `enable … work west` unquoted is refused", refused(enableUnquoted), JSON.stringify(enableUnquoted.calls.enableExhausted));
+
+	const importUnquoted = await run("import fireworks my keys.txt");
+	check("H2: an unquoted import path with spaces is refused, not cut at its first word", refused(importUnquoted), JSON.stringify(importUnquoted.calls.addKeysBulk));
+	const importQuoted = await run('import fireworks "no such file.txt"');
+	check(
+		"H2: a quoted import path reaches the file check whole",
+		importQuoted.calls.addKeysBulk.length === 0 &&
+			importQuoted.notifications.some((entry) => /could not import keys/.test(entry.message) && !/usage/.test(entry.message)),
+		JSON.stringify(importQuoted.notifications),
+	);
+
+	const statusExtra = await run("status fireworks extra");
+	check("H2: a trailing argument is never dropped silently", refused(statusExtra), JSON.stringify(statusExtra.notifications));
+	const quotaExtra = await run("quota fireworks extra");
+	check("H2: `quota` refuses a trailing argument too", refused(quotaExtra), JSON.stringify(quotaExtra.notifications));
 }
 
 console.log(`\n${checks - failures}/${checks} checks passed`);
