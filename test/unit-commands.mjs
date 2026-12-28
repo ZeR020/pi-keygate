@@ -1179,5 +1179,87 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 	);
 }
 
+// ---------------------------------------------------------------------------
+// useStoredLoginFirst: /keygate status names the source in effect
+// ---------------------------------------------------------------------------
+{
+	const config = makeConfig([
+		{ name: "fireworks", kind: "keys", keys: [{ name: "key-1", value: "opaque-pool-aaaa" }] },
+	]);
+	setupScenario(config);
+	const providers = { fireworks: { id: "fireworks", auth: { apiKey: {} } } };
+	const statusText = async (runtimes, statuses) => {
+		const env = makeCtx({ providers, statuses });
+		const { controller } = makeController({ config, runtimes });
+		await handleKeyGateCommand("status", env.ctx, controller);
+		return env.notifications.find((entry) => entry.message.includes("active ("))?.message ?? "";
+	};
+
+	const onLogin = await statusText(
+		new Map([
+			[
+				"fireworks",
+				runtimeState("fireworks", "keys", [keyState("key-1", "opaque-pool-aaaa")], {
+					currentIndex: 0,
+					pinned: true,
+					installed: { name: "__stored_login__", fingerprint: "f", owned: false },
+					storedLogin: keyState("__stored_login__", "opaque-login-key-9f3a", { uses: 1 }),
+				}),
+			],
+		]),
+		{ fireworks: { configured: true, source: "stored", label: "stored" } },
+	);
+	check(
+		"login status: the source in effect reads as /login (auth.json)",
+		onLogin.includes("source: /login (auth.json)") && onLogin.includes("active: /login"),
+		onLogin,
+	);
+	check(
+		"login status: the /login row is listed, masked, and marked as the active one",
+		/→ \/login \(auth\.json\)\s+••••9f3a/.test(onLogin) &&
+			!/\n {4}→ key-1/.test(onLogin) &&
+			/\n {4}• key-1\s+••••aaaa/.test(onLogin) &&
+			!onLogin.includes("opaque-login-key-9f3a"),
+		onLogin,
+	);
+
+	const onPool = await statusText(
+		new Map([
+			[
+				"fireworks",
+				runtimeState("fireworks", "keys", [keyState("key-1", "opaque-pool-aaaa")], {
+					installed: { name: "key-1", fingerprint: "f", owned: true },
+					storedLogin: keyState("__stored_login__", "opaque-login-key-9f3a", {
+						lastStatus: "exhausted",
+						exhausted: { at: 1, reason: "402 credits depleted", status: 402, pool: "login" },
+					}),
+				}),
+			],
+		]),
+		{ fireworks: { configured: true, source: "runtime", label: "runtime" } },
+	);
+	check(
+		"login status: a pool key in effect reads as source: pool (pi-keygate.json)",
+		onPool.includes("source: pool (pi-keygate.json)") && onPool.includes("active: key-1"),
+		onPool,
+	);
+	check(
+		"login status: a benched /login key is listed as exhausted next to the pool keys",
+		/• \/login \(auth\.json\)\s+••••9f3a.*exhausted \(402 credits depleted\)/.test(onPool) &&
+			!onPool.includes("opaque-login-key-9f3a"),
+		onPool,
+	);
+
+	const env = makeCtx({ providers, statuses: { fireworks: { configured: true, source: "runtime", label: "runtime" } } });
+	const { controller, calls } = makeController({ config, cleared: 1 });
+	await handleKeyGateCommand("enable fireworks /login", env.ctx, controller);
+	check(
+		"login enable: /keygate enable <provider> /login reaches the controller under that name",
+		same(calls.enableExhausted, [{ provider: "fireworks", name: "/login" }]) &&
+			env.notifications.some((entry) => entry.message.includes("cleared 1 exhausted entry(ies) in fireworks.")),
+		JSON.stringify({ calls: calls.enableExhausted, notifications: env.notifications }),
+	);
+}
+
 console.log(`\n${checks - failures}/${checks} checks passed`);
 if (failures > 0) process.exit(1);

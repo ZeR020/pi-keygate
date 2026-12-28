@@ -82,20 +82,29 @@ function makeMock(opts = {}) {
 		providers.set(id, value ?? defaultProvider(id));
 	}
 	const statuses = new Map(Object.entries(opts.statuses ?? {}));
+	// pi's runtime overlay lives beside the stored credentials (see RuntimeCredentials).
+	const overlay = new Map();
 	const runtime = {
 		async setRuntimeApiKey(providerId, apiKey) {
 			events.push({ type: "set", providerId, apiKey });
+			overlay.set(providerId, apiKey);
 			setCalls.push({ providerId, apiKey });
 		},
 		async removeRuntimeApiKey(providerId) {
 			events.push({ type: "remove", providerId });
+			overlay.delete(providerId);
 			removeCalls.push(providerId);
 		},
 		credentials: {
+			hasRuntimeApiKey(providerId) {
+				return overlay.has(providerId);
+			},
 			async read(providerId) {
 				events.push({ type: "read", providerId });
 				storeCalls.reads += 1;
-				return clone(stored.get(providerId));
+				// RuntimeCredentials.read answers with the OVERRIDE while one is installed.
+				const override = overlay.get(providerId);
+				return override !== undefined ? { type: "api_key", key: override } : clone(stored.get(providerId));
 			},
 			async modify(providerId, fn) {
 				events.push({ type: "modify", providerId });
@@ -886,6 +895,7 @@ try {
 	// -----------------------------------------------------------------------
 	{
 		scenario("before-agent-fast", {
+			useStoredLoginFirst: false,
 			providers: [
 				{
 					name: "fireworks",
@@ -908,7 +918,7 @@ try {
 		await mock.call("before_agent_start", { type: "before_agent_start" }, mock.ctx);
 		await mock.call("before_agent_start", { type: "before_agent_start" }, mock.ctx);
 		check("before_agent_start fast exit: no credential swap for failover", mock.setCalls.length === setsBefore && mock.removeCalls.length === removesBefore, JSON.stringify({ set: mock.setCalls.length, remove: mock.removeCalls.length }));
-		check("before_agent_start fast exit: no OAuth store reads when no OAuth pools", mock.storeCalls.reads === readsBefore);
+		check("before_agent_start fast exit: no store reads without OAuth pools or /login-first", mock.storeCalls.reads === readsBefore);
 		check("before_agent_start fast exit: no quota/footer work when no endpoint quota", mock.statusesWritten.length === statusesBefore, JSON.stringify(mock.statusesWritten));
 	}
 	{
@@ -1865,6 +1875,570 @@ try {
 			accepted.ok === true && readConfig(files.configFile).providers[0].takeoverOAuth === true,
 			JSON.stringify({ accepted, pool: readConfig(files.configFile).providers[0] }),
 		);
+	}
+
+	// -----------------------------------------------------------------------
+	// 14. useStoredLoginFirst: pi's stored /login API key is the first source
+	// -----------------------------------------------------------------------
+	{
+		const LOGIN_KEY = "opaque-login-key-9f3a";
+		const LOGIN_KEY_2 = "opaque-login-key-7c1d";
+		const poolKeys = [
+			{ name: "A", value: "opaque-pool-aaaa" },
+			{ name: "B", value: "opaque-pool-bbbb" },
+		];
+		const loginPool = (keys, extra = {}) => ({
+			leases: false,
+			providers: [{ name: "fireworks", keys, ...extra }],
+		});
+		/** pi's own auth.json for the fixture agent dir — what /login writes for this provider. */
+		const writePiAuth = (credential) => {
+			const agentDir = process.env.PI_CODING_AGENT_DIR;
+			if (!agentDir) throw new Error("no fixture agent dir");
+			const authFile = join(agentDir, "auth.json");
+			if (credential === undefined) rmSync(authFile, { force: true });
+			else writeFileSync(authFile, JSON.stringify({ fireworks: credential }, null, 2));
+		};
+		const loginMock = (credential) => {
+			writePiAuth(credential);
+			return makeMock({
+				providers: { fireworks: defaultProvider("fireworks") },
+				activeProvider: "fireworks",
+				stored: credential === undefined ? {} : { fireworks: credential },
+			});
+		};
+		/** The user ran /login (or /logout) in pi: both the store and auth.json change. */
+		const setLogin = (mock, credential) => {
+			mock.setStored("fireworks", credential);
+			writePiAuth(credential);
+		};
+		/** A state file left by an earlier session in which pi's /login key ran out of credits. */
+		const benchedState = (key) => ({
+			version: 1,
+			providers: {
+				fireworks: {
+					exhausted: {
+						__stored_login__: {
+							at: 1,
+							reason: "402 credits depleted",
+							pool: "login",
+							status: 402,
+							fingerprint: keyFingerprint(key),
+						},
+					},
+				},
+			},
+		});
+		const start = (mock) => mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const turn = (mock) => mock.call("before_agent_start", { type: "before_agent_start" }, mock.ctx);
+		const request = (mock) => mock.call("before_provider_request", { type: "before_provider_request" }, mock.ctx);
+		const fail = (mock, text) => mock.call("message_end", errorMessage("fireworks", text), mock.ctx);
+		const rtOf = (mock) => mock.controller.getRuntimes().get("fireworks");
+		const installedValues = (mock) => mock.setCalls.map((call) => call.apiKey);
+		const poolOf = (mock) => mock.controller.discoverProviders(mock.ctx).find((item) => item.hasPool);
+		/** Failure details never print the /login fixture keys, even when a leak is what failed. */
+		const redact = (value) =>
+			String(value).replaceAll(LOGIN_KEY, "<redacted>").replaceAll(LOGIN_KEY_2, "<redacted>");
+
+		// 14.1: funded /login key is in effect, with no overlay at all.
+		{
+			const files = scenario("login-first", loginPool(poolKeys));
+			const configSnapshot = readFileSync(files.configFile, "utf8");
+			const mock = loginMock({ type: "api_key", key: LOGIN_KEY });
+			await start(mock);
+			const rt = rtOf(mock);
+			check(
+				"login: pi's stored /login key is in effect and no runtime overlay is installed",
+				mock.setCalls.length === 0 &&
+					mock.removeCalls.length === 0 &&
+					rt?.installed?.name === "__stored_login__" &&
+					rt.installed.owned === false &&
+					rt.currentIndex === -1 &&
+					rt.storedLogin?.value === LOGIN_KEY &&
+					rt.storedLogin.exhausted === undefined,
+				JSON.stringify({ sets: mock.setCalls, removes: mock.removeCalls, installed: rt?.installed, currentIndex: rt?.currentIndex }),
+			);
+			check(
+				"login: pi's credential store is only read, never written",
+				mock.storeCalls.reads > 0 && mock.storeCalls.modifies === 0,
+				JSON.stringify(mock.storeCalls),
+			);
+			const stateText = existsSync(files.stateFile) ? readFileSync(files.stateFile, "utf8") : "";
+			check(
+				"login: neither pi-keygate.json nor the state file nor a notice ever holds the /login key",
+				readFileSync(files.configFile, "utf8") === configSnapshot &&
+					!stateText.includes(LOGIN_KEY) &&
+					!JSON.stringify(mock.notifications).includes(LOGIN_KEY),
+				redact(JSON.stringify({ stateText, notifications: mock.notifications })),
+			);
+			const discovered = poolOf(mock);
+			check(
+				"login: discovery reports the /login source, its masked key and a live count that includes it",
+				discovered?.activeSource === "login" &&
+					discovered.activeMasked === "••••9f3a" &&
+					discovered.activeName === "/login" &&
+					discovered.liveCount === 3 &&
+					discovered.exhaustedCount === 0,
+				JSON.stringify(discovered),
+			);
+		}
+
+		// 14.2: credit exhaustion -> fingerprint record -> pool key #1.
+		{
+			const files = scenario("login-exhausts", loginPool(poolKeys));
+			const mock = loginMock({ type: "api_key", key: LOGIN_KEY });
+			await start(mock);
+			await request(mock);
+			await fail(mock, "402 Payment Required");
+			const stateText = readFileSync(files.stateFile, "utf8");
+			const record = readState(files.stateFile)?.providers?.fireworks?.exhausted?.__stored_login__;
+			check(
+				"login: credit exhaustion is recorded under the virtual entry, by fingerprint only",
+				record?.pool === "login" &&
+					record.fingerprint === keyFingerprint(LOGIN_KEY) &&
+					record.status === 402 &&
+					!/opaque-login/.test(stateText),
+				JSON.stringify({ record, stateText }),
+			);
+			check(
+				"login: ...and keygate switches straight to pool key #1",
+				deepEqual(installedValues(mock), ["opaque-pool-aaaa"]) && rtOf(mock)?.installed?.name === "A",
+				JSON.stringify(mock.setCalls),
+			);
+			check(
+				"login: the rotation notice names the switch from /login into the pool",
+				mock.notifications.some((entry) => entry.message.includes("fireworks /login → A (quota, 2 left)")),
+				JSON.stringify(mock.notifications),
+			);
+			check(
+				"login: the benched /login key is not counted as live, and is counted as exhausted",
+				poolOf(mock)?.liveCount === 2 && poolOf(mock)?.exhaustedCount === 1 && poolOf(mock)?.activeSource === "pool",
+				JSON.stringify(poolOf(mock)),
+			);
+		}
+
+		// 14.3: restart keeps it benched forever; a different /login key auto-clears it.
+		{
+			const files = scenario("login-restart", loginPool(poolKeys));
+			const first = loginMock({ type: "api_key", key: LOGIN_KEY });
+			await start(first);
+			await fail(first, "402 Payment Required");
+			const restored = loginMock({ type: "api_key", key: LOGIN_KEY });
+			await start(restored);
+			check(
+				"login: a restart keeps the /login key benched and uses the pool",
+				deepEqual(installedValues(restored), ["opaque-pool-aaaa"]) && rtOf(restored)?.installed?.name === "A",
+				JSON.stringify({ sets: restored.setCalls, installed: rtOf(restored)?.installed }),
+			);
+			const replaced = loginMock({ type: "api_key", key: LOGIN_KEY_2 });
+			await start(replaced);
+			check(
+				"login: a different /login key auto-clears the old exhaustion and is used first",
+				replaced.setCalls.length === 0 &&
+					rtOf(replaced)?.installed?.name === "__stored_login__" &&
+					readState(files.stateFile)?.providers?.fireworks?.exhausted?.__stored_login__ === undefined,
+				JSON.stringify({ sets: replaced.setCalls, state: readState(files.stateFile) }),
+			);
+		}
+
+		// 14.4: a /login key that is already in the pool is not a second source.
+		{
+			scenario("login-duplicate", loginPool([{ name: "A", value: LOGIN_KEY }, { name: "B", value: "opaque-pool-bbbb" }]));
+			const mock = loginMock({ type: "api_key", key: LOGIN_KEY });
+			await start(mock);
+			const discovered = poolOf(mock);
+			check(
+				"login: a /login key that is already in the pool is not counted twice",
+				deepEqual(installedValues(mock), [LOGIN_KEY]) && discovered?.activeSource === "pool" && discovered.liveCount === 2,
+				JSON.stringify({ sets: mock.setCalls, discovered }),
+			);
+		}
+
+		// 14.5: no usable /login key (or an unreadable store) is simply pool-first.
+		{
+			scenario("login-absent", loginPool(poolKeys));
+			for (const [label, credential] of [
+				["no /login key", undefined],
+				["the anonymous placeholder", { type: "api_key", key: "-" }],
+				["an empty key", { type: "api_key", key: "" }],
+			]) {
+				const mock = loginMock(credential);
+				await start(mock);
+				check(
+					`login: ${label} falls back to pool key #1 without an error`,
+					deepEqual(installedValues(mock), ["opaque-pool-aaaa"]) &&
+						rtOf(mock)?.installed?.name === "A" &&
+						rtOf(mock)?.storedLogin === undefined &&
+						!mock.notifications.some((entry) => entry.kind === "error"),
+					JSON.stringify({ sets: mock.setCalls, notifications: mock.notifications }),
+				);
+			}
+			// A stored OAuth login is not a key — and stays pi's own login, as it always did.
+			writePiAuth(undefined);
+			const withOAuth = makeMock({
+				providers: { fireworks: defaultProvider("fireworks") },
+				activeProvider: "fireworks",
+				stored: { fireworks: makeOAuth() },
+			});
+			await start(withOAuth);
+			check(
+				"login: a stored OAuth login is never taken as a /login API key",
+				deepEqual(installedValues(withOAuth), ["opaque-pool-aaaa"]) && rtOf(withOAuth)?.storedLogin === undefined,
+				JSON.stringify(withOAuth.setCalls),
+			);
+			const unreadable = loginMock({ type: "api_key", key: LOGIN_KEY });
+			unreadable.registry.runtime.credentials.read = async () => {
+				throw new Error("store unreadable");
+			};
+			await start(unreadable);
+			check(
+				"login: an unreadable credential store falls back to pool key #1",
+				deepEqual(installedValues(unreadable), ["opaque-pool-aaaa"]) && rtOf(unreadable)?.installed?.name === "A",
+				JSON.stringify(unreadable.setCalls),
+			);
+		}
+
+		// 14.6: useStoredLoginFirst false is the classic pool-first behaviour.
+		{
+			scenario("login-off-global", { ...loginPool(poolKeys), useStoredLoginFirst: false });
+			const globally = loginMock({ type: "api_key", key: LOGIN_KEY });
+			await start(globally);
+			check(
+				"login: useStoredLoginFirst false installs pool key #1 immediately and never reads pi's store",
+				deepEqual(installedValues(globally), ["opaque-pool-aaaa"]) && globally.storeCalls.reads === 0,
+				JSON.stringify({ sets: globally.setCalls, store: globally.storeCalls }),
+			);
+			scenario("login-off-pool", loginPool(poolKeys, { useStoredLoginFirst: false }));
+			const perPool = loginMock({ type: "api_key", key: LOGIN_KEY });
+			await start(perPool);
+			check(
+				"login: a per-provider override of false does the same",
+				deepEqual(installedValues(perPool), ["opaque-pool-aaaa"]) && perPool.storeCalls.reads === 0,
+				JSON.stringify({ sets: perPool.setCalls, store: perPool.storeCalls }),
+			);
+		}
+
+		// 14.7: re-enabling returns the /login key to first priority.
+		{
+			const files = scenario("login-reenable", loginPool(poolKeys));
+			const mock = loginMock({ type: "api_key", key: LOGIN_KEY });
+			await start(mock);
+			await fail(mock, "402 Payment Required");
+			const enabled = await mock.controller.enableExhausted(mock.ctx, "fireworks", "/login");
+			check(
+				"login: naming the /login entry re-enables it and hands pi back to its own key",
+				enabled.ok === true &&
+					enabled.cleared === 1 &&
+					readState(files.stateFile)?.providers?.fireworks?.exhausted?.__stored_login__ === undefined &&
+					mock.removeCalls.length === 1 &&
+					rtOf(mock)?.installed?.name === "__stored_login__",
+				JSON.stringify({ enabled, removes: mock.removeCalls, installed: rtOf(mock)?.installed }),
+			);
+		}
+		{
+			const files = scenario("login-reenable-all", loginPool(poolKeys));
+			const mock = loginMock({ type: "api_key", key: LOGIN_KEY });
+			await start(mock);
+			await fail(mock, "402 Payment Required");
+			const enabled = await mock.controller.enableExhausted(mock.ctx, "fireworks");
+			check(
+				"login: --all clears the /login record too and returns it to first priority",
+				enabled.ok === true &&
+					enabled.cleared === 1 &&
+					readState(files.stateFile)?.providers?.fireworks?.exhausted?.__stored_login__ === undefined &&
+					rtOf(mock)?.installed?.name === "__stored_login__",
+				JSON.stringify({ enabled, installed: rtOf(mock)?.installed }),
+			);
+		}
+
+		// 14.8: a temporary failure benches the /login key for the session only.
+		{
+			const files = scenario("login-temporary", loginPool(poolKeys));
+			const mock = loginMock({ type: "api_key", key: LOGIN_KEY });
+			await start(mock);
+			await request(mock);
+			await fail(mock, "401 Unauthorized");
+			check(
+				"login: a temporary auth failure rotates into pool key #1 and writes no state record",
+				deepEqual(installedValues(mock), ["opaque-pool-aaaa"]) &&
+					readState(files.stateFile)?.providers?.fireworks?.exhausted === undefined,
+				JSON.stringify({ sets: mock.setCalls, state: readState(files.stateFile) }),
+			);
+			await turn(mock);
+			check(
+				"login: ...and the /login key stays benched for the rest of the session",
+				mock.removeCalls.length === 0 && mock.setCalls.length === 1 && rtOf(mock)?.installed?.name === "A",
+				JSON.stringify({ removes: mock.removeCalls, sets: mock.setCalls, installed: rtOf(mock)?.installed }),
+			);
+			await mock.controller.reloadAll(mock.ctx, { resume: true });
+			check(
+				"login: ...including across an explicit reload",
+				mock.setCalls.at(-1)?.apiKey === "opaque-pool-aaaa" && rtOf(mock)?.installed?.name === "A" && rtOf(mock)?.storedLogin?.exhausted !== undefined,
+				JSON.stringify({ sets: mock.setCalls, installed: rtOf(mock)?.installed }),
+			);
+			const removesBefore = mock.removeCalls.length;
+			const enabled = await mock.controller.enableExhausted(mock.ctx, "fireworks", "/login");
+			check(
+				"login: re-enabling brings the /login key back within the session",
+				enabled.ok === true && enabled.cleared === 1 && mock.removeCalls.length === removesBefore + 1 && rtOf(mock)?.installed?.name === "__stored_login__",
+				JSON.stringify({ enabled, removes: mock.removeCalls, installed: rtOf(mock)?.installed }),
+			);
+		}
+		{
+			scenario("login-temporary-new-key", loginPool(poolKeys));
+			const mock = loginMock({ type: "api_key", key: LOGIN_KEY });
+			await start(mock);
+			await fail(mock, "401 Unauthorized");
+			setLogin(mock, { type: "api_key", key: LOGIN_KEY_2 });
+			await turn(mock);
+			check(
+				"login: a session bench is keyed to the key that failed, so a new /login key is used at once",
+				mock.removeCalls.length === 1 && rtOf(mock)?.installed?.name === "__stored_login__" && rtOf(mock)?.storedLogin?.value === LOGIN_KEY_2,
+				JSON.stringify({ removes: mock.removeCalls, installed: rtOf(mock)?.installed }),
+			);
+		}
+
+		// 14.9: a manual pin wins until it fails.
+		{
+			scenario("login-pin", loginPool(poolKeys));
+			const mock = loginMock({ type: "api_key", key: LOGIN_KEY });
+			await start(mock);
+			const refused = await mock.controller.pinEntry(mock.ctx, "fireworks", "/login");
+			check(
+				"login: pinning the /login key is refused",
+				refused.ok === false && /login/.test(refused.error ?? "") && mock.setCalls.length === 0,
+				JSON.stringify({ refused, sets: mock.setCalls }),
+			);
+			const pinned = await mock.controller.pinEntry(mock.ctx, "fireworks", "B");
+			await turn(mock);
+			check(
+				"login: a manual pin installs the pool key and survives a turn boundary",
+				pinned.ok === true &&
+					mock.setCalls.at(-1)?.apiKey === "opaque-pool-bbbb" &&
+					rtOf(mock)?.installed?.name === "B" &&
+					rtOf(mock)?.pinned === true &&
+					mock.removeCalls.length === 0,
+				JSON.stringify({ pinned, removes: mock.removeCalls, installed: rtOf(mock)?.installed }),
+			);
+			await fail(mock, "401 Unauthorized");
+			check(
+				"login: a failure releases the pin and the /login key is first again",
+				rtOf(mock)?.pinned === false &&
+					rtOf(mock)?.installed?.name === "__stored_login__" &&
+					mock.removeCalls.length === 1 &&
+					mock.notifications.some((entry) => entry.message.includes("fireworks B → /login (unauthorized, 2 left)")),
+				JSON.stringify({ removes: mock.removeCalls, installed: rtOf(mock)?.installed, notifications: mock.notifications }),
+			);
+		}
+
+		// 14.10: /logout mid-session, and re-reading pi's store every turn.
+		{
+			scenario("login-logout", loginPool(poolKeys));
+			const mock = loginMock({ type: "api_key", key: LOGIN_KEY });
+			await start(mock);
+			const readsBefore = mock.storeCalls.reads;
+			await turn(mock);
+			check(
+				"login: each turn re-reads pi's store, so a changed /login key needs no restart",
+				mock.storeCalls.reads > readsBefore && mock.removeCalls.length === 0 && mock.setCalls.length === 0,
+				JSON.stringify({ reads: mock.storeCalls.reads, readsBefore }),
+			);
+			setLogin(mock, undefined);
+			await turn(mock);
+			check(
+				"login: a /logout mid-session seamlessly switches to pool key #1",
+				deepEqual(installedValues(mock), ["opaque-pool-aaaa"]) && rtOf(mock)?.installed?.name === "A" && rtOf(mock)?.storedLogin === undefined,
+				JSON.stringify({ sets: mock.setCalls, installed: rtOf(mock)?.installed }),
+			);
+		}
+
+		// 14.11: everything exhausted leaves no overlay behind and names /login.
+		{
+			const files = scenario("login-all-exhausted", loginPool([{ name: "A", value: "opaque-pool-aaaa" }]));
+			const mock = loginMock({ type: "api_key", key: LOGIN_KEY });
+			await start(mock);
+			await fail(mock, "402 Payment Required");
+			await fail(mock, "402 Payment Required");
+			const state = readState(files.stateFile);
+			check(
+				"login: with /login and every pool key exhausted, no overlay stays and the error is surfaced",
+				mock.removeCalls.includes("fireworks") &&
+					rtOf(mock)?.installed === undefined &&
+					state?.providers?.fireworks?.exhausted?.__stored_login__ !== undefined &&
+					state?.providers?.fireworks?.exhausted?.A !== undefined &&
+					mock.notifications.some((entry) => entry.kind === "error" && entry.message.includes("exhausted") && entry.message.includes("/login")),
+				JSON.stringify({ removes: mock.removeCalls, state, notifications: mock.notifications }),
+			);
+		}
+
+
+		// 14.12: the setting itself — keys pools only, inherit by removing it.
+		{
+			const files = scenario("login-settings", {
+				leases: false,
+				providers: [
+					{ name: "fireworks", keys: poolKeys },
+					{
+						name: "openai",
+						accounts: [{ name: "a1", credential: { type: "oauth", access: "a", refresh: "r", expires: 9_000_000_000_000 } }],
+					},
+				],
+			});
+			const mock = makeMock({ providers: { fireworks: defaultProvider("fireworks"), openai: defaultProvider("openai") } });
+			const refused = await mock.controller.setProviderSetting(mock.ctx, "openai", { useStoredLoginFirst: true });
+			check(
+				"login settings: useStoredLoginFirst is refused on an accounts pool and never written",
+				refused.ok === false &&
+					/useStoredLoginFirst/.test(refused.error ?? "") &&
+					readConfig(files.configFile).providers[1].useStoredLoginFirst === undefined,
+				JSON.stringify({ refused, pool: readConfig(files.configFile).providers[1] }),
+			);
+			const off = await mock.controller.setProviderSetting(mock.ctx, "fireworks", { useStoredLoginFirst: false });
+			check(
+				"login settings: a keys pool saves the override",
+				off.ok === true && readConfig(files.configFile).providers[0].useStoredLoginFirst === false,
+				JSON.stringify({ off, pool: readConfig(files.configFile).providers[0] }),
+			);
+			const inherit = await mock.controller.setProviderSetting(mock.ctx, "fireworks", { useStoredLoginFirst: undefined });
+			check(
+				"login settings: undefined removes the override so the pool inherits again",
+				inherit.ok === true && readConfig(files.configFile).providers[0].useStoredLoginFirst === undefined,
+				JSON.stringify({ inherit, pool: readConfig(files.configFile).providers[0] }),
+			);
+			const invalid = await mock.controller.setProviderSetting(mock.ctx, "fireworks", { useStoredLoginFirst: "yes" });
+			check(
+				"login settings: a non-boolean override is refused",
+				invalid.ok === false && /useStoredLoginFirst/.test(invalid.error ?? "") && readConfig(files.configFile).providers[0].useStoredLoginFirst === undefined,
+				JSON.stringify({ invalid, pool: readConfig(files.configFile).providers[0] }),
+			);
+			const global = await mock.controller.setGlobalSetting(mock.ctx, { useStoredLoginFirst: false });
+			check(
+				"login settings: the global toggle is saved and mirrored into the live config",
+				global.ok === true &&
+					readConfig(files.configFile).useStoredLoginFirst === false &&
+					mock.controller.getConfig()?.useStoredLoginFirst === false,
+				JSON.stringify({ global, config: readConfig(files.configFile) }),
+			);
+		}
+
+
+		// 14.13: while a pool key is installed, pi's store answers with the OVERRIDE — keygate
+		// must still see pi's stored /login key (and notice a new one).
+		{
+			const files = scenario("login-overlay-hides-stored-key", loginPool(poolKeys), { state: benchedState(LOGIN_KEY) });
+			const mock = loginMock({ type: "api_key", key: LOGIN_KEY });
+			await start(mock);
+			check(
+				"login: a pool overlay in place does not hide a benched /login key",
+				rtOf(mock)?.installed?.name === "A" &&
+					rtOf(mock)?.storedLogin?.value === LOGIN_KEY &&
+					rtOf(mock)?.storedLogin.exhausted !== undefined &&
+					poolOf(mock)?.exhaustedCount === 1 &&
+					poolOf(mock)?.activeSource === "pool",
+				JSON.stringify({ installed: rtOf(mock)?.installed, login: rtOf(mock)?.storedLogin?.exhausted, pool: poolOf(mock) }),
+			);
+		}
+		{
+			const files = scenario("login-new-key-under-overlay", loginPool(poolKeys), { state: benchedState(LOGIN_KEY) });
+			const mock = loginMock({ type: "api_key", key: LOGIN_KEY });
+			await start(mock);
+			setLogin(mock, { type: "api_key", key: LOGIN_KEY_2 });
+			await turn(mock);
+			check(
+				"login: a new /login key is noticed while a pool key is installed, and is used at once",
+				mock.removeCalls.length === 1 &&
+					rtOf(mock)?.installed?.name === "__stored_login__" &&
+					rtOf(mock)?.storedLogin?.value === LOGIN_KEY_2 &&
+					readState(files.stateFile)?.providers?.fireworks?.exhausted?.__stored_login__ === undefined,
+				JSON.stringify({ removes: mock.removeCalls, installed: rtOf(mock)?.installed, state: readState(files.stateFile) }),
+			);
+		}
+
+
+		// 14.14: recovery after a rejected switch must hand pi back to its own key — never
+		// install the /login secret as an overlay.
+		{
+			scenario("login-recover-switch", loginPool(poolKeys));
+			const mock = loginMock({ type: "api_key", key: LOGIN_KEY });
+			const originalSet = mock.registry.runtime.setRuntimeApiKey.bind(mock.registry.runtime);
+			let failNext = false;
+			mock.registry.runtime.setRuntimeApiKey = async (providerId, apiKey) => {
+				// pi switches the overlay BEFORE it synchronizes, then the switch is rejected.
+				await originalSet(providerId, apiKey);
+				if (failNext) {
+					failNext = false;
+					throw new Error("credential synchronization failed");
+				}
+			};
+			await start(mock);
+			failNext = true;
+			await fail(mock, "401 Unauthorized");
+			check(
+				"login: a rejected switch away from /login never installs the /login secret as an overlay",
+				!mock.setCalls.some((call) => call.apiKey === LOGIN_KEY) &&
+					mock.removeCalls.includes("fireworks") &&
+					rtOf(mock)?.installed === undefined,
+				redact(JSON.stringify({ sets: installedValues(mock), removes: mock.removeCalls, installed: rtOf(mock)?.installed })),
+			);
+			await turn(mock);
+			check(
+				"login: ...and the next turn follows the bench onto pool key A, still without the /login secret in an overlay",
+				rtOf(mock)?.installed?.name === "A" && !mock.setCalls.some((call) => call.apiKey === LOGIN_KEY),
+				redact(JSON.stringify({ sets: installedValues(mock), installed: rtOf(mock)?.installed })),
+			);
+		}
+
+		// 14.15: re-enabling /login touches the /login bench only.
+		{
+			const state = benchedState(LOGIN_KEY);
+			state.providers.fireworks.exhausted.B = { at: 1, reason: "402 credits depleted", pool: "keys", status: 402 };
+			const files = scenario("login-enable-scope", loginPool(poolKeys), { state });
+			const mock = loginMock({ type: "api_key", key: LOGIN_KEY });
+			await start(mock);
+			const enabled = await mock.controller.enableExhausted(mock.ctx, "fireworks", "/login");
+			check(
+				"login: re-enabling /login leaves every pool bench alone",
+				enabled.ok === true &&
+					enabled.cleared === 1 &&
+					rtOf(mock)?.keys[1]?.exhausted?.status === 402 &&
+					readState(files.stateFile)?.providers?.fireworks?.exhausted?.B?.status === 402 &&
+					readState(files.stateFile)?.providers?.fireworks?.exhausted?.__stored_login__ === undefined &&
+					rtOf(mock)?.installed?.name === "__stored_login__",
+				JSON.stringify({ enabled, b: rtOf(mock)?.keys[1]?.exhausted, state: readState(files.stateFile) }),
+			);
+		}
+
+		// 14.16: handing back to /login gives the pool key's lease up.
+		{
+			scenario("login-lease-release", { leases: true, providers: [{ name: "fireworks", keys: poolKeys }] });
+			const mock = loginMock({ type: "api_key", key: LOGIN_KEY });
+			await start(mock);
+			const pinned = await mock.controller.pinEntry(mock.ctx, "fireworks", "B");
+			const leased = rtOf(mock)?.claimedName;
+			await fail(mock, "401 Unauthorized");
+			check(
+				"login: handing back to /login releases the pool key's lease",
+				pinned.ok === true &&
+					leased === "B" &&
+					rtOf(mock)?.installed?.name === "__stored_login__" &&
+					rtOf(mock)?.claimedName === undefined,
+				JSON.stringify({ pinned, leased, installed: rtOf(mock)?.installed, claimed: rtOf(mock)?.claimedName }),
+			);
+		}
+
+		// 14.17: a session-only bench ends with its session.
+		{
+			scenario("login-session-boundary", loginPool(poolKeys));
+			const mock = loginMock({ type: "api_key", key: LOGIN_KEY });
+			await start(mock);
+			await fail(mock, "401 Unauthorized");
+			await start(mock);
+			check(
+				"login: a session bench does not outlive its session",
+				rtOf(mock)?.installed?.name === "__stored_login__" && mock.removeCalls.length === 1,
+				JSON.stringify({ removes: mock.removeCalls, installed: rtOf(mock)?.installed }),
+			);
+		}
 	}
 } finally {
 	restoreEnv();

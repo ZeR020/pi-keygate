@@ -267,6 +267,86 @@ table("isOAuthCredential", [
 	check("captureCredential still answers undefined for anything that is not an OAuth login", (await captureCredential(store, "openai")) === undefined);
 }
 
+// useStoredLoginFirst: keygate needs pi's stored /login KEY, and must never mistake an
+// OAuth login (or anything else) for one.
+{
+	const oauthMod = await import("../src/oauth.ts");
+	const state = { value: undefined, fail: false };
+	const store = {
+		read: async () => {
+			if (state.fail) throw new Error("read blew up for https://auth.example/?code=LEAK_CODE");
+			return state.value;
+		},
+		modify: async () => undefined,
+	};
+	const canRead = typeof oauthMod.readStoredApiKey === "function";
+	for (const [label, value, expected] of [
+		["a stored API key is returned as it is", { type: "api_key", key: "opaque-login-key-9f3a" }, { kind: "api-key", key: "opaque-login-key-9f3a" }],
+		["no credential is absence", undefined, { kind: "absent" }],
+		["an API key that carries no key is absence", { type: "api_key", env: { name: "X" } }, { kind: "absent" }],
+		["an empty key is absence", { type: "api_key", key: "" }, { kind: "absent" }],
+		["an OAuth login is something else", OPENAI_CRED, { kind: "other" }],
+		["a bare string is something else", "opaque-login-key-9f3a", { kind: "other" }],
+	]) {
+		state.value = value;
+		const actual = canRead ? await oauthMod.readStoredApiKey(store, "openai") : undefined;
+		check(
+			`readStoredApiKey: ${label}`,
+			deepEqual(actual, expected),
+			`got ${actual?.kind ?? "nothing"} want ${expected.kind}`,
+		);
+	}
+	state.fail = true;
+	const failed = canRead ? await oauthMod.readStoredApiKey(store, "openai") : undefined;
+	check(
+		"readStoredApiKey: a read error is reported without echoing the error text",
+		failed?.kind === "error" && typeof failed.error === "string" && !/LEAK_CODE|\?/.test(failed.error),
+		JSON.stringify(failed),
+	);
+	const leaky = {
+		read: async () => {
+			throw new Error("could not read opaque-login-key-9f3a");
+		},
+		modify: async () => undefined,
+	};
+	const leakyResult = canRead ? await oauthMod.readStoredApiKey(leaky, "openai") : undefined;
+	check(
+		"readStoredApiKey: a read error never echoes its text (it may quote the key itself)",
+		leakyResult?.kind === "error" && typeof leakyResult.error === "string" && !/opaque-login/.test(leakyResult.error),
+		leakyResult?.error,
+	);
+
+	// With a runtime override installed, read() answers with the OVERRIDE (pi's
+	// RuntimeCredentials.read does exactly that): auth.json is then the only place the
+	// STORED key can be seen.
+	const canReadFile = typeof oauthMod.readStoredApiKeyFromFile === "function";
+	const diskDir = mkdtempSync(join(tmpdir(), "kg-unit-oauth-login-"));
+	try {
+		const authPath = join(diskDir, "auth.json");
+		writeFileSync(authPath, JSON.stringify({ openai: { type: "api_key", key: "opaque-login-key-9f3a" } }), "utf8");
+		const fromFile = canReadFile ? oauthMod.readStoredApiKeyFromFile("openai", authPath) : undefined;
+		check(
+			"readStoredApiKeyFromFile: auth.json's stored API key is returned",
+			deepEqual(fromFile, { kind: "api-key", key: "opaque-login-key-9f3a" }),
+			String(fromFile?.kind ?? "nothing"),
+		);
+		writeFileSync(authPath, JSON.stringify({ openai: OPENAI_CRED }), "utf8");
+		const oauthFromFile = canReadFile ? oauthMod.readStoredApiKeyFromFile("openai", authPath) : undefined;
+		writeFileSync(authPath, "{not json", "utf8");
+		const broken = canReadFile ? oauthMod.readStoredApiKeyFromFile("openai", authPath) : undefined;
+		const missing = canReadFile ? oauthMod.readStoredApiKeyFromFile("openai", join(diskDir, "absent.json")) : undefined;
+		check(
+			"readStoredApiKeyFromFile: an OAuth login is something else; unreadable and missing files are absence",
+			deepEqual(oauthFromFile, { kind: "other" }) &&
+				deepEqual(broken, { kind: "absent" }) &&
+				deepEqual(missing, { kind: "absent" }),
+			JSON.stringify({ oauthFromFile, broken, missing }),
+		);
+	} finally {
+		rmSync(diskDir, { recursive: true, force: true });
+	}
+}
+
 // H3/H4: an install decides INSIDE modify(), from the current value pi actually holds.
 {
 	const state = { value: { type: "oauth", access: "someone-else", refresh: "r", expires: 1 } };

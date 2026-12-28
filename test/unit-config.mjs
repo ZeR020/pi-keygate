@@ -1251,6 +1251,119 @@ try {
 			pkg.peerDependencies["@earendil-works/pi-coding-agent"],
 		);
 	}
+
+	// ---------------------------------------------------------------------------
+	// useStoredLoginFirst: ON by default, per-provider override, keys pools only
+	// ---------------------------------------------------------------------------
+	{
+		const configMod = await import("../src/config.ts");
+		const resolveStoredLoginFirst = configMod.resolveStoredLoginFirst;
+		const file = join(root, "login-first.json");
+		const keysPool = (extra = {}) => ({
+			name: "fireworks",
+			keys: [{ name: "A", value: "opaque-pool-key-aaaa" }],
+			...extra,
+		});
+		const accountsPool = (extra = {}) => ({
+			name: "openai",
+			accounts: [{ name: "a1", credential: { type: "oauth", access: "a", refresh: "r", expires: 1 } }],
+			...extra,
+		});
+		const write = (config) => {
+			writeFileSync(file, JSON.stringify(config), "utf8");
+			process.env.PI_KEYGATE_CONFIG = file;
+		};
+
+		write({ providers: [keysPool(), accountsPool()] });
+		const defaults = loadConfig();
+		check(
+			"login-first: a keys pool defaults to ON when nothing is configured",
+			typeof resolveStoredLoginFirst === "function" &&
+				defaults.useStoredLoginFirst === true &&
+				resolveStoredLoginFirst(defaults, defaults.providers[0]) === true,
+			JSON.stringify({ global: defaults.useStoredLoginFirst, pool: defaults.providers[0] }),
+		);
+		check(
+			"login-first: an accounts pool never spends pi's /login key",
+			typeof resolveStoredLoginFirst === "function" && resolveStoredLoginFirst(defaults, defaults.providers[1]) === false,
+			JSON.stringify(defaults.providers[1]),
+		);
+
+		write({
+			useStoredLoginFirst: false,
+			providers: [
+				keysPool(),
+				{ ...keysPool(), name: "neuralwatt", useStoredLoginFirst: true },
+				accountsPool({ useStoredLoginFirst: true }),
+			],
+		});
+		const mixed = loadConfig();
+		check(
+			"login-first: a per-provider override wins over the global default",
+			typeof resolveStoredLoginFirst === "function" &&
+				mixed.useStoredLoginFirst === false &&
+				resolveStoredLoginFirst(mixed, mixed.providers[0]) === false &&
+				resolveStoredLoginFirst(mixed, mixed.providers[1]) === true,
+			JSON.stringify({ global: mixed.useStoredLoginFirst, pools: mixed.providers }),
+		);
+		check(
+			"login-first: an accounts pool that sets it is told, and the property is not kept",
+			mixed.providers[2].useStoredLoginFirst === undefined &&
+				(mixed.warnings ?? []).some((warning) => warning.includes('"openai"') && warning.includes('"useStoredLoginFirst"')),
+			JSON.stringify({ pool: mixed.providers[2], warnings: mixed.warnings }),
+		);
+
+		write({ useStoredLoginFirst: "yes", providers: [keysPool({ useStoredLoginFirst: 1 })] });
+		const invalid = loadConfig();
+		const invalidWarnings = invalid.warnings ?? [];
+		check(
+			"login-first: non-boolean values are ignored with a warning each",
+			invalid.useStoredLoginFirst === true &&
+				invalid.providers[0].useStoredLoginFirst === undefined &&
+				invalidWarnings.some((warning) => warning.includes('"useStoredLoginFirst"') && !warning.startsWith('"fireworks"')) &&
+				invalidWarnings.some((warning) => warning.startsWith('"fireworks"') && warning.includes('"useStoredLoginFirst"')),
+			JSON.stringify({ global: invalid.useStoredLoginFirst, pool: invalid.providers[0], warnings: invalidWarnings }),
+		);
+
+		write({ providers: [keysPool({ keys: [{ name: "__stored_login__", value: "opaque-pool-key-aaaa" }] })] });
+		const reserved = loadConfig();
+		check(
+			"login-first: a pool entry named __stored_login__ keeps the /login key out of that pool",
+			typeof resolveStoredLoginFirst === "function" &&
+				resolveStoredLoginFirst(reserved, reserved.providers[0]) === false &&
+				(reserved.warnings ?? []).some((warning) => warning.includes("__stored_login__")),
+			JSON.stringify({ warnings: reserved.warnings }),
+		);
+
+		write({ providers: [keysPool()] });
+		const off = writeBackSettings({ useStoredLoginFirst: false });
+		const offFile = JSON.parse(readFileSync(file, "utf8"));
+		const refused = writeBackSettings({ useStoredLoginFirst: "yes" });
+		const refusedFile = JSON.parse(readFileSync(file, "utf8"));
+		check(
+			"login-first: the global toggle is written by writeBackSettings and only as a boolean",
+			off.updated === 1 &&
+				offFile.useStoredLoginFirst === false &&
+				refused.updated === 0 &&
+				refusedFile.useStoredLoginFirst === false,
+			JSON.stringify({ off, refused, offFile, refusedFile }),
+		);
+
+		const schema = JSON.parse(readFileSync(new URL("../schema.json", import.meta.url), "utf8"));
+		const branches = schema.$defs.provider.oneOf;
+		check(
+			"login-first: the schema documents the toggle globally and forbids it on accounts pools",
+			schema.properties.useStoredLoginFirst?.type === "boolean" &&
+				schema.$defs.provider.properties.useStoredLoginFirst?.type === "boolean" &&
+				branches[0].properties.useStoredLoginFirst === undefined &&
+				branches[1].properties.useStoredLoginFirst === false,
+			JSON.stringify({
+				top: schema.properties.useStoredLoginFirst,
+				provider: schema.$defs.provider.properties.useStoredLoginFirst,
+				branches,
+			}),
+		);
+	}
 } finally {
 	if (previousConfig === undefined) delete process.env.PI_KEYGATE_CONFIG;
 	else process.env.PI_KEYGATE_CONFIG = previousConfig;

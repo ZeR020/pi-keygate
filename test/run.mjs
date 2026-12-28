@@ -290,6 +290,8 @@ const withRateLimit = (config) => ({
 const CONFIGS = {
 	// Rate-limit rotation requires the explicit opt-in (default is OFF).
 	abc: withRateLimit(POOL(["A", "sk-a"], ["B", "sk-b"], ["C", "sk-c"])),
+	// The same pool with pi's stored /login key taken out of the picture entirely.
+	abcNoLogin: { ...withRateLimit(POOL(["A", "sk-a"], ["B", "sk-b"], ["C", "sk-c"])), useStoredLoginFirst: false },
 	// The same pool with pure default triggers (quota ON, rateLimit OFF).
 	"abc-default": POOL(["A", "sk-a"], ["B", "sk-b"], ["C", "sk-c"]),
 	// A provider-specific trigger makes an otherwise non-rotatable API-key error
@@ -1128,10 +1130,195 @@ const OAUTH_AUTH_JSON = {
 	},
 };
 
+/** The state a previous session leaves behind after pi's /login key ran out of credits. */
+const LOGIN_BENCHED_STATE = (key) => ({
+	version: 1,
+	providers: {
+		krtest: {
+			exhausted: {
+				__stored_login__: {
+					at: Date.now() - 60_000,
+					reason: "402 insufficient_quota",
+					pool: "login",
+					status: 402,
+					fingerprint: createHash("sha256").update(key).digest("hex").slice(0, 32),
+				},
+			},
+		},
+	},
+});
+
 // ---------------------------------------------------------------------------
 // cases — expect() returns [label, boolean][]
 // ---------------------------------------------------------------------------
 const cases = [
+	{
+		name: "login-first-uses-pis-stored-key",
+		config: "abc",
+		auth: { krtest: { type: "api_key", key: "opaque-login-key" } },
+		plan: { default: "ok", text: "PONG" },
+		expect: ({ keys, trace, pi, authAfter, configAfter, stateAfter }) => [
+			["pi printed PONG", pi.code === 0 && /PONG/.test(pi.stdout)],
+			["the only request carried pi's stored /login key", keys.join(",") === "opaque-login-key"],
+			["no pool overlay was installed", !traceHas(trace, "bootstrap") && !traceHas(trace, "setRuntimeApiKey")],
+			["trace: pi's /login key is in effect", traceHas(trace, "login krtest -> pi's /login key")],
+			["pi's auth.json is untouched", authAfter?.krtest?.type === "api_key" && authAfter.krtest.key === "opaque-login-key"],
+			[
+				"neither config nor state ever holds the /login key",
+				!JSON.stringify({ configAfter, stateAfter }).includes("opaque-login-key"),
+			],
+		],
+	},
+	{
+		name: "login-exhausts-then-pool-key-one",
+		config: "abc",
+		auth: { krtest: { type: "api_key", key: "opaque-login-key" } },
+		plan: { byKey: { "opaque-login-key": 402 }, default: "ok", text: "PONG" },
+		expect: ({ keys, trace, pi, authAfter, stateAfter }) => {
+			const record = stateAfter?.providers?.krtest?.exhausted?.__stored_login__;
+			return [
+				["pi recovered and printed PONG", /PONG/.test(pi.stdout)],
+				["the first request carried the /login key", keys[0] === "opaque-login-key"],
+				["the continuation went straight to pool key A", keys[1] === "sk-a"],
+				["trace: rotate /login -> A", traceHas(trace, "rotate krtest /login -> A")],
+				[
+					"the record names the virtual entry, its kind and the status",
+					record?.pool === "login" && record.status === 402 && typeof record.fingerprint === "string",
+				],
+				["the record is a fingerprint, never the key", !JSON.stringify(stateAfter).includes("opaque-login-key")],
+				["pi's auth.json is untouched", authAfter?.krtest?.key === "opaque-login-key"],
+			];
+		},
+	},
+	{
+		name: "login-restart-keeps-the-key-benched",
+		config: "abc",
+		auth: { krtest: { type: "api_key", key: "opaque-login-key" } },
+		state: LOGIN_BENCHED_STATE("opaque-login-key"),
+		plan: { default: "ok", text: "PONG" },
+		expect: ({ keys, trace, pi, stateAfter }) => [
+			["pi printed PONG", /PONG/.test(pi.stdout)],
+			["the benched /login key was not used", !keys.includes("opaque-login-key")],
+			["pool key A was installed instead", keys[0] === "sk-a" && traceHas(trace, "bootstrap krtest -> A")],
+			["the record survives the restart", stateAfter?.providers?.krtest?.exhausted?.__stored_login__?.pool === "login"],
+		],
+	},
+	{
+		name: "login-new-key-auto-clears-the-bench",
+		config: "abc",
+		auth: { krtest: { type: "api_key", key: "opaque-login-key-2" } },
+		state: LOGIN_BENCHED_STATE("opaque-login-key"),
+		plan: { default: "ok", text: "PONG" },
+		expect: ({ keys, trace, pi, stateAfter }) => [
+			["pi printed PONG", /PONG/.test(pi.stdout)],
+			["the new /login key was used first", keys.join(",") === "opaque-login-key-2"],
+			[
+				"the stale record was cleared",
+				stateAfter?.providers?.krtest?.exhausted?.__stored_login__ === undefined &&
+					traceHas(trace, "cleared exhausted krtest __stored_login__"),
+			],
+		],
+	},
+	{
+		name: "login-key-already-in-the-pool-is-not-a-second-source",
+		config: "abc",
+		auth: { krtest: { type: "api_key", key: "sk-a" } },
+		plan: { default: "ok", text: "PONG" },
+		expect: ({ keys, trace, pi }) => [
+			["pi printed PONG", /PONG/.test(pi.stdout)],
+			["pool key A was installed the classic way", keys[0] === "sk-a" && traceHas(trace, "bootstrap krtest -> A")],
+			["the /login source was never taken", !traceHas(trace, "login krtest")],
+		],
+	},
+	{
+		name: "login-first-off-uses-the-pool-immediately",
+		config: "abcNoLogin",
+		auth: { krtest: { type: "api_key", key: "opaque-login-key" } },
+		plan: { default: "ok", text: "PONG" },
+		expect: ({ keys, trace, pi }) => [
+			["pi printed PONG", /PONG/.test(pi.stdout)],
+			["pool key A was installed", keys[0] === "sk-a" && traceHas(trace, "bootstrap krtest -> A")],
+			["pi's stored key was never taken", !keys.includes("opaque-login-key") && !traceHas(trace, "login krtest")],
+		],
+	},
+	{
+		name: "login-status-names-the-source",
+		config: "abc",
+		rpc: true,
+		prompts: ["Reply with exactly: PONG", "/keygate status"],
+		auth: { krtest: { type: "api_key", key: "opaque-login-key" } },
+		plan: { default: "ok", text: "PONG" },
+		expect: ({ events, keys }) => {
+			const status = lastNotify(events, "active (");
+			return [
+				["one turn completed", events.some((event) => event.type === "agent_settled")],
+				["the request carried pi's /login key", keys.join(",") === "opaque-login-key"],
+				[
+					"/keygate status prints source: /login (auth.json)",
+					status.includes("source: /login (auth.json)") && status.includes("active: /login"),
+					status,
+				],
+				["...and lists the masked /login row", /\/login \(auth\.json\)\s+••••-key/.test(status), status],
+				["never the key itself", !status.includes("opaque-login-key"), status],
+			];
+		},
+	},
+	{
+		name: "login-status-names-the-pool-source",
+		config: "abc",
+		rpc: true,
+		prompts: ["Reply with exactly: PONG", "/keygate status"],
+		auth: { krtest: { type: "api_key", key: "opaque-login-key" } },
+		state: LOGIN_BENCHED_STATE("opaque-login-key"),
+		plan: { default: "ok", text: "PONG" },
+		expect: ({ events, keys }) => {
+			const status = lastNotify(events, "active (");
+			return [
+				["one turn completed", events.some((event) => event.type === "agent_settled")],
+				["the request carried pool key A", keys.join(",") === "sk-a"],
+				[
+					"/keygate status prints source: pool (pi-keygate.json)",
+					status.includes("source: pool (pi-keygate.json)") && status.includes("active: A"),
+					status,
+				],
+				[
+					"the benched /login key is listed as exhausted, masked",
+					/• \/login \(auth\.json\)\s+••••-key.*exhausted/.test(status) && !status.includes("opaque-login-key"),
+					status,
+				],
+			];
+		},
+	},
+	{
+		name: "login-new-key-under-a-pool-overlay-is-noticed",
+		config: "abc",
+		rpc: true,
+		state: LOGIN_BENCHED_STATE("opaque-login-key"),
+		auth: { krtest: { type: "api_key", key: "opaque-login-key" } },
+		// The user runs /login with a different key while keygate has pool key A installed.
+		// Once the first turn is on pool key A, the user runs /login with a different key.
+		afterBoot: async () => {
+			void (async () => {
+				const deadline = Date.now() + 60_000;
+				while (Date.now() < deadline && chatHits(await serverRequestLog()).length < 1) await sleep(50);
+				writeFileSync(
+					join(AGENT_DIR, "auth.json"),
+					JSON.stringify({ krtest: { type: "api_key", key: "opaque-login-key-2" } }, null, 2) + "\n",
+					"utf8",
+				);
+			})();
+		},
+		prompts: ["Reply with exactly: PONG", "Reply with exactly: PONG"],
+		plan: { default: "ok", text: "PONG" },
+		expect: ({ keys, trace }) => [
+			["the first turn used pool key A while the old /login key stayed benched", keys[0] === "sk-a"],
+			["after /login with a new key, keygate handed pi back to it", keys[1] === "opaque-login-key-2"],
+			[
+				"trace: the stale bench was cleared and /login is in effect",
+				traceHas(trace, "cleared exhausted krtest __stored_login__") && traceHas(trace, "login krtest -> pi's /login key"),
+			],
+		],
+	},
 	{
 		name: "bootstrap-injects-pool-key",
 		config: "abc",

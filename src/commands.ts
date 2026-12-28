@@ -34,6 +34,7 @@ import type {
 	ProviderConfig,
 	TriggerPolicy,
 } from "./types.ts";
+import { STORED_LOGIN_LABEL, STORED_LOGIN_NAME, STORED_LOGIN_SHORT } from "./types.ts";
 import { promptMaskedKey } from "./tui.ts";
 
 // ---------------------------------------------------------------------------
@@ -656,16 +657,33 @@ async function handleStatus(
 	const now = Date.now();
 	for (const [provider, rt] of runtimes) {
 		if (providerId && provider !== providerId) continue;
-		const current = rt.currentIndex >= 0 ? rt.keys[rt.currentIndex] : undefined;
+		const current =
+			rt.installed?.name === STORED_LOGIN_NAME ? undefined : rt.currentIndex >= 0 ? rt.keys[rt.currentIndex] : undefined;
 		const source = authSource(ctx, provider);
+		const login = rt.storedLogin;
+		const onLogin = login !== undefined && rt.installed?.name === STORED_LOGIN_NAME;
 		const installed = rt.kind === "oauth" ? rt.installed !== undefined : source === "runtime";
+		// For a keys pool the source line says in words where the key in use comes from.
+		const sourceLabel =
+			rt.kind === "keys" ? (onLogin ? STORED_LOGIN_LABEL : installed ? "pool (pi-keygate.json)" : source) : source;
+		const activeName = onLogin ? STORED_LOGIN_SHORT : (rt.installed?.name ?? current?.name);
 		const strategySuffix = rt.strategy !== "failover" ? `, strategy: ${rt.strategy}` : "";
 		const pinnedSuffix = rt.pinned ? ", pinned" : "";
 		lines.push("");
 		lines.push(
-			`  ${provider} (${rt.kind}, active: ${current?.name ?? "(none)"}, ` +
-				`installed: ${installed ? "yes" : "no"}, source: ${source}${strategySuffix}${pinnedSuffix})`,
+			`  ${provider} (${rt.kind}, active: ${activeName ?? "(none)"}, ` +
+				`installed: ${installed ? "yes" : "no"}, source: ${sourceLabel}${strategySuffix}${pinnedSuffix})`,
 		);
+		if (login) {
+			const marker = onLogin ? "→" : "•";
+			const loginStatus = login.exhausted
+				? `exhausted (${sanitizeErrorText(login.exhausted.reason)})`
+				: `status=${login.lastStatus}`;
+			const loginBench = login.exhausted === undefined && !isAvailable(login, now) ? " (cooldown)" : "";
+			lines.push(
+				`    ${marker} ${STORED_LOGIN_LABEL}  ${maskKey(login.value)}  uses=${login.uses} fails=${login.failures} ${loginStatus}${loginBench}`,
+			);
+		}
 		for (let index = 0; index < rt.keys.length; index++) {
 			const key = rt.keys[index];
 			if (!key) continue;
@@ -704,7 +722,7 @@ async function handleStatus(
 				`    ${marker} ${key.name}${identity}  uses=${key.uses} fails=${key.failures} ${status}${available}${lease}`,
 			);
 		}
-		const reading = rt.keys[rt.currentIndex]?.quota;
+		const reading = onLogin ? login?.quota : rt.keys[rt.currentIndex]?.quota;
 		if (reading) {
 			const primary = primaryBucket(reading);
 			const usage =

@@ -76,6 +76,59 @@ export async function readCredential(
 	}
 }
 
+/** What pi's credential store holds when only a stored API key is of interest. */
+export type StoredApiKey =
+	| { kind: "api-key"; key: string }
+	| { kind: "absent" }
+	| { kind: "other" }
+	| { kind: "error"; error: string };
+
+/**
+ * Read pi's stored `/login` API key for a provider.
+ *
+ * An OAuth login is `other`, never a key: an accounts pool owns that case, and a keys
+ * pool must not mistake it for one. The value goes to the caller and nowhere else.
+ */
+function classifyStoredApiKey(current: unknown): StoredApiKey {
+	if (current === undefined || current === null) return { kind: "absent" };
+	if (typeof current !== "object" || Array.isArray(current)) return { kind: "other" };
+	const candidate = current as { type?: unknown; key?: unknown };
+	if (candidate.type !== "api_key") return { kind: "other" };
+	if (typeof candidate.key !== "string" || candidate.key === "") return { kind: "absent" };
+	return { kind: "api-key", key: candidate.key };
+}
+
+/**
+ * Read pi's stored `/login` API key for a provider through pi's credential store.
+ *
+ * An OAuth login is `other`, never a key: an accounts pool owns that case, and a keys
+ * pool must not mistake it for one. The value goes to the caller and nowhere else.
+ */
+export async function readStoredApiKey(store: CredentialStoreApi, providerId: string): Promise<StoredApiKey> {
+	try {
+		return classifyStoredApiKey(await store.read(providerId));
+	} catch (error) {
+		// A fixed description: a store error can quote the credential it choked on.
+		return { kind: "error", error: "pi's credential could not be read" };
+	}
+}
+
+/**
+ * The same answer straight from pi's auth.json, for when `read()` cannot show it.
+ *
+ * `ModelRegistry.runtime.credentials.read()` answers with the RUNTIME OVERRIDE while one
+ * is installed (pi's RuntimeCredentials.read returns the override), so with a pool key in
+ * effect that call shows keygate's own key instead of pi's stored `/login` key. pi's own
+ * one-off reader sees the stored file, which is all that is needed here; it writes nothing.
+ */
+export function readStoredApiKeyFromFile(providerId: string, authPath?: string): StoredApiKey {
+	try {
+		return classifyStoredApiKey(authPath === undefined ? readStoredCredential(providerId) : readStoredCredential(providerId, authPath));
+	} catch (error) {
+		return { kind: "error", error: "pi's credential could not be read" };
+	}
+}
+
 /**
  * What an install does with the value pi holds at the moment of the write.
  *

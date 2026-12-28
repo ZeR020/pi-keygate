@@ -247,6 +247,10 @@ function createController() {
 			if (pool && typeof patch.leases === "boolean") pool.leases = patch.leases;
 			if (pool && typeof patch.takeoverOAuth === "boolean") pool.takeoverOAuth = patch.takeoverOAuth;
 			if (pool?.quota && typeof patch.quotaFooter === "boolean") pool.quota.footer = patch.quotaFooter;
+			if (pool && "useStoredLoginFirst" in patch) {
+				if (patch.useStoredLoginFirst === undefined) delete pool.useStoredLoginFirst;
+				else pool.useStoredLoginFirst = patch.useStoredLoginFirst;
+			}
 			return { ok: true, updated: 1 };
 		},
 		addKeysBulk: async (_ctx, provider, keys) => {
@@ -782,9 +786,15 @@ try {
 				["Overload cooldown", "Provider-wide backoff"],
 				["Notifications", "Every rotation"],
 				["Multi-window leases", "Isolate keys across windows"],
+				["Use /login first", "Spend /login before pool"],
 				["Strategy", "First key until it fails"],
 				["Leases", "Isolate keys across windows"],
-				...(pool === 1 ? [] : [["Takeover OAuth", "Keys override saved OAuth"]]),
+				...(pool === 1
+					? []
+					: [
+							["Takeover OAuth", "Keys override saved OAuth"],
+							["Use /login first", "Spend /login before pool"],
+						]),
 				["Quota footer", quota],
 			];
 		const settingsView = (overrides = {}) => ({ ...session.view, tab: "settings", ...overrides });
@@ -806,7 +816,7 @@ try {
 				const grid = columns(view, width);
 				check(
 					`settings pool ${pool}: label, description and value share one untruncated column grid at ${width} cols`,
-					grid.length === (pool === 1 ? 8 : 9) &&
+					grid.length === (pool === 1 ? 9 : 11) &&
 						pairs(grid) === JSON.stringify(settingsHints(quota, pool)) &&
 						grid.every((row) => row.hintColumn === grid[0].hintColumn && row.valueEnd === grid[0].valueEnd),
 					JSON.stringify(grid.map((row) => [row.hintColumn, row.valueEnd])),
@@ -1043,7 +1053,7 @@ try {
 			JSON.stringify(local.calls.setNotifications),
 		);
 
-		for (let i = 0; i < 2; i += 1) component.handleInput("\u001b[B");
+		for (let i = 0; i < 3; i += 1) component.handleInput("\u001b[B");
 		component.handleInput("\r");
 		await component.flush();
 		check(
@@ -1052,7 +1062,7 @@ try {
 			JSON.stringify(local.calls.setProviderSetting),
 		);
 
-		for (let i = 0; i < 3; i += 1) component.handleInput("\u001b[A");
+		for (let i = 0; i < 4; i += 1) component.handleInput("\u001b[A");
 		component.handleInput("\r");
 		component.handleInput("7");
 		component.handleInput("\r");
@@ -1098,7 +1108,7 @@ try {
 			const session = new KeyGateTuiSession(local);
 			const { component } = mount(session, createCtx());
 			component.handleInput("\u001b[Z");
-			for (let i = 0; i < 6; i += 1) component.handleInput("\u001b[B");
+			for (let i = 0; i < 7; i += 1) component.handleInput("\u001b[B");
 			component.handleInput("\r");
 			await component.flush();
 			component.handleInput("\r");
@@ -1711,6 +1721,189 @@ try {
 			"L5: an accounts pool without a quota block offers stalest-first but not quota-first",
 			JSON.stringify(strategies(bareRows)?.options) === JSON.stringify(["failover", "round-robin", "stalest-first", "random"]),
 			JSON.stringify(strategies(bareRows)),
+		);
+	}
+
+	// ------------------------------------------------------------------------
+	// useStoredLoginFirst: the Pools row and the detail view name the source
+	// ------------------------------------------------------------------------
+	{
+		const LOGIN_KEY = "opaque-login-key-9f3a";
+		const local = createController();
+		const session = new KeyGateTuiSession(local);
+		const ctx = createCtx();
+		session.refresh(ctx);
+		const fireworks = session.snapshot.pools.find((item) => item.providerId === "fireworks");
+		const openai = { ...session.snapshot.pools.find((item) => item.providerId === "openai"), activeSource: "pool" };
+		const onLogin = { ...fireworks, activeName: "/login", activeSource: "login", activeMasked: "••••9f3a", liveCount: 5 };
+		const onPool = { ...fireworks, activeName: "key-2", activeSource: "pool", activeMasked: "••••2222" };
+		const frameOf = (pools, width) => renderTui({ ...session.snapshot, pools }, session.view, { width, height: 40, theme: plainTheme });
+
+		check(
+			"login: the Pools row shows the /login source with its masked key",
+			text(frameOf([onLogin, openai], 100)).includes("● auth.json ••••9f3a") && !text(frameOf([onLogin, openai], 100)).includes(LOGIN_KEY),
+			text(frameOf([onLogin, openai], 100)),
+		);
+		check(
+			"login: another pool key in effect reads as a pool source with its masked key",
+			text(frameOf([onPool, openai], 100)).includes("● pool: key-2 ••••2222"),
+			text(frameOf([onPool, openai], 100)),
+		);
+		check(
+			"login: an OAuth account row names the pool as its source",
+			text(frameOf([onLogin, openai], 100)).includes("● pool: alice@example.com"),
+			text(frameOf([onLogin, openai], 100)),
+		);
+
+		let overflow = 0;
+		let cutMask = false;
+		for (const width of [36, 44, 52, 60, 72, 84, 100]) {
+			for (const line of frameOf([onLogin, onPool, openai], width)) {
+				overflow = Math.max(overflow, visibleWidth(line) - width);
+				if (/••••(?!2222|9f3a)/.test(line)) cutMask = true;
+			}
+		}
+		check(
+			"login: the row fits every width (36..100) and never shows a half-cut masked key",
+			overflow <= 0 && !cutMask,
+			`overflow ${overflow}`,
+		);
+
+		// Detail view: pi's /login key is the first, read-only row.
+		const runtime = local.runtimes.get("fireworks");
+		runtime.storedLogin = keyState("__stored_login__", LOGIN_KEY, { lastStatus: "untried" });
+		runtime.installed = { name: "__stored_login__", fingerprint: "f", owned: false };
+		runtime.currentIndex = -1;
+		runtime.pinned = false;
+		session.refresh(ctx);
+		const views = buildEntryViews(session.snapshot, "fireworks", session.snapshot.now);
+		check(
+			"login: the detail view lists /login (auth.json) first, read-only, active and masked",
+			views.length === 5 &&
+				views[0]?.name === "/login (auth.json)" &&
+				views[0]?.masked === "••••9f3a" &&
+				views[0]?.readOnly === true &&
+				views[0]?.active === true &&
+				views[0]?.state === "live" &&
+				!JSON.stringify(views).includes(LOGIN_KEY),
+			JSON.stringify(views),
+		);
+
+		runtime.currentIndex = 1;
+		runtime.pinned = true;
+		session.refresh(ctx);
+		const anchored = buildEntryViews(session.snapshot, "fireworks", session.snapshot.now);
+		check(
+			"login: while /login is in effect no pool key is marked active or pinned",
+			anchored[0]?.active === true &&
+				anchored.filter((view) => view.active).length === 1 &&
+				anchored.slice(1).every((view) => view.active === false && view.pinned === false),
+			JSON.stringify(anchored.map((view) => [view.name, view.active, view.pinned])),
+		);
+		runtime.currentIndex = -1;
+		runtime.pinned = false;
+		runtime.storedLogin.overloadedUntil = session.snapshot.now + 60_000;
+		session.refresh(ctx);
+		const cooling = buildEntryViews(session.snapshot, "fireworks", session.snapshot.now)[0];
+		check(
+			"login: a cooling /login row does not promise a re-enable key that would do nothing",
+			cooling?.state === "cooldown" && cooling.hint === "Used first · /login" && !String(cooling.hint).includes("[r]"),
+			JSON.stringify({ state: cooling?.state, hint: cooling?.hint }),
+		);
+		runtime.storedLogin.overloadedUntil = 0;
+		session.refresh(ctx);
+		session.view.poolsMode = "detail";
+		session.view.detailProvider = "fireworks";
+		session.view.detailSelected = 0;
+		const detail = render(session);
+		check(
+			"login: the /login row reads ACTIVE with its hint and no raw key",
+			detail.includes("/login (auth.json)") &&
+				detail.includes("••••9f3a") &&
+				detail.includes("ACTIVE") &&
+				detail.includes("Used first · /login") &&
+				!detail.includes(LOGIN_KEY),
+			detail,
+		);
+
+		const mounted = new KeyGateTuiSession(local);
+		const { component } = mount(mounted, ctx);
+		component.handleInput("\r"); // open the fireworks pool
+		component.handleInput("\r"); // Enter on the /login row
+		await component.flush();
+		const afterPin = mounted.view.status?.text ?? "";
+		component.handleInput("d"); // Remove on the /login row
+		await component.flush();
+		const afterRemove = mounted.view.status?.text ?? "";
+		check(
+			"login: the /login row cannot be pinned or removed",
+			local.calls.pinEntry.length === 0 &&
+				local.calls.removeEntry.length === 0 &&
+				mounted.view.dialog === undefined &&
+				/cannot be pinned/.test(afterPin) &&
+				/cannot be removed/.test(afterRemove),
+			JSON.stringify({ afterPin, afterRemove, pin: local.calls.pinEntry, remove: local.calls.removeEntry }),
+		);
+
+		runtime.storedLogin.exhausted = { at: session.snapshot.now - 1_000, reason: "402 credits depleted", status: 402, pool: "login" };
+		mounted.refresh(ctx);
+		const benched = render(mounted);
+		check(
+			"login: a benched /login key reads EXHAUSTED and offers the re-enable hint",
+			benched.includes("EXHAUSTED") && benched.includes("Benched · [r] re-enable") && benched.includes("Re-enable"),
+			benched,
+		);
+		component.handleInput("r");
+		await component.flush();
+		check(
+			"login: r on the benched /login row re-enables that entry",
+			JSON.stringify(local.calls.enableExhausted) === JSON.stringify([["fireworks", "/login (auth.json)"]]),
+			JSON.stringify(local.calls.enableExhausted),
+		);
+
+		// Settings: one global toggle (ON by default) and a keys-pool-only override.
+		const rows = settingsRows(mounted.snapshot, { ...mounted.view, tab: "settings", settingsProvider: 0 });
+		const globalRow = rows.find((row) => row.section === "global" && row.id === "useStoredLoginFirst");
+		const poolRow = rows.find((row) => row.section === "provider" && row.id === "useStoredLoginFirst");
+		const oauthRows = settingsRows(mounted.snapshot, { ...mounted.view, tab: "settings", settingsProvider: 1 });
+		check(
+			"login: Settings offers Use /login first globally (ON by default) and per keys pool only",
+			globalRow?.label === "Use /login first" &&
+				globalRow.hint === "Spend /login before pool" &&
+				globalRow.value === "ON" &&
+				poolRow?.label === "Use /login first" &&
+				poolRow.value === "Inherit (ON)" &&
+				!oauthRows.some((row) => row.section === "provider" && row.id === "useStoredLoginFirst"),
+			JSON.stringify({ globalRow, poolRow, oauth: oauthRows.map((row) => `${row.section}.${row.id}`) }),
+		);
+
+		const settingsController = createController();
+		const settingsSession = new KeyGateTuiSession(settingsController);
+		const { component: settingsComponent } = mount(settingsSession, createCtx());
+		settingsComponent.handleInput("\t");
+		settingsComponent.handleInput("\t");
+		for (let i = 0; i < 5; i += 1) settingsComponent.handleInput("\u001b[B");
+		settingsComponent.handleInput("\r");
+		await settingsComponent.flush();
+		check(
+			"login: Enter on the global toggle turns it off",
+			JSON.stringify(settingsController.calls.setGlobalSetting) === JSON.stringify([{ useStoredLoginFirst: false }]),
+			JSON.stringify(settingsController.calls.setGlobalSetting),
+		);
+		for (let i = 0; i < 4; i += 1) settingsComponent.handleInput("\u001b[B");
+		for (let i = 0; i < 3; i += 1) {
+			settingsComponent.handleInput("\r");
+			await settingsComponent.flush();
+		}
+		check(
+			"login: Enter on a keys-pool override cycles inherit → ON → OFF → inherit",
+			JSON.stringify(settingsController.calls.setProviderSetting) ===
+				JSON.stringify([
+					["fireworks", { useStoredLoginFirst: true }],
+					["fireworks", { useStoredLoginFirst: false }],
+					["fireworks", { useStoredLoginFirst: undefined }],
+				]),
+			JSON.stringify(settingsController.calls.setProviderSetting),
 		);
 	}
 } finally {

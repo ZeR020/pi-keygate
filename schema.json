@@ -46,6 +46,11 @@
     },
     "notifications": {
       "$ref": "#/$defs/notificationLevel"
+    },
+    "useStoredLoginFirst": {
+      "type": "boolean",
+      "default": true,
+      "description": "Keys pools only. Spend pi's stored /login API key (auth.json) before the pool's own keys. Each keys pool may override it."
     }
   },
   "required": [
@@ -156,6 +161,10 @@
         "leases": {
           "type": "boolean",
           "description": "Override cross-process lease coordination for this provider."
+        },
+        "useStoredLoginFirst": {
+          "type": "boolean",
+          "description": "Keys pools only. Override the global useStoredLoginFirst default for this pool."
         }
       },
       "oneOf": [
@@ -170,7 +179,8 @@
           "required": ["accounts"],
           "properties": {
             "keys": false,
-            "takeoverOAuth": false
+            "takeoverOAuth": false,
+            "useStoredLoginFirst": false
           }
         }
       ],

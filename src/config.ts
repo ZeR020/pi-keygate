@@ -28,6 +28,7 @@ import type {
 	RotationTriggers,
 	TriggerPolicy,
 } from "./types.ts";
+import { STORED_LOGIN_NAME } from "./types.ts";
 import { detectIdentity, resolveUserPath, validateIdentityPath } from "./identity.ts";
 import { acquireReclaimGuard, isLiveOwnerPayload, releaseReclaimGuard, removeOwnedFile } from "./guard.ts";
 import { isOAuthCredential } from "./oauth.ts";
@@ -607,7 +608,14 @@ export function writeBackTriggers(
 	return { updated: changed ? 1 : 0 };
 }
 
-const SETTING_KEYS = ["maxRetries", "cooldownMs", "overloadedCooldownMs", "notifications", "leases"] as const;
+const SETTING_KEYS = [
+	"maxRetries",
+	"cooldownMs",
+	"overloadedCooldownMs",
+	"notifications",
+	"leases",
+	"useStoredLoginFirst",
+] as const;
 type SettingKey = (typeof SETTING_KEYS)[number];
 
 /** A top-level numeric setting: a non-negative whole number, exactly what the schema allows. */
@@ -628,7 +636,7 @@ export function writeBackSettings(
 			const value = safePatch[key];
 			if (key === "notifications") {
 				if (value === "all" || value === "quiet" || value === "silent") parsed[key] = value;
-			} else if (key === "leases") {
+			} else if (key === "leases" || key === "useStoredLoginFirst") {
 				if (typeof value === "boolean") parsed[key] = value;
 			} else if (isValidSettingNumber(value)) {
 				parsed[key] = value;
@@ -883,6 +891,7 @@ export function defaultConfig(): KeyGateConfig {
 		overloadedCooldownMs: 30_000,
 		leases: true,
 		notifications: "all" satisfies NotificationLevel,
+		useStoredLoginFirst: true,
 	};
 }
 
@@ -1744,6 +1753,31 @@ function withoutDuplicateNames<T extends { name: string }>(
 	return unique;
 }
 
+/** Per-provider `useStoredLoginFirst`: a boolean is kept, anything else is ignored with a warning. */
+function resolveLoginFirstOverride(value: unknown, poolName: string, warnings: string[]): boolean | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value === "boolean") return value;
+	warnings.push(`"${poolName}": "useStoredLoginFirst" must be true or false — ignored.`);
+	return undefined;
+}
+
+/**
+ * Whether a pool spends pi's stored `/login` API key before its own keys.
+ *
+ * Keys pools only: an accounts pool has no `/login` API key to spend, the runtime never
+ * reads it there, and the schema forbids the property in that branch. A per-provider
+ * override wins over the global default, and a pool that already holds an entry named
+ * `__stored_login__` never gets the virtual one on top of it.
+ */
+export function resolveStoredLoginFirst(
+	config: Pick<KeyGateConfig, "useStoredLoginFirst">,
+	pool: ProviderConfig,
+): boolean {
+	if (pool.kind !== "keys") return false;
+	if ((pool.keys ?? []).some((key) => key.name === STORED_LOGIN_NAME)) return false;
+	return pool.useStoredLoginFirst ?? config.useStoredLoginFirst ?? true;
+}
+
 function normalize(input: unknown): KeyGateConfig {
 	const source = isRecord(input) ? input : {};
 	const warnings: string[] = [];
@@ -1816,6 +1850,12 @@ function normalize(input: unknown): KeyGateConfig {
 			if (raw.identityPath !== undefined) {
 				warnings.push(`"${raw.name}": "identityPath" applies only to "accounts" pools — ignored.`);
 			}
+			const loginFirst = resolveLoginFirstOverride(raw.useStoredLoginFirst, raw.name, warnings);
+			if (uniqueKeys.some((key) => key.name === STORED_LOGIN_NAME)) {
+				warnings.push(
+					`"${raw.name}": an entry named "${STORED_LOGIN_NAME}" is reserved for pi's /login key — "useStoredLoginFirst" is ignored for this pool.`,
+				);
+			}
 			const pool: ProviderConfig = {
 				name: raw.name,
 				keys: uniqueKeys,
@@ -1826,6 +1866,7 @@ function normalize(input: unknown): KeyGateConfig {
 					quota,
 				}),
 				...(leases !== undefined ? { leases } : {}),
+				...(loginFirst !== undefined ? { useStoredLoginFirst: loginFirst } : {}),
 			};
 			if (providerTriggers) pool.triggers = providerTriggers;
 			if (rotationTriggers) pool.rotationTriggers = rotationTriggers;
@@ -1861,6 +1902,9 @@ function normalize(input: unknown): KeyGateConfig {
 			// TUI never offers it — so a config that carries it is told, and it is not kept.
 			if (raw.takeoverOAuth !== undefined) {
 				warnings.push(`"${raw.name}": "takeoverOAuth" applies only to "keys" pools — ignored.`);
+			}
+			if (raw.useStoredLoginFirst !== undefined) {
+				warnings.push(`"${raw.name}": "useStoredLoginFirst" applies only to "keys" pools — ignored.`);
 			}
 			const pool: ProviderConfig = {
 				name: raw.name,
@@ -1916,12 +1960,22 @@ function normalize(input: unknown): KeyGateConfig {
 		}
 	}
 
+	let useStoredLoginFirst = true;
+	if (source.useStoredLoginFirst !== undefined) {
+		if (typeof source.useStoredLoginFirst === "boolean") {
+			useStoredLoginFirst = source.useStoredLoginFirst;
+		} else {
+			warnings.push(`"useStoredLoginFirst" must be true or false — using true.`);
+		}
+	}
+
 	return {
 		providers,
 		triggers: globalTriggers,
 		...numericSettings(source, warnings),
 		leases: topLeases,
 		notifications,
+		useStoredLoginFirst,
 		warnings,
 	};
 }

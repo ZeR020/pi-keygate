@@ -24,6 +24,29 @@ export interface AccountEntry {
 
 export type PoolKind = "keys" | "oauth";
 
+export type ExhaustedRecordPool = PoolKind | "login";
+
+/**
+ * pi's own stored `/login` API key, as a source in front of a keys pool.
+ *
+ * It is never a pool entry: it has no name in pi-keygate.json, claims no lease and
+ * cannot be pinned or removed. Its exhaustion record is keyed by this name, carries
+ * `pool: "login"` and only ever the key's fingerprint.
+ */
+export const STORED_LOGIN_NAME = "__stored_login__";
+/** What the TUI and `/keygate status` call it. */
+export const STORED_LOGIN_LABEL = "/login (auth.json)";
+/** What a rotation notice and a trace call it. */
+export const STORED_LOGIN_SHORT = "/login";
+/** Labels `/keygate enable` accepts for that record. */
+export const STORED_LOGIN_ALIASES: readonly string[] = [
+	STORED_LOGIN_NAME,
+	STORED_LOGIN_SHORT,
+	STORED_LOGIN_LABEL,
+	"login",
+	"auth.json",
+];
+
 export type RotationStrategy =
 	| "failover"
 	| "round-robin"
@@ -49,8 +72,11 @@ export interface ExhaustedRecord {
 	status?: number;
 	/** Non-secret SHA-256 hex fingerprint of the exhausted API key (never the key itself). */
 	fingerprint?: string;
-	/** Which pool kind wrote the record. Absent on records older than the split; only `keys` pools honor those. */
-	pool?: PoolKind;
+	/**
+	 * Which source wrote the record. Absent on records older than the split; only `keys`
+	 * pools honor those. `login` is pi's own `/login` API key.
+	 */
+	pool?: ExhaustedRecordPool;
 }
 
 export interface ProviderState {
@@ -102,6 +128,8 @@ export interface ProviderConfig {
 	identityPath?: string;
 	/** Explicit per-provider override; undefined inherits the top-level `leases` default. */
 	leases?: boolean;
+	/** Keys pools only. Spend pi's stored `/login` API key before the pool's; undefined inherits the top-level default. */
+	useStoredLoginFirst?: boolean;
 }
 
 export type NotificationLevel = "all" | "quiet" | "silent";
@@ -114,6 +142,8 @@ export interface KeyGateConfig {
 	overloadedCooldownMs: number;
 	leases: boolean;
 	notifications?: NotificationLevel;
+	/** Global default for keys pools: spend pi's stored `/login` API key before the pool's. Defaults to true. */
+	useStoredLoginFirst?: boolean;
 	warnings?: string[];
 }
 

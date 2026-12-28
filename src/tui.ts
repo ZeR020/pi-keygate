@@ -36,6 +36,7 @@ import type {
 	ProviderConfig,
 	RotationStrategy,
 } from "./types.ts";
+import { STORED_LOGIN_LABEL, STORED_LOGIN_NAME } from "./types.ts";
 
 // ---------------------------------------------------------------------------
 // Tabs, triggers and other fixed vocabularies
@@ -131,6 +132,10 @@ export interface DiscoveredProviderItem {
 	liveCount: number;
 	exhaustedCount: number;
 	activeName?: string;
+	/** Which source is in effect: pi's stored `/login` key or a pool entry. */
+	activeSource?: "login" | "pool";
+	/** Masked key (`••••last4`) of the entry in effect; absent for OAuth accounts. */
+	activeMasked?: string;
 }
 
 /** Only providers with a keygate pool or an existing pi login, pools first. */
@@ -163,6 +168,10 @@ export interface EntryView {
 	active: boolean;
 	pinned: boolean;
 	exhausted: boolean;
+	/** pi's own `/login` key: shown for reference, never pinned or removed. */
+	readOnly?: boolean;
+	/** Qualifier for a read-only row: what it is doing, and how to change that. */
+	hint?: string;
 }
 
 function sanitizeReason(raw: unknown): string {
@@ -316,7 +325,8 @@ export function buildEntryViews(snapshot: TuiSnapshot, providerId: string, now: 
 	const persisted = snapshot.state.providers?.[providerId]?.exhausted ?? {};
 
 	if (runtime) {
-		return (runtime.keys ?? []).map((entry, index) =>
+		const onLogin = runtime.installed?.name === STORED_LOGIN_NAME;
+		const rows = (runtime.keys ?? []).map((entry, index) =>
 			toEntryView({
 				name: entry.name,
 				kind: runtime.kind,
@@ -324,11 +334,33 @@ export function buildEntryViews(snapshot: TuiSnapshot, providerId: string, now: 
 				credential: entry.credential,
 				exhausted: entry.exhausted ?? persisted[entry.name],
 				benchUntil: Math.max(entry.cooldownUntil || 0, entry.overloadedUntil || 0, entry.quotaExhaustedUntil || 0),
-				active: runtime.currentIndex === index,
-				pinned: runtime.pinned === true && runtime.currentIndex === index,
+				active: !onLogin && runtime.currentIndex === index,
+				pinned: !onLogin && runtime.pinned === true && runtime.currentIndex === index,
 				now,
 			}),
 		);
+		// pi's own /login key is not a pool entry: it is listed first, read-only.
+		const login = runtime.kind === "keys" ? runtime.storedLogin : undefined;
+		if (login === undefined) return rows;
+		const loginBenchUntil = Math.max(login.cooldownUntil || 0, login.overloadedUntil || 0, login.quotaExhaustedUntil || 0);
+		return [
+			{
+				...toEntryView({
+					name: STORED_LOGIN_LABEL,
+					kind: "keys",
+					value: login.value ?? "",
+					credential: undefined,
+					exhausted: login.exhausted,
+					benchUntil: loginBenchUntil,
+					active: runtime.installed?.name === STORED_LOGIN_NAME,
+					pinned: false,
+					now,
+				}),
+				readOnly: true,
+				hint: login.exhausted !== undefined ? "Benched · [r] re-enable" : "Used first · /login",
+			},
+			...rows,
+		];
 	}
 	if (!pool) return [];
 	const activeName = snapshot.state.providers?.[providerId]?.active;
@@ -491,6 +523,8 @@ export type SettingsAction =
 	| { type: "cycle-provider-leases" }
 	| { type: "toggle-takeover-oauth" }
 	| { type: "toggle-quota-footer" }
+	| { type: "toggle-global-login-first" }
+	| { type: "cycle-provider-login-first" }
 	| { type: "none"; reason: string };
 
 export type ValueTone = "success" | "muted" | "dim" | "text";
@@ -571,6 +605,16 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 		tone: config.leases ? "success" : "muted",
 		action: { type: "toggle-global-leases" },
 	});
+	const loginFirst = config.useStoredLoginFirst ?? true;
+	rows.push({
+		section: "global",
+		id: "useStoredLoginFirst",
+		label: "Use /login first",
+		hint: "Spend /login before pool",
+		value: loginFirst ? "ON" : "OFF",
+		tone: loginFirst ? "success" : "muted",
+		action: { type: "toggle-global-login-first" },
+	});
 
 	const pool = providerPools(snapshot)[view.settingsProvider];
 	if (!pool) return rows;
@@ -607,6 +651,19 @@ export function settingsRows(snapshot: TuiSnapshot, view: TuiViewState): Setting
 			value: takeover ? "ON" : "OFF",
 			tone: takeover ? "success" : "muted",
 			action: { type: "toggle-takeover-oauth" },
+		});
+	}
+	// pi's /login key exists for keys pools only (same reason as Takeover OAuth).
+	if (pool.kind !== "oauth") {
+		const loginOverride = pool.useStoredLoginFirst;
+		rows.push({
+			section: "provider",
+			id: "useStoredLoginFirst",
+			label: "Use /login first",
+			hint: "Spend /login before pool",
+			value: loginOverride === undefined ? formatTriggerOverride(loginFirst, undefined) : loginOverride ? "ON" : "OFF",
+			tone: loginOverride === undefined ? "dim" : loginOverride ? "success" : "muted",
+			action: { type: "cycle-provider-login-first" },
 		});
 	}
 	const quota = pool.quota;
@@ -1382,7 +1439,43 @@ function poolCountsPieces(item: DiscoveredProviderItem, available: number): Piec
 	];
 }
 
-/** Narrow columns in the card grid's reading order: name, kind, availability, active. */
+/** The source in effect as a short label: `auth.json`, `pool: <entry>`, or a bare legacy name. */
+function activeSourceText(item: DiscoveredProviderItem): string | undefined {
+	if (item.activeSource === "login") return "auth.json";
+	if (item.activeSource === "pool") return item.activeName === undefined ? "pool" : `pool: ${cleanText(item.activeName)}`;
+	return item.activeName === undefined ? undefined : cleanText(item.activeName);
+}
+
+/** Active marker plus source label; the masked key is one unit that is dropped, never cut. */
+function activePieces(item: DiscoveredProviderItem, available: number): Piece[] {
+	const source = activeSourceText(item);
+	if (source === undefined) return [{ text: fitText("—", available), color: "dim" }];
+	const mark = `● ${source}`;
+	const mask = item.activeMasked;
+	if (mask === undefined || visibleWidth(mark) > available || visibleWidth(mark) + 1 + visibleWidth(mask) > available) {
+		return [{ text: fitText(mark, available), color: "accent" }];
+	}
+	return [{ text: mark, color: "accent" }, plain(" "), { text: mask, color: "muted" }];
+}
+
+/** Compact cards have no Active column: the source joins availability when it fits whole. */
+function compactPieces(item: DiscoveredProviderItem, available: number): Piece[] {
+	const counts = poolCountsPieces(item, available);
+	const source = activeSourceText(item);
+	if (source === undefined) return counts;
+	const mask = item.activeMasked;
+	const mark = `● ${source}`;
+	const unitWidth = visibleWidth(mark) + (mask === undefined ? 0 : 1 + visibleWidth(mask));
+	if (visibleWidth(piecesText(counts)) + 3 + unitWidth > available) return counts;
+	return [
+		...counts,
+		{ text: " · ", color: "dim" },
+		{ text: mark, color: "accent" },
+		...(mask === undefined ? [] : [plain(" "), { text: mask, color: "muted" }]),
+	];
+}
+
+/** Narrow columns in the card grid's reading order: name, kind, availability, active source, masked key. */
 function poolNarrowCells(item: DiscoveredProviderItem, selected: boolean): NarrowCell[] {
 	const name = cleanText(item.providerId);
 	if (!item.hasPool) {
@@ -1392,14 +1485,16 @@ function poolNarrowCells(item: DiscoveredProviderItem, selected: boolean): Narro
 		];
 	}
 	const counts = poolCountsPieces(item, 9999);
-	const active = item.activeName === undefined ? undefined : `● ${cleanText(item.activeName)}`;
+	const source = activeSourceText(item);
+	const mask = item.activeMasked;
 	return [
 		{ text: name, color: "text", bold: selected, min: 6, sheds: 1 },
 		{ text: poolKindLabel(item.poolKind, true), color: "muted", whole: true, sheds: 4 },
 		{ text: piecesText(counts), pieces: counts, min: visibleWidth(`${item.liveCount} live`), sheds: 2 },
-		active === undefined
+		source === undefined
 			? { text: "", whole: true, sheds: 3 }
-			: { text: active, pieces: [{ text: active, color: "accent" }], whole: true, sheds: 3 },
+			: { text: `● ${source}`, pieces: [{ text: `● ${source}`, color: "accent" }], min: 6, sheds: 3 },
+		mask === undefined ? { text: "", whole: true, sheds: 5 } : { text: mask, color: "muted", whole: true, sheds: 5 },
 	];
 }
 
@@ -1425,13 +1520,13 @@ function poolCardRow(item: DiscoveredProviderItem, selected: boolean, geo: Geome
 				[
 					textField(fields[0] ?? 13, name, "text", selected),
 					textField(fields[1] ?? 5, poolKindLabel(item.poolKind, true), "muted"),
-					field(fields[2] ?? 28, (available) => poolCountsPieces(item, available)),
+					field(fields[2] ?? 28, (available) => compactPieces(item, available)),
 				],
 				selected,
 			),
 		};
 	}
-	const active = item.activeName === undefined ? undefined : `● ${cleanText(item.activeName)}`;
+
 	return {
 		selected,
 		pieces: fieldRow(
@@ -1439,11 +1534,7 @@ function poolCardRow(item: DiscoveredProviderItem, selected: boolean, geo: Geome
 				textField(fields[0] ?? 17, name, "text", selected),
 				textField(fields[1] ?? 9, poolKindLabel(item.poolKind, false), "muted"),
 				field(fields[2] ?? 24, (available) => poolCountsPieces(item, available)),
-				field(fields[3] ?? 18, (available) =>
-					active === undefined
-						? [{ text: fitText("—", available), color: "dim" }]
-						: [{ text: fitText(active, available), color: "accent" }],
-				),
+				field(fields[3] ?? 18, (available) => activePieces(item, available)),
 			],
 			selected,
 		),
@@ -1490,7 +1581,8 @@ function poolsContext(
 	const left: Piece[] = [{ text: `${pooled.length} pool${pooled.length === 1 ? "" : "s"}`, color: "text" }];
 	left.push({ text: "   ·   ", color: "dim" }, { text: `${live} live`, color: live > 0 ? "success" : "warning" });
 	if (exhausted > 0) left.push({ text: "   ·   ", color: "dim" }, { text: `${exhausted} exhausted`, color: "muted" });
-	const active = selected?.activeName === undefined ? undefined : `● ${cleanText(selected.activeName)}`;
+	const activeSource = selected === undefined ? undefined : activeSourceText(selected);
+	const active = activeSource === undefined ? undefined : `● ${activeSource}`;
 	const compact = !geo.cards || geo.compact;
 	const right: Piece[] | undefined =
 		compact && active !== undefined
@@ -1564,6 +1656,13 @@ function poolsBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): B
 }
 
 function entrySignal(entry: EntryView): { text: string; pieces: Piece[] } {
+	if (entry.readOnly === true) {
+		// pi's /login key speaks in capitals: it must be impossible to mistake for a pool entry.
+		if (entry.state === "exhausted") return { text: "× EXHAUSTED", pieces: [{ text: "× EXHAUSTED", color: "warning" }] };
+		if (entry.state === "cooldown") return { text: "◔ COOLDOWN", pieces: [{ text: "◔ COOLDOWN", color: "warning" }] };
+		if (entry.active) return { text: "● ACTIVE", pieces: [{ text: "● ACTIVE", color: "accent", bold: true }] };
+		return { text: "○ LIVE", pieces: [{ text: "○ LIVE", color: "success" }] };
+	}
 	if (entry.state === "exhausted") return { text: "× exhausted", pieces: [{ text: "× exhausted", color: "warning" }] };
 	if (entry.state === "cooldown") return { text: "◔ cooldown", pieces: [{ text: "◔ cooldown", color: "warning" }] };
 	if (entry.active) return { text: "● active", pieces: [{ text: "● active", color: "accent", bold: true }] };
@@ -1573,6 +1672,17 @@ function entrySignal(entry: EntryView): { text: string; pieces: Piece[] } {
 /** One status per row: the signal word stays whole, then its qualifier. */
 function entryStatus(entry: EntryView, width: number): { text: string; pieces: Piece[] } {
 	const signal = entrySignal(entry);
+	if (entry.readOnly === true) {
+		// pi's /login key: the status word, then what it is doing and how to change that.
+		const hint = cleanText(entry.hint ?? "");
+		const room = width - visibleWidth(signal.text) - 3;
+		if (hint === "" || room < 2) return signal;
+		const shown = fitText(hint, room);
+		return {
+			text: `${signal.text} · ${shown}`,
+			pieces: [...signal.pieces, { text: " · ", color: "dim" }, { text: shown, color: "muted" }],
+		};
+	}
 	const reason = entry.state === "exhausted" || entry.state === "cooldown" ? cleanText(entry.reason) : "";
 	const pinned = entry.state === "live" && entry.active && entry.pinned;
 	const room = width - visibleWidth(signal.text) - 3;
@@ -2417,6 +2527,7 @@ function settingsVerb(row: SettingsRow | undefined): string {
 			return "Why?";
 		case "cycle-notifications":
 		case "cycle-strategy":
+		case "cycle-provider-login-first":
 		case "cycle-provider-leases":
 			return "Cycle";
 		default:
@@ -2447,13 +2558,14 @@ function detailLegend(snapshot: TuiSnapshot, view: TuiViewState): LegendEntry[] 
 	const selected = entries[clamp(view.detailSelected, 0, Math.max(0, entries.length - 1))];
 	const oauth = pool?.kind === "oauth" || (pool === undefined && entries.some((entry) => entry.kind === "oauth"));
 	const legend: LegendEntry[] = [];
-	if (entries.length > 0) legend.push({ keys: "↑↓", label: "Move" }, { keys: "Enter", label: "Switch / pin", primary: true });
+	if (entries.length > 0) legend.push({ keys: "↑↓", label: "Move" });
+	if (entries.length > 0 && selected?.readOnly !== true) legend.push({ keys: "Enter", label: "Switch / pin", primary: true });
 	legend.push(oauth ? { keys: "n", label: "Capture login" } : { keys: "n", label: "Add key" });
 	if (!oauth) legend.push({ keys: "b", label: "Bulk add" });
 	legend.push({ keys: "Esc", label: "Back" });
 	if (selected?.exhausted === true) legend.push({ keys: "r", label: "Re-enable", line: 1 });
 	if (entries.some((entry) => entry.exhausted)) legend.push({ keys: "R", label: "Re-enable all", line: 1 });
-	if (entries.length > 0) legend.push({ keys: "d", label: "Remove", line: 1 });
+	if (entries.length > 0 && selected?.readOnly !== true) legend.push({ keys: "d", label: "Remove", line: 1 });
 	return legend;
 }
 
@@ -3123,7 +3235,9 @@ export class KeyGateTuiComponent implements Component {
 				else if (matchesKey(data, "end")) view.detailSelected = Math.max(0, entries.length - 1);
 				else if (matchesKey(data, "enter") || matchesKey(data, "space")) {
 					if (!selected) this.setStatus("info", "No entries yet — press n to add one.");
-					else this.run(() => this.pinEntry(target, selected.name));
+					else if (selected.readOnly === true) {
+						this.setStatus("info", "pi's /login key is already used first — it cannot be pinned. Turn off Use /login first in Settings to use a pool key first.");
+					} else this.run(() => this.pinEntry(target, selected.name));
 				} else if (matchesKey(data, "n")) {
 					if (!pool || pool.kind === "keys") this.openDialog({ kind: "single-key", provider: target, buffer: "" });
 					else this.run(() => this.captureOAuth(target));
@@ -3139,7 +3253,9 @@ export class KeyGateTuiComponent implements Component {
 					else this.run(() => this.enableExhausted(target));
 				} else if (matchesKey(data, "d")) {
 					if (!selected) this.setStatus("info", "No entry selected.");
-					else this.openDialog({ kind: "confirm-remove", provider: target, entry: selected.name });
+					else if (selected.readOnly === true) {
+						this.setStatus("info", "pi's /login key cannot be removed — it lives in pi's auth.json. Run /logout to remove it.");
+					} else this.openDialog({ kind: "confirm-remove", provider: target, entry: selected.name });
 				}
 				return;
 			}
@@ -3525,6 +3641,22 @@ export class KeyGateTuiComponent implements Component {
 				});
 				if (!result.ok) fail(result.error, "Could not save the quota footer.");
 				else saved(`${providerName} quota footer → ${row.value === "ON" ? "OFF" : "ON"}.`);
+				return;
+			}
+			case "toggle-global-login-first": {
+				const next = !(config.useStoredLoginFirst ?? true);
+				const result = await controller.setGlobalSetting(this.ctx, { useStoredLoginFirst: next });
+				if (!result.ok) fail(result.error, "Could not save the setting.");
+				else saved(`Use /login first → ${next ? "ON" : "OFF"}.`);
+				return;
+			}
+			case "cycle-provider-login-first": {
+				if (!providerName) return;
+				const pool = providerPools(this.session.snapshot).find((candidate) => candidate.name === providerName);
+				const next = cycleTriggerOverride(pool?.useStoredLoginFirst);
+				const result = await controller.setProviderSetting(this.ctx, providerName, { useStoredLoginFirst: next });
+				if (!result.ok) fail(result.error, "Could not save the setting.");
+				else saved(`${providerName} Use /login first → ${next === undefined ? "Inherit" : next ? "ON" : "OFF"}.`);
 				return;
 			}
 			default:

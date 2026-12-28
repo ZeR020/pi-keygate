@@ -18,6 +18,7 @@ import {
 	isValidSettingNumber,
 	normalizeStrategy,
 	resolveTriggers,
+	resolveStoredLoginFirst,
 	uniquePoolEntryName,
 	updateConfigFile,
 	writeBackBulkKeys,
@@ -45,6 +46,7 @@ import {
 } from "./lease.ts";
 import {
 	advanceDetail,
+	maskKey,
 	notifyAdvance,
 	notifyExhausted,
 	notifyOAuthUnsupported,
@@ -59,6 +61,8 @@ import {
 	installCredential,
 	isOAuthCredential,
 	readCredential,
+	readStoredApiKey,
+	readStoredApiKeyFromFile,
 	type CredentialStoreApi,
 	type StoredCredential,
 } from "./oauth.ts";
@@ -114,6 +118,7 @@ import type {
 	RotationTriggerReason,
 	TriggerPolicy,
 } from "./types.ts";
+import { STORED_LOGIN_ALIASES, STORED_LOGIN_NAME, STORED_LOGIN_SHORT } from "./types.ts";
 import { COMMAND_DESCRIPTION, commandCompletions, handleKeyGateCommand } from "./commands.ts";
 import { openKeyGateTui } from "./tui.ts";
 
@@ -198,6 +203,8 @@ export interface ProviderRuntime {
 	quotaFooter: boolean;
 	quotaError?: string;
 	keys: KeyState[];
+	/** pi's own stored `/login` API key, when it is a source for this pool. Never one of `keys`. */
+	storedLogin?: KeyState;
 	/** The entry keygate last selected: rotation anchor and resume point. -1 when none was. */
 	selectedIndex: number;
 	/** The pooled credential in effect right now, or undefined when none is. */
@@ -225,6 +232,10 @@ export interface DiscoveredProviderInfo {
 	liveCount: number;
 	exhaustedCount: number;
 	activeName?: string;
+	/** Which source is in effect: pi's stored `/login` key or a pool entry. */
+	activeSource?: "login" | "pool";
+	/** Masked key (`••••last4`) of the entry in effect; absent for OAuth accounts. */
+	activeMasked?: string;
 }
 
 export interface ActionResult {
@@ -579,6 +590,8 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	let persistNotifyErrorNotified = false;
 	let paused = false;
 	let state: KeyGateState = { version: 1, providers: {} };
+	/** Per provider: a failure that did not spend pi's `/login` key benches it for this session only. */
+	const loginBench = new Map<string, ExhaustedRecord>();
 
 	function selectedModelKey(ctx: ExtensionContext): string {
 		return `${ctx.model?.provider ?? ""}/${ctx.model?.id ?? ""}`;
@@ -754,6 +767,43 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		return rt.kind === "keys" ? keyFingerprint(entry.value) : undefined;
 	}
 
+	/** The entry behind a name: pi's `/login` key when it is the one named, else a pool entry. */
+	function entryNamed(rt: ProviderRuntime, name: string): KeyState | undefined {
+		if (name === STORED_LOGIN_NAME && rt.storedLogin !== undefined) return rt.storedLogin;
+		return rt.keys.find((key) => key.name === name);
+	}
+
+	/** Record pi's own `/login` key as the credential in effect: no overlay, nothing to own. */
+	function markLoginInstalled(rt: ProviderRuntime): void {
+		const login = rt.storedLogin;
+		if (!login) return;
+		rt.installed = { name: STORED_LOGIN_NAME, fingerprint: keyFingerprint(login.value), owned: false };
+		bumpGeneration(rt.providerId);
+	}
+
+	/** `/keygate enable` accepts any of the virtual entry's names for pi's `/login` key. */
+	function isStoredLoginLabel(label: string): boolean {
+		const wanted = String(label ?? "").trim().toLowerCase();
+		return STORED_LOGIN_ALIASES.some((alias) => alias.toLowerCase() === wanted);
+	}
+
+	/** pi's `/login` key is a source only when it is a real key, not the anonymous placeholder. */
+	function usableLoginKey(value: string): boolean {
+		return value !== "" && value !== "-";
+	}
+
+	/** True when pi's `/login` key exists, is not benched, and can serve right now. */
+	function loginCanServe(rt: ProviderRuntime, now: number): boolean {
+		const login = rt.storedLogin;
+		return login !== undefined && login.exhausted === undefined && isAvailable(login, now);
+	}
+
+	/** Sources of this pool that can still serve: pool entries, plus `/login` when it can. */
+	function remainingLive(rt: ProviderRuntime, now: number): number {
+		const pool = rt.keys.filter((key) => key.exhausted === undefined && isAvailable(key, now)).length;
+		return pool + (loginCanServe(rt, now) ? 1 : 0);
+	}
+
 	/** Record `index` as the credential in effect. Selection and ownership are tracked apart. */
 	function markInstalled(rt: ProviderRuntime, index: number, owned: boolean): void {
 		const entry = rt.keys[index];
@@ -773,7 +823,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	function installedEntry(rt: ProviderRuntime): KeyState | undefined {
 		const installed = rt.installed;
 		if (!installed) return undefined;
-		const entry = rt.keys.find((key) => key.name === installed.name);
+		const entry = entryNamed(rt, installed.name);
 		if (!entry) return undefined;
 		const fingerprint = entryFingerprint(rt, entry);
 		if (installed.fingerprint !== undefined && fingerprint !== installed.fingerprint) return undefined;
@@ -783,7 +833,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	/** The entry a request identity names in the CURRENT runtime, or undefined when it no longer exists. */
 	function resolveServed(rt: ProviderRuntime, served: RequestIdentity): KeyState | undefined {
 		if (served.name === undefined) return undefined;
-		const entry = rt.keys.find((key) => key.name === served.name);
+		const entry = entryNamed(rt, served.name);
 		if (!entry) return undefined;
 		if (served.fingerprint !== undefined && entryFingerprint(rt, entry) !== served.fingerprint) {
 			return undefined;
@@ -919,6 +969,24 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	}
 
 	/**
+	 * Is a runtime overlay for this provider in the way of "pi is on its own `/login` key"?
+	 *
+	 * The overlay lives in this process only, so anything keygate did not just remove is
+	 * either an overlay it could not remove or another extension's — never pi's stored login.
+	 */
+	function overlayInTheWay(ctx: ExtensionContext, providerId: string): boolean {
+		if (injected.has(providerId)) return true;
+		const present = overlayPresent(providerId);
+		if (present !== undefined) return present;
+		try {
+			const status = ctx.modelRegistry.getProviderAuthStatus(providerId) as { source?: string } | undefined;
+			return status?.source === "runtime";
+		} catch {
+			return false;
+		}
+	}
+
+	/**
 	 * Undo an install that rejected.
 	 *
 	 * Pi sets the overlay BEFORE it synchronizes, so a rejection can already have switched the
@@ -934,9 +1002,12 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		const previousName = rt?.installed?.name;
 		// Only the exact credential that was in effect goes back; a replaced value is not it.
 		const previous = rt ? installedEntry(rt) : undefined;
-		if (previous !== undefined && previous.value !== "") {
+		// pi's own /login key was never installed by keygate: "going back" to it means NO
+		// overlay, so its secret is never handed to setRuntimeApiKey.
+		const previousKey = previous !== undefined && previous !== rt?.storedLogin && previous.value !== "" ? previous.value : undefined;
+		if (previousKey !== undefined) {
 			try {
-				await credentialApi.setRuntimeApiKey(providerId, previous.value);
+				await credentialApi.setRuntimeApiKey(providerId, previousKey);
 				return { restored: true, stuck: false };
 			} catch {
 				// The previous key did not go back in either; fall through and remove whatever is there.
@@ -1326,6 +1397,54 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		rememberExhausted(rt.providerId, key.name, record);
 	}
 
+	/** Bench pi's `/login` key for good: fingerprint only, under the virtual entry, never the key. */
+	function recordLoginExhaustion(
+		rt: ProviderRuntime,
+		login: KeyState,
+		reason: string,
+		status: number,
+		now: number,
+	): void {
+		if (state.providers[rt.providerId]?.exhausted?.[STORED_LOGIN_NAME]?.pool === "login") {
+			// Already on record: a repeated failure moves nothing and rewrites no file.
+			trace(`login ${rt.providerId} failed again (already benched)`);
+			return;
+		}
+		const record: ExhaustedRecord = {
+			at: now,
+			reason,
+			pool: "login",
+			status,
+			fingerprint: keyFingerprint(login.value),
+		};
+		login.exhausted = record;
+		login.lastStatus = "exhausted";
+		const result = markExhausted(rt.providerId, STORED_LOGIN_NAME, record);
+		if (!result.ok) notifyStateError(result.error);
+		rememberExhausted(rt.providerId, STORED_LOGIN_NAME, record);
+		trace(`login ${rt.providerId} exhausted (${reason}); benched under ${STORED_LOGIN_NAME}`);
+	}
+
+	/** Bench pi's `/login` key for the rest of the session after a failure that did not spend it. */
+	function benchLoginForSession(
+		rt: ProviderRuntime,
+		login: KeyState,
+		reason: string,
+		status: number,
+		now: number,
+	): void {
+		const record: ExhaustedRecord = {
+			at: now,
+			reason: `${reason} (benched for this session)`,
+			pool: "login",
+			status,
+			fingerprint: keyFingerprint(login.value),
+		};
+		login.exhausted = record;
+		loginBench.set(rt.providerId, record);
+		trace(`login ${rt.providerId} benched for this session (${reason})`);
+	}
+
 	/**
 	 * Hand an accounts pool back: record what pi holds, and leave pi's credential store alone.
 	 *
@@ -1578,6 +1697,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		if (config) return;
 		uiCtx = ctx.ui;
 		config = loadConfig();
+		const currentConfig: KeyGateConfig = config;
 		const loaded = loadState();
 		state = loaded.state;
 		if (loaded.warning && !stateWarningReported) {
@@ -1593,7 +1713,10 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		if (config.providers.length === 0) return;
 		const needsOAuth = config.providers.some((pool) => pool.kind === "oauth");
 		const hasOverlay = credentialsApi(ctx.modelRegistry, ctx.ui) !== undefined;
-		const hasStore = needsOAuth ? credentialsStore(ctx.modelRegistry, ctx.ui) !== undefined : true;
+		// pi's store is also read for pi's own `/login` API key; that needs no OAuth-capability notice.
+		const needsLogin = config.providers.some((pool) => resolveStoredLoginFirst(currentConfig, pool));
+		const needsStore = needsOAuth || needsLogin;
+		const hasStore = needsStore ? credentialsStore(ctx.modelRegistry, needsOAuth ? ctx.ui : undefined) !== undefined : true;
 		for (const providerCfg of config.providers) {
 			const providerId = resolveProviderId(ctx.modelRegistry, providerCfg.name);
 			if (runtimes.has(providerId) || permanentSkip.has(providerId)) continue;
@@ -1608,12 +1731,143 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		}
 	}
 
+	/**
+	 * Re-read pi's store and say what this pool's `/login` source is right now.
+	 *
+	 * The key lives in memory only. A persistent record whose fingerprint no longer matches
+	 * is the user having run `/login` with a different key: it is cleared on the spot. A
+	 * record with no fingerprint to compare is kept — an unknown key is not a new key.
+	 */
+	async function refreshStoredLogin(rt: ProviderRuntime): Promise<"usable" | "benched" | "none" | "unknown"> {
+		if (!storeApi) {
+			rt.storedLogin = undefined;
+			return "none";
+		}
+		// With an overlay installed pi's store answers with the OVERRIDE — keygate's own pool
+		// key, usually — so pi's stored /login key is then only visible in auth.json.
+		const stored =
+			overlayPresent(rt.providerId) === true
+				? readStoredApiKeyFromFile(rt.providerId)
+				: await readStoredApiKey(storeApi, rt.providerId);
+		if (stored.kind === "error") {
+			trace(`login ${rt.providerId} (pi's credential could not be read)`);
+			return "unknown";
+		}
+		const key =
+			stored.kind === "api-key" && usableLoginKey(stored.key) && !rt.keys.some((entry) => entry.value === stored.key)
+				? stored.key
+				: undefined;
+		if (key === undefined) {
+			if (rt.storedLogin !== undefined) trace(`login ${rt.providerId} (pi's stored key is gone or already in the pool)`);
+			rt.storedLogin = undefined;
+			return "none";
+		}
+		const fingerprint = keyFingerprint(key);
+		const record = state.providers[rt.providerId]?.exhausted?.[STORED_LOGIN_NAME];
+		let bench: ExhaustedRecord | undefined;
+		if (record?.pool === "login") {
+			if (record.fingerprint !== undefined && record.fingerprint !== fingerprint) {
+				const cleared = clearExhausted(rt.providerId, STORED_LOGIN_NAME);
+				if (!cleared.ok) notifyStateError(cleared.error);
+				rememberClearedExhausted(rt.providerId, STORED_LOGIN_NAME);
+				trace(`cleared exhausted ${rt.providerId} ${STORED_LOGIN_NAME} (/login key replaced; fingerprint mismatch)`);
+			} else {
+				bench = { ...record };
+			}
+		}
+		const session = loginBench.get(rt.providerId);
+		if (session !== undefined && session.fingerprint !== fingerprint) loginBench.delete(rt.providerId);
+		if (bench === undefined && session?.fingerprint === fingerprint) bench = { ...session };
+
+		const previous = rt.storedLogin;
+		const login: KeyState =
+			previous !== undefined && previous.value === key
+				? previous
+				: {
+						name: STORED_LOGIN_NAME,
+						value: key,
+						lastStatus: "untried",
+						cooldownUntil: 0,
+						overloadedUntil: 0,
+						uses: 0,
+						failures: 0,
+					};
+		login.exhausted = bench;
+		if (bench !== undefined) login.lastStatus = "exhausted";
+		rt.storedLogin = login;
+		return bench === undefined ? "usable" : "benched";
+	}
+
+	/**
+	 * Put pi's own `/login` key in effect whenever it can serve and nothing was pinned.
+	 *
+	 * Only an overlay keygate itself installed is removed: a manual pin stays until it
+	 * fails, and an overlay keygate does not own is never touched.
+	 */
+	async function preferStoredLogin(ctx: ExtensionContext, rt: ProviderRuntime): Promise<boolean> {
+		const login = rt.storedLogin;
+		if (!login || login.exhausted !== undefined || rt.pinned || rt.keys.length === 0) return false;
+		if (rt.installed?.name === STORED_LOGIN_NAME) {
+			// Already in effect; a different /login key in pi's store is the one pi is using.
+			if (overlayInTheWay(ctx, rt.providerId)) {
+				// An overlay is in place after all: pi is not on its own key, so stop claiming it.
+				markReleased(rt);
+				return false;
+			}
+			if (rt.installed.fingerprint !== keyFingerprint(login.value)) markLoginInstalled(rt);
+			return true;
+		}
+		if (rt.installed !== undefined) {
+			if (rt.installed.owned === true) await clearKey(rt.providerId);
+			else markReleased(rt);
+		}
+		if (overlayInTheWay(ctx, rt.providerId)) return false;
+		// This process no longer serves with the pool key it had claimed.
+		releaseCurrentLease(rt);
+		markLoginInstalled(rt);
+		trace(`login ${rt.providerId} -> pi's /login key (no overlay)`);
+		return true;
+	}
+
+	/**
+	 * Bring every keys pool's `/login` source up to date with pi's store.
+	 *
+	 * With `maySwitch`, a pool whose `/login` key can serve is handed back to it: a
+	 * `/logout`, a new key or an explicit re-enable must not wait for the next session.
+	 * Returns how many pools this call put on pi's `/login` key.
+	 */
+	async function syncStoredLogins(ctx: ExtensionContext, maySwitch: boolean): Promise<number> {
+		if (!config) return 0;
+		let switched = 0;
+		for (const providerCfg of config.providers) {
+			const rt = runtimes.get(resolveProviderId(ctx.modelRegistry, providerCfg.name));
+			if (!rt || rt.kind !== "keys") continue;
+			if (!resolveStoredLoginFirst(config, providerCfg)) {
+				rt.storedLogin = undefined;
+				if (maySwitch && rt.installed?.name === STORED_LOGIN_NAME) markReleased(rt);
+				continue;
+			}
+			const status = await refreshStoredLogin(rt);
+			if (!maySwitch) continue;
+			if (status === "usable") {
+				const wasLogin = rt.installed?.name === STORED_LOGIN_NAME;
+				if ((await preferStoredLogin(ctx, rt)) && !wasLogin) switched += 1;
+			} else if (status !== "unknown" && rt.installed?.name === STORED_LOGIN_NAME) {
+				// /logout, a bench, or a key that is now in the pool: the pool's own keys take over.
+				markReleased(rt);
+				trace(`login ${rt.providerId} released (${status})`);
+			}
+		}
+		return switched;
+	}
+
 	async function activate(ctx: ExtensionContext): Promise<void> {
 		if (paused) return;
 		ensurePrepared(ctx);
 		if (!config || config.providers.length === 0) return;
 		uiCtx = ctx.ui;
-		let newlyBootstrapped = 0;
+		const onLogin = await syncStoredLogins(ctx, true);
+		let newlyBootstrapped = onLogin;
 		let accounted = 0;
 		for (const providerCfg of config.providers) {
 			const providerId = resolveProviderId(ctx.modelRegistry, providerCfg.name);
@@ -2114,6 +2368,8 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 
 	pi.on("session_start", async (_event, ctx) => {
 		servedByModel.clear();
+		// A temporary /login bench is for one session only.
+		loginBench.clear();
 		paused = false;
 		ensurePrepared(ctx);
 		await reconcileAndActivate(ctx);
@@ -2232,6 +2488,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 
 		if (classification.action === "overloaded") {
 			for (const key of rt.keys) markOverloaded(key, config.overloadedCooldownMs, now);
+			if (rt.storedLogin) markOverloaded(rt.storedLogin, config.overloadedCooldownMs, now);
 			trace(
 				`overload ${providerId} (provider-wide ${config.overloadedCooldownMs}ms, no rotation)`,
 			);
@@ -2243,14 +2500,22 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			return;
 		}
 		const reason: RotationReason = classification.action;
-		const currentIndex = rt.keys.indexOf(currentKey);
+		const fromLogin = rt.storedLogin !== undefined && currentKey === rt.storedLogin;
+		const currentIndex = fromLogin ? -1 : rt.keys.indexOf(currentKey);
 		markBad(
 			currentKey,
 			reason,
 			classification.cooldownMs ?? config.cooldownMs,
 			now,
 		);
-		if (classification.persistentExhaust) {
+		if (fromLogin) {
+			// pi's own key: spent for good, or benched for this session only.
+			if (classification.persistentExhaust) {
+				recordLoginExhaustion(rt, currentKey, classification.reason, classification.status, now);
+			} else {
+				benchLoginForSession(rt, currentKey, classification.reason, classification.status, now);
+			}
+		} else if (classification.persistentExhaust) {
 			recordPersistentExhaustion(
 				rt,
 				currentKey,
@@ -2270,11 +2535,37 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			rt.pinned = false;
 			trace(`unpin ${providerId} (failure)`);
 		}
-		const nextIdx = pickNextKey(rt.keys, currentIndex + 1, now, leasedIndices(rt));
+
+		if (!fromLogin && rt.kind === "keys" && loginCanServe(rt, now)) {
+			// pi's own /login key comes first whenever it can still serve and was not the one that failed.
+			const backName = currentKey.name;
+			if (await preferStoredLogin(ctx, rt)) {
+				rt.pendingContinue = true;
+				trace(`rotate ${providerId} ${backName} -> ${STORED_LOGIN_SHORT} (${classification.status} ${reason})`);
+				if (uiCtx && rotationIsNotifiable(config.notifications, reason)) {
+					notifyRotation(
+						uiCtx,
+						{
+							provider: providerId,
+							fromKey: backName,
+							toKey: STORED_LOGIN_SHORT,
+							reason,
+							status: classification.status,
+							attempt: rt.keys.reduce((sum, key) => sum + key.failures, 0),
+							remainingLive: remainingLive(rt, now),
+						},
+						config.notifications,
+					);
+				}
+				return;
+			}
+		}
+		const nextIdx = pickNextKey(rt.keys, fromLogin ? 0 : currentIndex + 1, now, leasedIndices(rt));
 		if (nextIdx < 0 || nextIdx === currentIndex) {
 			const failed = rt.keys
 				.filter((key) => key.exhausted !== undefined || key.failures > 0)
 				.map((key) => key.name);
+			if (rt.storedLogin?.exhausted !== undefined) failed.push(STORED_LOGIN_SHORT);
 			rt.pendingContinue = false;
 			if (rt.kind === "oauth") {
 				trace(`exhausted ${providerId} accounts=[${failed.join(", ")}]`);
@@ -2288,7 +2579,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		}
 		const nextKey = rt.keys[nextIdx];
 		if (!nextKey) return;
-		const previousName = currentKey.name;
+		const previousName = fromLogin ? STORED_LOGIN_SHORT : currentKey.name;
 		const wantsContinue = isAvailable(nextKey, now);
 		const swapped = await swapToEntry(rt, nextIdx, ctx);
 		if (!swapped) return;
@@ -2302,9 +2593,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				reason,
 				status: classification.status,
 				attempt: rt.keys.reduce((sum, key) => sum + key.failures, 0),
-				remainingLive: rt.keys.filter(
-					(key) => key.exhausted === undefined && isAvailable(key, now),
-				).length,
+				remainingLive: remainingLive(rt, now),
 			};
 			notifyRotation(uiCtx, rotation, config.notifications);
 		}
@@ -2338,6 +2627,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		await releaseOwnedAccounts();
 		injected.clear();
 		forgetRequests();
+		loginBench.clear();
 		releaseLeases();
 		releaseOwnLeases();
 		if (uiCtx) {
@@ -2407,6 +2697,12 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		if (!rt) return { ok: false, error: `"${found.pool.name}" is configured but has no active runtime state.` };
 		const matched = matchEntryStrict(rt.keys, label);
 		if (!matched.entry) {
+			if (rt.kind === "keys" && isStoredLoginLabel(label)) {
+				return {
+					ok: false,
+					error: `pi's /login key for ${rt.providerId} cannot be pinned — it is already first while "useStoredLoginFirst" is on. Turn that off in /keygate settings to use a pool key first.`,
+				};
+			}
 			const names = rt.keys.map((key) => key.name);
 			if (matched.ambiguous) {
 				return {
@@ -2522,8 +2818,10 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		if (!found) return { ok: false, error: `no pool named "${provider}"`, cleared: 0 };
 		const { providerId, pool } = found;
 		const rt = runtimes.get(providerId);
+		const loginFirst = config !== undefined && resolveStoredLoginFirst(config, pool);
+		const wantsLogin = name !== undefined && loginFirst && isStoredLoginLabel(name);
 		let entryName: string | undefined;
-		if (name !== undefined) {
+		if (name !== undefined && !wantsLogin) {
 			const entries: ReadonlyArray<{ name: string }> =
 				rt?.keys ?? (pool.kind === "oauth" ? pool.accounts ?? [] : pool.keys ?? []);
 			const matched = matchEntryStrict(entries, name);
@@ -2538,14 +2836,18 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			}
 			entryName = matched.entry.name;
 		}
+		// pi's /login key is re-enabled by naming it or by `--all`; no other name touches it.
+		const touchesLogin = wantsLogin || (name === undefined && loginFirst);
 		let cleared = 0;
 		const providerState = state.providers[providerId];
-		if (entryName === undefined) {
+		if (wantsLogin) {
+			cleared = providerState?.exhausted && Object.hasOwn(providerState.exhausted, STORED_LOGIN_NAME) ? 1 : 0;
+		} else if (entryName === undefined) {
 			cleared = providerState?.exhausted ? Object.keys(providerState.exhausted).length : 0;
 		} else if (providerState?.exhausted && Object.hasOwn(providerState.exhausted, entryName)) {
 			cleared = 1;
 		}
-		if (rt) {
+		if (rt && !wantsLogin) {
 			for (const key of rt.keys) {
 				if (entryName !== undefined && key.name !== entryName) continue;
 				if (key.exhausted !== undefined) {
@@ -2557,11 +2859,31 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				key.failures = 0;
 			}
 		}
-		const result = clearExhausted(providerId, entryName);
+		if (touchesLogin) {
+			const login = rt?.storedLogin;
+			if (login) {
+				if (login.exhausted !== undefined) {
+					delete login.exhausted;
+					if (cleared === 0) cleared += 1;
+				}
+				login.cooldownUntil = 0;
+				login.lastStatus = "untried";
+				login.failures = 0;
+			}
+			if (loginBench.delete(providerId) && cleared === 0) cleared += 1;
+		}
+		const target = wantsLogin ? STORED_LOGIN_NAME : entryName;
+		const result = clearExhausted(providerId, target);
 		if (!result.ok) notifyStateError(result.error);
 		else if (result.cleared > cleared) cleared = result.cleared;
-		rememberClearedExhausted(providerId, entryName);
-		if (cleared > 0) trace(`enable ${providerId} ${entryName ?? "(all exhausted)"} (${cleared} cleared)`);
+		rememberClearedExhausted(providerId, target);
+		if (cleared > 0) trace(`enable ${providerId} ${target ?? "(all exhausted)"} (${cleared} cleared)`);
+		if (!paused && rt && loginFirst && touchesLogin) {
+			// The /login key returns to first priority whenever it can serve.
+			if ((await refreshStoredLogin(rt)) === "usable" && rt.installed?.name !== STORED_LOGIN_NAME) {
+				await preferStoredLogin(ctx, rt);
+			}
+		}
 		if (!paused && rt && rt.installed === undefined) {
 			// Nothing from this pool is in effect: put the next usable entry to work.
 			const start = rt.selectedIndex >= 0 ? rt.selectedIndex : rt.resumeIndex;
@@ -2694,6 +3016,9 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 					rt.leases = effective;
 				}
 			}
+			if (typeof patch.useStoredLoginFirst === "boolean") {
+				config.useStoredLoginFirst = patch.useStoredLoginFirst;
+			}
 		}
 		return { ok: true, updated: result.updated };
 	}
@@ -2743,6 +3068,28 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				}
 				if (target.takeoverOAuth !== patch.takeoverOAuth) {
 					target.takeoverOAuth = patch.takeoverOAuth;
+					changed = true;
+				}
+			}
+			if ("useStoredLoginFirst" in patch) {
+				const value = patch.useStoredLoginFirst;
+				if (value !== undefined && typeof value !== "boolean") {
+					failure = "useStoredLoginFirst must be true or false";
+					return false;
+				}
+				// Keys pools only: an accounts pool has no `/login` API key to spend, and the
+				// schema forbids the property in that branch — so it is refused, not persisted.
+				if (found.pool.kind === "oauth") {
+					failure = "useStoredLoginFirst applies to keys pools only";
+					return false;
+				}
+				if (value === undefined) {
+					if ("useStoredLoginFirst" in target) {
+						delete target.useStoredLoginFirst;
+						changed = true;
+					}
+				} else if (target.useStoredLoginFirst !== value) {
+					target.useStoredLoginFirst = value;
 					changed = true;
 				}
 			}
@@ -3047,16 +3394,22 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			const entriesCount =
 				pool?.kind === "oauth" ? pool.accounts?.length ?? 0 : pool?.keys?.length ?? 0;
 			const stateExhausted = Object.keys(state.providers[providerId]?.exhausted ?? {}).length;
+			const login = rt?.storedLogin;
 			const exhaustedCount = rt
-				? rt.keys.filter((key) => key.exhausted !== undefined).length
+				? rt.keys.filter((key) => key.exhausted !== undefined).length + (login?.exhausted !== undefined ? 1 : 0)
 				: stateExhausted;
 			const liveCount = rt
-				? rt.keys.filter((key) => isAvailable(key, now)).length
+				? rt.keys.filter((key) => isAvailable(key, now)).length + (loginCanServe(rt, now) ? 1 : 0)
 				: Math.max(0, entriesCount - stateExhausted);
+			const activeEntry = rt?.installed === undefined ? undefined : entryNamed(rt, rt.installed.name);
 			const activeName =
-				rt && rt.currentIndex >= 0
-					? rt.keys[rt.currentIndex]?.name
-					: state.providers[providerId]?.active;
+				activeEntry !== undefined
+					? activeEntry === login
+						? STORED_LOGIN_SHORT
+						: activeEntry.name
+					: rt && rt.currentIndex >= 0
+						? rt.keys[rt.currentIndex]?.name
+						: state.providers[providerId]?.active;
 			const item: DiscoveredProviderInfo = {
 				providerId,
 				hasPool: Boolean(pool),
@@ -3070,6 +3423,10 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				item.poolKind = pool.kind;
 			}
 			if (activeName !== undefined) item.activeName = activeName;
+			if (activeEntry !== undefined) {
+				item.activeSource = activeEntry === login ? "login" : "pool";
+				if (rt?.kind === "keys") item.activeMasked = maskKey(activeEntry.value);
+			}
 			if (pool) poolItems.push(item);
 			else loggedInItems.push(item);
 		}
@@ -3081,6 +3438,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	const controller: KeyGateController = {
 		async prepare(ctx) {
 			ensurePrepared(ctx);
+			await syncStoredLogins(ctx, false);
 		},
 		getConfig() {
 			return config;

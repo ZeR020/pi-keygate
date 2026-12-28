@@ -17,6 +17,10 @@
 //      api_key on an OAuth-only provider resolves to NOTHING. That asymmetry is
 //      precisely why OAuth pools must not use the runtime overlay.
 //   5. A read-only store throws from modify, so pi-keygate can degrade.
+//   6. A stored `type:"api_key"` credential resolves as pi's own key with no
+//      overlay, and `read()` answers with the OVERRIDE once one is installed —
+//      which is why `useStoredLoginFirst` reads auth.json through
+//      `readStoredCredential` while a pool key is in effect.
 //
 //   node test/verify-runtime-credentials.mjs
 //
@@ -307,6 +311,46 @@ try {
 		log(`  read-only modify() message: ${JSON.stringify(message)}`);
 	} else {
 		log(`SKIP  ReadOnlyAuthStorage unavailable (looked under ${pkgRoot ?? "(unresolved package root)"}; set PI_PKG_ROOT to the pi package root)`);
+	}
+	// -----------------------------------------------------------------------
+	// 10. useStoredLoginFirst: a stored `/login` API key resolves as pi's own
+	//     key with no overlay, and `read()` answers with the OVERRIDE once one
+	//     is installed — which is why keygate then reads auth.json through
+	//     readStoredCredential instead.
+	// -----------------------------------------------------------------------
+	const keyTarget = dualAuth.includes("openai") ? "openai" : dualAuth[0];
+	if (keyTarget !== undefined) {
+		write({ [keyTarget]: { type: "api_key", key: "probe-stored-login-key" } });
+		const rtKey = await ModelRuntime.create({ authPath, allowModelNetwork: false, refreshOnCreate: false });
+		const storedKeyAuth = await rtKey.getAuth(keyTarget);
+		check(
+			`a stored api_key credential with no overlay resolves as pi's own key on "${keyTarget}" (getAuth source is not runtime)`,
+			storedKeyAuth?.source !== "runtime" &&
+				String(storedKeyAuth?.source ?? "").startsWith("stored") &&
+				storedKeyAuth?.auth?.apiKey === "probe-stored-login-key",
+			`status=${rtKey.getProviderAuthStatus(keyTarget).source} auth=${storedKeyAuth?.source} apiKey=${JSON.stringify(storedKeyAuth?.auth?.apiKey)}`,
+		);
+		await rtKey.setRuntimeApiKey(keyTarget, "probe-overlay-key");
+		const readWithOverlay = await rtKey.credentials.read(keyTarget);
+		check(
+			"credentials.read() answers with the OVERRIDE while an overlay is installed",
+			readWithOverlay?.type === "api_key" && readWithOverlay.key === "probe-overlay-key" && rtKey.credentials.hasRuntimeApiKey(keyTarget) === true,
+			JSON.stringify(readWithOverlay),
+		);
+		check(
+			"readStoredCredential still sees the STORED api_key under that overlay",
+			readStoredCredential(keyTarget, authPath)?.key === "probe-stored-login-key",
+			JSON.stringify(readStoredCredential(keyTarget, authPath)),
+		);
+		await rtKey.removeRuntimeApiKey(keyTarget);
+		const readAfterRemove = await rtKey.credentials.read(keyTarget);
+		check(
+			"removing the overlay makes read() show the stored api_key again",
+			readAfterRemove?.key === "probe-stored-login-key" && rtKey.credentials.hasRuntimeApiKey(keyTarget) === false,
+			JSON.stringify(readAfterRemove),
+		);
+	} else {
+		log("SKIP  no dual-auth provider in the catalog to test a stored api_key against");
 	}
 } finally {
 	rmSync(dir, { recursive: true, force: true });

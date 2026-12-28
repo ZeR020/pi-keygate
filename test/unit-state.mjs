@@ -593,6 +593,47 @@ try {
 			JSON.stringify(written),
 		);
 	}
+
+	// ------------------------------------------------------------------------
+	// useStoredLoginFirst: pi's stored /login key records its own exhaustion
+	// ------------------------------------------------------------------------
+	{
+		const file = join(baseDir, "login-record.json");
+		const secret = "opaque-login-key-9f3a";
+		const record = {
+			at: 1_700_000_000_000,
+			reason: "insufficient credits",
+			pool: "login",
+			status: 402,
+			fingerprint: keyFingerprint(secret),
+		};
+		const saved = markExhausted("fireworks", "__stored_login__", record, file);
+		const loaded = loadState(file).state;
+		check(
+			'login: a pool "login" exhaustion record round-trips with its fingerprint',
+			saved.ok === true && deepEqual(loaded.providers.fireworks?.exhausted?.["__stored_login__"], record),
+			JSON.stringify({ saved, loaded }),
+		);
+		check(
+			"login: ...and the state file never holds the key itself",
+			!readFileSync(file, "utf8").includes(secret),
+		);
+		const unknown = markExhausted("fireworks", "A", { at: 1, reason: "x", pool: "weird" }, file);
+		check(
+			"login: an unknown pool kind is still dropped from a record",
+			unknown.ok === true && loadState(file).state.providers.fireworks?.exhausted?.A?.pool === undefined,
+			JSON.stringify(loadState(file).state.providers.fireworks?.exhausted?.A),
+		);
+		const cleared = clearExhausted("fireworks", "__stored_login__", file);
+		check(
+			"login: re-enabling by name clears only the /login record",
+			cleared.ok === true &&
+				cleared.cleared === 1 &&
+				loadState(file).state.providers.fireworks?.exhausted?.["__stored_login__"] === undefined &&
+				loadState(file).state.providers.fireworks?.exhausted?.A !== undefined,
+			JSON.stringify({ cleared, state: loadState(file).state }),
+		);
+	}
 } finally {
 	restoreEnv();
 	rmSync(baseDir, { recursive: true, force: true });

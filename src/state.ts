@@ -36,7 +36,7 @@ function sanitizeRecord(raw: unknown): ExhaustedRecord | undefined {
 	if (!isRecord(raw) || typeof raw.at !== "number" || !Number.isFinite(raw.at)) return undefined;
 	if (typeof raw.reason !== "string") return undefined;
 	const record: ExhaustedRecord = { at: raw.at, reason: raw.reason };
-	if (raw.pool === "keys" || raw.pool === "oauth") record.pool = raw.pool;
+	if (raw.pool === "keys" || raw.pool === "oauth" || raw.pool === "login") record.pool = raw.pool;
 	if (typeof raw.status === "number") record.status = raw.status;
 	if (typeof raw.fingerprint === "string" && /^[0-9a-f]{16,64}$/i.test(raw.fingerprint)) {
 		record.fingerprint = raw.fingerprint.toLowerCase();
@@ -333,7 +333,7 @@ export function markExhausted(
 	file?: string,
 ): SaveResult {
 	const stored: ExhaustedRecord = { at: record.at, reason: record.reason };
-	if (record.pool === "keys" || record.pool === "oauth") stored.pool = record.pool;
+	if (record.pool === "keys" || record.pool === "oauth" || record.pool === "login") stored.pool = record.pool;
 	if (record.status !== undefined) stored.status = record.status;
 	if (typeof record.fingerprint === "string" && /^[0-9a-f]{16,64}$/i.test(record.fingerprint)) {
 		stored.fingerprint = record.fingerprint.toLowerCase();
