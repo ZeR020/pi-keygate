@@ -3,8 +3,8 @@
 _See the [README](../README.md) for what pi-keygate is and how to install it._
 
 ```
-/keygate                        open the interactive 3-tab TUI (or print help when headless)
-/keygate status [provider]      live pool state per provider (kind, active, install, usage, triggers)
+/keygate                        open the interactive 3-tab TUI (headless: help goes to ui.notify, which prints nothing under pi -p)
+/keygate status [provider]      live pool state per provider (kind, entry in effect, install, usage)
 /keygate account <provider> [name|index]    pin/switch a specific key or account
 /keygate add <provider> [name]  add or update a key, or capture the current OAuth login
 /keygate import <provider> <filePath> [--raw]   bulk-import API keys from a .txt file
@@ -177,18 +177,21 @@ next load instead of the old alias taking effect again.
 
 ### `status`
 
-Prints per provider: pool kind, active entry, installed/source state, effective triggers,
-notification level when non-default, paused state, and each entry's `uses`, `fails`, status,
-cooldown, exhaustion, expiry, and lease owner. Naming a provider filters to that pool:
+Prints per provider: pool kind, the credential in effect (`active`, marked `→` on its row; a
+selection that is not installed is never shown as active), installed/source state, strategy when it
+is not `failover`, pinned state, and each entry's `uses`, `fails`, status, cooldown, exhaustion,
+expiry, and lease owner. Effective triggers are `/keygate triggers`, not part of this output.
+Naming a provider filters to that pool:
 
 ```
-cline (oauth, active: home, installed: yes, source: stored)
+cline (oauth, active: work, installed: yes, source: stored)
   → work  uses=4 fails=1 status=rate-limited (cooldown) expires=in 47m
     home  uses=2 fails=0 status=ok expires=in 12m
 ```
 
-Counters and cooldowns are per-session; `active` and `exhausted` carry over via
-`pi-keygate-state.json`. For `accounts` pools, expiry is shown but secrets/tokens never are.
+Counters, cooldowns and `active` are per-session: `active` is what keygate has installed right
+now, and `(none)` means nothing is. `exhausted` carries over via `pi-keygate-state.json`, and so does
+the entry a new session resumes from. For `accounts` pools, expiry is shown but secrets/tokens never are.
 
 For a `keys` pool the `source` is written in words: `pool (pi-keygate.json)` while a pool key is
 installed, `/login (auth.json)` while pi's own `/login` key is in effect (with a masked
@@ -196,7 +199,7 @@ installed, `/login (auth.json)` while pi's own `/login` key is in effect (with a
 
 ### `quota`
 
-Prints what each entry of every pool with a `quota` block reads, one row per entry, active marked `▶`:
+Prints what each entry of every pool with a `quota` block reads, one row per entry, the credential in effect marked `▶` (for a keys pool with pi's own `/login` key in effect, that key gets its own `/login (auth.json)` row):
 
 ```
 /keygate quota        → 🔑 keygate: quota

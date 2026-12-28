@@ -187,7 +187,11 @@ depletion, `out of budget`, `insufficient budget`, `payment required`, explicit 
 
 ### Pi retry interaction
 
-- `429` and `5xx` are retryable by pi itself, so rate-limit rotation needs no settle continuation.
+- `429` and `5xx` are retryable by pi itself when pi decides to retry. keygate still asks for one
+  settle continuation (`agent_before_settle`) after any rotation that lands on an entry which can
+  serve — rate-limit failures included — so the request that just failed is sent again with the
+  rotated credential; a rotation onto a cooling entry does not. Continuations are capped at
+  `maxRetries`.
 - Caveat: pi's built-in retry classifier may skip retrying a `429` whose message contains a `billing` URL
   (such as Neuralwatt's `/billing/account-levels`). With the default `rateLimit: false`, keygate also ignores
   ordinary `429`s; do not assume every `429` is retried automatically.

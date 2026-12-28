@@ -2167,6 +2167,15 @@ try {
 			JSON.stringify(local.calls.setGlobalSetting.at(-1)) === JSON.stringify({ cooldownMs: 0 }),
 			JSON.stringify(local.calls.setGlobalSetting),
 		);
+		local.config.providers[1].strategy = "quota-first";
+		const quotaFirst = settingsRows(session.snapshot, { ...session.view, tab: "settings", settingsProvider: 1 }).find(
+			(row) => row.id === "strategy",
+		);
+		check(
+			"the quota-first hint states the real order: soonest reset, then the fuller window",
+			quotaFirst?.hint === "Soonest reset, fuller window first",
+			JSON.stringify(quotaFirst),
+		);
 	}
 
 	{

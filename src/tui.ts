@@ -80,7 +80,7 @@ const STRATEGY_HINTS: Record<string, string> = {
 	"round-robin": "Rotate on every use",
 	"stalest-first": "Least recently used first",
 	random: "Pick a random live key",
-	"quota-first": "Most quota left first",
+	"quota-first": "Soonest reset, fuller window first",
 };
 
 export type AuthKind = "api_key" | "oauth" | "dual" | "none";

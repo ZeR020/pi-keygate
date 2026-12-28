@@ -146,9 +146,12 @@ The credential is matched strongest signal first:
 |---|---|---|
 | 1 | your `identityPath` | authoritative; beats every guess below |
 | 2 | identity claim decoded from a token field | `email`, `preferred_username`, `sub`, … |
-| 3 | known credential field | `accountId`, `projectId`, `userID`, `machineID`, `clientId` |
+| 3 | known credential field | `accountId`, `projectId`, `userID`, `machineID` |
 | 4 | exact `refresh`-token equality | works on opaque credentials; late because it rotates |
 | 5 | the `active` pointer | only when keygate itself installed the credential |
+
+A `clientId` field is deliberately **not** an identity signal: it names the OAuth client, which
+every account of that application shares.
 
 Levels 2 and 3 are best-effort: providers disagree where identity lives, and some credentials carry
 none. `identityPath` handles those.
