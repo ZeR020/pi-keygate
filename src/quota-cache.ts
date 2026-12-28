@@ -44,6 +44,8 @@ export type { ClaimResult };
 
 const RECORD_VERSION = 2;
 const RECORD_SUFFIX = ".quota-cache.json";
+/** One saver's exclusive lock on a record: `<record file>.save-lock`. */
+const SAVE_LOCK_SUFFIX = ".save-lock";
 
 const fingerprint = (value: string): string => createHash("sha256").update(value).digest("hex").slice(0, 32);
 
@@ -294,6 +296,26 @@ function sameStat(a: fs.Stats, b: fs.Stats): boolean {
 	return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
 }
 
+/** What a record knows, as instants: when its reading was taken (absent without one), and its last attempt. */
+interface RecordStamps {
+	attemptedAt: number;
+	fetchedAt?: number;
+}
+
+/**
+ * Whether `stored` holds newer knowledge than `incoming`, and must not be replaced by it.
+ *
+ * A reading is the stronger claim: when both records carry one, the reading fetched later
+ * wins whatever the attempt clocks say — a claimant whose claim expired still completes
+ * after the claimant that took over from it. With no reading on one side, the later attempt
+ * is the newer knowledge. Equal stamps never outrank anything: a later attempt may restate
+ * the same reading.
+ */
+function outranks(stored: RecordStamps, incoming: RecordStamps): boolean {
+	if (stored.fetchedAt !== undefined && incoming.fetchedAt !== undefined) return stored.fetchedAt > incoming.fetchedAt;
+	return stored.attemptedAt > incoming.attemptedAt;
+}
+
 /** The shared quota state of one leases directory. One instance per extension activation. */
 export class QuotaCacheStore {
 	readonly #dir: string;
@@ -358,16 +380,30 @@ export class QuotaCacheStore {
 		return record;
 	}
 
-	/** Replace an entry's record atomically. False when it could not be written. */
+	/**
+	 * Replace an entry's record atomically. False when it could not be written, or when the
+	 * record already stored is newer than this one: a probe claim can expire while its probe
+	 * is still in flight, and the claimant that took over must not have its reading replaced
+	 * by the older one the abandoned claimant finally brings back.
+	 */
 	save(record: QuotaCacheRecord): boolean {
 		const file = this.recordFile(record.providerId, record.entry);
+		const lock = `${file}${SAVE_LOCK_SUFFIX}`;
 		let guard: ReturnType<typeof acquireReclaimGuard> | undefined;
+		let locked = false;
 		let tmp: string | undefined;
 		let fd: number | undefined;
 		try {
 			fs.mkdirSync(this.#dir, { recursive: true, mode: 0o700 });
 			guard = acquireReclaimGuard(file, this.#pid);
 			if (!guard) return false;
+			// One saver at a time per record, so the stored record cannot change between the
+			// comparison below and the rename. A lock is taken over only from an owner that is
+			// gone, never for age: a saver that stalls makes the next one decline (best effort)
+			// instead of opening a window for a stale record to land after a newer one.
+			locked = claimFile(lock, Number.POSITIVE_INFINITY, { pid: this.#pid }) === "acquired";
+			if (!locked) return false;
+			if (this.#outrankedByStored(file, record)) return false;
 			const data = JSON.stringify(record);
 			for (let attempt = 0; attempt < 5; attempt += 1) {
 				const candidate = `${file}.${this.#pid}.${randomBytes(6).toString("hex")}.tmp`;
@@ -408,8 +444,40 @@ export class QuotaCacheStore {
 			}
 			return false;
 		} finally {
+			if (locked) releaseFile(lock, { pid: this.#pid });
 			if (guard) releaseReclaimGuard(file, guard);
 		}
+	}
+
+	/**
+	 * Whether the record already in `file` is newer than the one about to replace it. Only a
+	 * record a reader would believe counts (see `load`): anything unreadable, of another
+	 * version, or stamped beyond the clock-skew allowance holds nothing back — and neither does
+	 * a record for another origin, credential or configuration, which says nothing about how
+	 * current this one's reading is.
+	 */
+	#outrankedByStored(file: string, record: QuotaCacheRecord): boolean {
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(fs.readFileSync(file, "utf-8"));
+		} catch {
+			return false;
+		}
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return false;
+		const raw = parsed as Record<string, unknown>;
+		if (raw.v !== RECORD_VERSION || raw.providerId !== record.providerId || raw.entry !== record.entry) return false;
+		if (raw.origin !== record.origin || raw.credential !== record.credential || raw.config !== record.config) return false;
+		const now = Date.now();
+		const attemptedAt = raw.attemptedAt;
+		if (typeof attemptedAt !== "number" || !Number.isFinite(attemptedAt) || attemptedAt > now + CLOCK_SKEW_MS) return false;
+		const incomingFetchedAt = record.snapshot?.fetchedAt;
+		return outranks(
+			{ attemptedAt, fetchedAt: readSnapshot(raw.snapshot, now)?.fetchedAt },
+			{
+				attemptedAt: Number.isFinite(record.attemptedAt) ? record.attemptedAt : Number.NEGATIVE_INFINITY,
+				fetchedAt: Number.isFinite(incomingFetchedAt) ? incomingFetchedAt : undefined,
+			},
+		);
 	}
 
 	/**
@@ -430,8 +498,8 @@ export class QuotaCacheStore {
 	}
 
 	/**
-	 * Delete what has outlived its use: temp files over an hour old, claims whose
-	 * owner is gone, cache files untouched for 30 days. Runs from a pass (there are
+	 * Delete what has outlived its use: temp files over an hour old, claims and save locks
+	 * whose owner is gone, cache files untouched for 30 days. Runs from a pass (there are
 	 * no timers) and at most once an hour per process. Touches only this module's
 	 * own file kinds — never a lease.
 	 */
@@ -446,7 +514,8 @@ export class QuotaCacheStore {
 		}
 		for (const name of names) {
 			const isTmp = name.endsWith(".tmp") && name.includes(".quota-");
-			const isClaim = name.endsWith(CLAIM_SUFFIX);
+			// Claims and the per-record save lock are both owner files: gone when their owner is.
+			const isClaim = name.endsWith(CLAIM_SUFFIX) || name.endsWith(`${RECORD_SUFFIX}${SAVE_LOCK_SUFFIX}`);
 			const isRecord = name.endsWith(RECORD_SUFFIX);
 			if (!isTmp && !isClaim && !isRecord) continue;
 			const file = path.join(this.#dir, name);

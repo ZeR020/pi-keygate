@@ -913,7 +913,9 @@ export function renderToken(
 		case "kind":
 			return bucket.kind;
 		case "exhausted":
-			return bucket.exhausted ? "exhausted" : undefined;
+			// Not the flag: the same predicate selection and enforcement use, so a reading
+			// that says 100% used without one still reads as spent here.
+			return isBucketSpent(bucket) ? "exhausted" : undefined;
 		case "unlimited":
 			return bucket.unlimited ? "unlimited" : undefined;
 		default: {
@@ -961,7 +963,7 @@ export function formatQuotaTable(rows: readonly QuotaRow[], now: number): string
 			primary?.resetAt === undefined ? "" : `  resets in ${formatRemaining(primary.resetAt - now)}`;
 		lines.push(
 			`${mark} ${row.name.padEnd(width)} ${headline}${extras ? `  ${extras}` : ""}${reset}` +
-				`${primary?.exhausted ? "  EXHAUSTED" : ""}${primary?.unlimited ? "  unlimited" : ""}` +
+				`${isBucketSpent(primary) ? "  EXHAUSTED" : ""}${primary?.unlimited ? "  unlimited" : ""}` +
 				`  [${row.snapshot.source}]`,
 		);
 	}

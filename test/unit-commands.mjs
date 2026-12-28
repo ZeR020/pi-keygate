@@ -1911,8 +1911,8 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 		failed,
 	);
 	check(
-		"S4: the --all hint stays while a pool key lacks a reading",
-		failed.includes("--all"),
+		"S4: this pool reads headers only, so no pool key without a reading is offered an --all that cannot answer",
+		!failed.includes("--all"),
 		failed,
 	);
 	const onlyLoginMissing = await run(onLogin({ quota: reading(1) }));
@@ -1921,6 +1921,180 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 		/^▶ auth\.json\s+no reading yet$/m.test(onlyLoginMissing) && !onlyLoginMissing.includes("--all"),
 		onlyLoginMissing,
 	);
+}
+
+// ---------------------------------------------------------------------------
+// status: a reading is called spent by the same predicate that selects and benches
+// ---------------------------------------------------------------------------
+
+{
+	const quotaBlock = { from: "headers", quotas: [{ id: "window", usedPct: "p" }] };
+	const reading = (bucket) => ({
+		buckets: [{ id: "window", kind: "window", unit: "percent", source: "headers", ...bucket }],
+		primary: "window",
+		source: "headers",
+		fetchedAt: Date.now(),
+	});
+	const config = makeConfig([{ name: "fireworks", kind: "keys", keys: [{ name: "key-1", value: "sk-one-1111" }] }]);
+	setupScenario(config);
+	const run = async (quota) => {
+		const env = makeCtx();
+		const { controller } = makeController({
+			config,
+			runtimes: new Map([
+				["fireworks", runtimeState("fireworks", "keys", [keyState("key-1", "sk-one-1111", { quota })], { quota: quotaBlock, installed: { name: "key-1", owned: true } })],
+			]),
+		});
+		await handleKeyGateCommand("status fireworks", env.ctx, controller);
+		return env.notifications.map((entry) => entry.message).join("\n");
+	};
+
+	const verdictless = await run(reading({ usedPct: 100 }));
+	check(
+		"status: a reading spent by the shared predicate reads EXHAUSTED without an explicit flag",
+		/quota: 100% used \(window\), headers, EXHAUSTED/.test(verdictless),
+		verdictless,
+	);
+	const declaredNot = await run(reading({ usedPct: 100, exhausted: false }));
+	check("status: an explicit exhausted:false still overrides the derived verdict", !declaredNot.includes("EXHAUSTED"), declaredNot);
+	const declared = await run(reading({ usedPct: 40, exhausted: true }));
+	check("status: an explicit exhausted verdict is still shown", /quota: 40% used .*EXHAUSTED/.test(declared), declared);
+	const fresh = await run(reading({ usedPct: 40 }));
+	check("status: a reading that is not spent says nothing", /quota: 40% used/.test(fresh) && !fresh.includes("EXHAUSTED"), fresh);
+}
+
+// ---------------------------------------------------------------------------
+// The --all hint: `--all` probes endpoints, so it is only offered where an endpoint can answer
+// ---------------------------------------------------------------------------
+
+{
+	const headersBlock = { from: "headers", headers: { "x-used": "1" }, quotas: [{ id: "window", usedPct: "p" }] };
+	const endpointBlock = { from: "endpoint", endpoint: { url: "https://usage.example/v1" }, quotas: [{ id: "window", usedPct: "p" }] };
+	const config = makeConfig([
+		{ name: "hdr", kind: "keys", keys: [{ name: "key-1", value: "sk-hdr-1111" }] },
+		{ name: "end", kind: "keys", keys: [{ name: "key-1", value: "sk-end-2222" }] },
+	]);
+	setupScenario(config);
+	// `reading: false` leaves that pool's key without a reading.
+	const run = async (args, pools) => {
+		const runtimes = new Map(
+			Object.entries(pools).map(([name, { block, reading }]) => [
+				name,
+				runtimeState(
+					name,
+					"keys",
+					[
+						keyState("key-1", `sk-${name}-0000`, {
+							quota: reading
+								? { buckets: [{ id: "window", kind: "window", unit: "percent", usedPct: 42 }], primary: "window", source: "headers", fetchedAt: Date.now() }
+								: undefined,
+						}),
+					],
+					{ quota: block },
+				),
+			]),
+		);
+		const env = makeCtx();
+		const { controller } = makeController({ config, runtimes });
+		await handleKeyGateCommand(args, env.ctx, controller);
+		return env.notifications.map((entry) => entry.message).join("\n");
+	};
+	const counted = (output) => /^ {2}(?:hdr|end) \(keys\)$/gm.test(output);
+
+	const headerOnly = await run("quota", { hdr: { block: headersBlock, reading: false } });
+	check(
+		"--all hint: a header-only pool with no reading is not offered a probe that cannot answer",
+		counted(headerOnly) && /no reading yet/.test(headerOnly) && !headerOnly.includes("--all"),
+		headerOnly,
+	);
+	const endpointOnly = await run("quota", { end: { block: endpointBlock, reading: false } });
+	check(
+		"--all hint: an endpoint pool with no reading is still offered --all",
+		counted(endpointOnly) && /no reading yet/.test(endpointOnly) && /--all fetches fresh ones/.test(endpointOnly),
+		endpointOnly,
+	);
+	const mixedComplete = await run("quota", {
+		hdr: { block: headersBlock, reading: false },
+		end: { block: endpointBlock, reading: true },
+	});
+	check(
+		"--all hint: with only the header pool missing a reading, nothing --all fetches is left",
+		counted(mixedComplete) && /no reading yet/.test(mixedComplete) && !mixedComplete.includes("--all"),
+		mixedComplete,
+	);
+	const mixedMissing = await run("quota", {
+		hdr: { block: headersBlock, reading: false },
+		end: { block: endpointBlock, reading: false },
+	});
+	check("--all hint: with an endpoint pool missing a reading too, --all is offered", /--all fetches fresh ones/.test(mixedMissing), mixedMissing);
+	const scopedToHeader = await run("quota hdr", {
+		hdr: { block: headersBlock, reading: false },
+		end: { block: endpointBlock, reading: false },
+	});
+	check(
+		"--all hint: scoped to the header pool, the endpoint pool that could answer is not counted",
+		counted(scopedToHeader) && !scopedToHeader.includes("--all"),
+		scopedToHeader,
+	);
+	const bothSources = await run("quota", { hdr: { block: { from: ["headers", "endpoint"], endpoint: { url: "https://usage.example/v1" }, headers: { "x-used": "1" }, quotas: [{ id: "window", usedPct: "p" }] }, reading: false } });
+	check("--all hint: a pool with both sources can be probed", /--all fetches fresh ones/.test(bothSources), bothSources);
+	const allRead = await run("quota", {
+		hdr: { block: headersBlock, reading: true },
+		end: { block: endpointBlock, reading: true },
+	});
+	check("--all hint: nothing missing, nothing to suggest", !allRead.includes("--all"), allRead);
+}
+
+// ---------------------------------------------------------------------------
+// Unscoped `quota --all` completes, because it is a valid command
+// ---------------------------------------------------------------------------
+
+{
+	const unscoped = commandCompletions("quota --", []);
+	check(
+		"completions: unscoped quota offers --all",
+		JSON.stringify(unscoped) ===
+			JSON.stringify([{ value: "quota --all", label: "--all", description: "probe every pool's entries for fresh readings" }]),
+		JSON.stringify(unscoped),
+	);
+	const mixed = commandCompletions("quota ", pools)?.map((item) => item.label) ?? null;
+	check(
+		"completions: quota offers its pools and the unscoped --all",
+		JSON.stringify(mixed) === JSON.stringify(["fireworks", "openai-codex", "openai", "--all"]),
+		JSON.stringify(mixed),
+	);
+	const filtered = commandCompletions("quota --a", pools)?.map((item) => item.value) ?? null;
+	check("completions: --all is filtered like any other candidate", JSON.stringify(filtered) === JSON.stringify(["quota --all"]), JSON.stringify(filtered));
+	const scoped = commandCompletions("quota fireworks --", pools)?.map((item) => item.value) ?? null;
+	check("completions: the scoped --all is unchanged", JSON.stringify(scoped) === JSON.stringify(["quota fireworks --all"]), JSON.stringify(scoped));
+	const other = commandCompletions("status --", pools);
+	check("completions: no other subcommand gains an unscoped --all", other === null, JSON.stringify(other));
+}
+
+// ---------------------------------------------------------------------------
+// Release tooling: the typecheck script runs on a plain Node install, and a tag is gated on
+// the whole verification suite — not only on a typecheck
+// ---------------------------------------------------------------------------
+
+{
+	const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+	check(
+		"release: npm run typecheck invokes the local tsc, not a Bun that is not a declared dependency",
+		pkg.scripts.typecheck === "tsc --noEmit -p tsconfig.json",
+		pkg.scripts.typecheck,
+	);
+	const workflow = readFileSync(new URL("../.github/workflows/publish.yml", import.meta.url), "utf8");
+	const verify = workflow.split(/^  publish:/m)[0] ?? "";
+	for (const [label, command] of [
+		["the typecheck script itself", "npm run typecheck"],
+		["the full test suite", "npm test"],
+		["the credential-store probe", "PI_CODING_AGENT_DIR=/tmp/pi-publish-probe npm run test:probe"],
+		["a pack dry-run", "npm pack --dry-run --json"],
+	]) {
+		check(`release: the verify job runs ${label} before anything can publish`, verify.includes(command), verify);
+	}
+	check("release: publishing still waits for the verify job", /^  publish:\n\s+needs: verify$/m.test(workflow), workflow);
+	check("release: the workflow has no workaround for the script it runs", !/\bbun\b|\bnpx\b/i.test(verify), verify);
 }
 
 console.log(`\n${checks - failures}/${checks} checks passed`);

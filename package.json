@@ -88,7 +88,7 @@
     "test:identity": "node test/unit-identity.mjs",
     "test:quota": "node test/unit-quota.mjs",
     "test:probe": "node test/verify-runtime-credentials.mjs",
-    "typecheck": "bun x tsc --noEmit -p tsconfig.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.0.0",
