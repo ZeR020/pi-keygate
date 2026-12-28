@@ -9,7 +9,10 @@
 // getProviderAuthStatus() still says source=runtime, and on dual-auth providers
 // it freezes Pi's OAuth refresh.
 
-import { readStoredCredential } from "@earendil-works/pi-coding-agent";
+import { execSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { sanitizeErrorText } from "./quota.ts";
 import type { OAuthCredential } from "./types.ts";
 
@@ -71,8 +74,9 @@ export async function readCredential(
 		const current = await store.read(providerId);
 		if (current === undefined || current === null) return { kind: "absent" };
 		return isOAuthCredential(current) ? { kind: "oauth", credential: current } : { kind: "non-oauth" };
-	} catch (error) {
-		return { kind: "error", error: sanitizeErrorText(error) };
+	} catch {
+		// Never echo the store's exception: an opaque refresh/access token can appear in it.
+		return { kind: "error", error: "pi's credential could not be read" };
 	}
 }
 
@@ -83,48 +87,192 @@ export type StoredApiKey =
 	| { kind: "other" }
 	| { kind: "error"; error: string };
 
-/**
- * Read pi's stored `/login` API key for a provider.
- *
- * An OAuth login is `other`, never a key: an accounts pool owns that case, and a keys
- * pool must not mistake it for one. The value goes to the caller and nowhere else.
- */
-function classifyStoredApiKey(current: unknown): StoredApiKey {
+/** Raw stored API-key config values resolve like pi's own store (env/template/command-backed). */
+const commandResultCache = new Map<string, string | undefined>();
+function resolveEnvConfigValue(name: string, env?: Record<string, string>): string | undefined {
+	return env?.[name] || process.env[name] || undefined;
+}
+function resolveApiKeyConfig(config: string, env?: Record<string, string>): string | undefined {
+	if (config.startsWith("!")) {
+		if (commandResultCache.has(config)) return commandResultCache.get(config);
+		let result: string | undefined;
+		try {
+			const output = execSync(config.slice(1), {
+				encoding: "utf-8",
+				timeout: 10_000,
+				stdio: ["ignore", "pipe", "ignore"],
+			});
+			const trimmed = output.trim();
+			result = trimmed || undefined;
+		} catch {
+			result = undefined;
+		}
+		commandResultCache.set(config, result);
+		return result;
+	}
+	let out = "";
+	let index = 0;
+	while (index < config.length) {
+		const dollar = config.indexOf("$", index);
+		if (dollar < 0) {
+			out += config.slice(index);
+			break;
+		}
+		out += config.slice(index, dollar);
+		const next = config[dollar + 1];
+		if (next === "$" || next === "!") {
+			out += next;
+			index = dollar + 2;
+			continue;
+		}
+		if (next === "{") {
+			const end = config.indexOf("}", dollar + 2);
+			if (end < 0) {
+				out += "$";
+				index = dollar + 1;
+				continue;
+			}
+			const name = config.slice(dollar + 2, end);
+			if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+				out += config.slice(dollar, end + 1);
+				index = end + 1;
+				continue;
+			}
+			const value = resolveEnvConfigValue(name, env);
+			if (value === undefined) return undefined;
+			out += value;
+			index = end + 1;
+			continue;
+		}
+		const match = config.slice(dollar + 1).match(/^[A-Za-z_][A-Za-z0-9_]*/);
+		if (match) {
+			const value = resolveEnvConfigValue(match[0], env);
+			if (value === undefined) return undefined;
+			out += value;
+			index = dollar + 1 + match[0].length;
+			continue;
+		}
+		out += "$";
+		index = dollar + 1;
+	}
+	return out;
+}
+
+/** A stored `/login` credential, including the OAuth case keys pools must not take over. */
+export type StoredLoginCredential =
+	| { kind: "api-key"; key: string }
+	| { kind: "oauth"; credential: OAuthCredential }
+	| { kind: "absent" }
+	| { kind: "other" }
+	| { kind: "error"; error: string };
+
+function inspectStoredLogin(current: unknown): StoredLoginCredential {
 	if (current === undefined || current === null) return { kind: "absent" };
 	if (typeof current !== "object" || Array.isArray(current)) return { kind: "other" };
-	const candidate = current as { type?: unknown; key?: unknown };
+	const candidate = current as Record<string, unknown>;
+	if (candidate.type === "oauth") {
+		return isOAuthCredential(current) ? { kind: "oauth", credential: current } : { kind: "other" };
+	}
 	if (candidate.type !== "api_key") return { kind: "other" };
 	if (typeof candidate.key !== "string" || candidate.key === "") return { kind: "absent" };
 	return { kind: "api-key", key: candidate.key };
 }
 
-/**
- * Read pi's stored `/login` API key for a provider through pi's credential store.
- *
- * An OAuth login is `other`, never a key: an accounts pool owns that case, and a keys
- * pool must not mistake it for one. The value goes to the caller and nowhere else.
- */
-export async function readStoredApiKey(store: CredentialStoreApi, providerId: string): Promise<StoredApiKey> {
+function inspectRawStoredLogin(current: unknown): StoredLoginCredential {
+	if (current === undefined || current === null) return { kind: "absent" };
+	if (typeof current !== "object" || Array.isArray(current)) return { kind: "other" };
+	const candidate = current as Record<string, unknown>;
+	if (candidate.type === "oauth") {
+		return isOAuthCredential(current) ? { kind: "oauth", credential: current } : { kind: "other" };
+	}
+	if (candidate.type !== "api_key") return { kind: "other" };
+	if (typeof candidate.key !== "string" || candidate.key === "") return { kind: "absent" };
+	const rawEnv = candidate.env;
+	let env: Record<string, string> | undefined;
+	if (rawEnv && typeof rawEnv === "object" && !Array.isArray(rawEnv)) {
+		const entries = Object.entries(rawEnv).filter((entry): entry is [string, string] => typeof entry[1] === "string");
+		if (entries.length > 0) env = Object.fromEntries(entries);
+	}
+	const resolved = resolveApiKeyConfig(candidate.key, env);
+	if (typeof resolved !== "string" || resolved === "") return { kind: "absent" };
+	return { kind: "api-key", key: resolved };
+}
+
+function toStoredApiKey(value: StoredLoginCredential): StoredApiKey {
+	if (value.kind === "oauth") return { kind: "other" };
+	return value;
+}
+
+function toStoredCredential(value: StoredLoginCredential): StoredCredential {
+	if (value.kind === "oauth") return { kind: "oauth", credential: value.credential };
+	if (value.kind === "api-key") return { kind: "non-oauth" };
+	if (value.kind === "absent") return { kind: "absent" };
+	if (value.kind === "error") return { kind: "error", error: value.error };
+	return { kind: "non-oauth" };
+}
+
+/** Read one login credential from pi's live store, distinguishing OAuth from API keys. */
+export async function inspectStoredCredential(
+	store: CredentialStoreApi,
+	providerId: string,
+): Promise<StoredLoginCredential> {
 	try {
-		return classifyStoredApiKey(await store.read(providerId));
-	} catch (error) {
+		return inspectStoredLogin(await store.read(providerId));
+	} catch {
 		// A fixed description: a store error can quote the credential it choked on.
 		return { kind: "error", error: "pi's credential could not be read" };
 	}
 }
 
-/**
- * The same answer straight from pi's auth.json, for when `read()` cannot show it.
- *
- * `ModelRegistry.runtime.credentials.read()` answers with the RUNTIME OVERRIDE while one
- * is installed (pi's RuntimeCredentials.read returns the override), so with a pool key in
- * effect that call shows keygate's own key instead of pi's stored `/login` key. pi's own
- * one-off reader sees the stored file, which is all that is needed here; it writes nothing.
- */
+/** A one-read view of auth.json, shared by every overlaid provider in one reconciliation. */
+export interface StoredCredentialFileSnapshot {
+	inspect(providerId: string): StoredLoginCredential;
+	kind(providerId: string): StoredLoginCredential["kind"];
+	apiKey(providerId: string): StoredApiKey;
+	credential(providerId: string): StoredCredential;
+}
+
+export function readStoredCredentialSnapshot(authPath?: string): StoredCredentialFileSnapshot {
+	let data: Record<string, unknown> | undefined;
+	try {
+		const text = readFileSync(authPath ?? join(getAgentDir(), "auth.json"), "utf-8").replace(/^\uFEFF/, "");
+		const parsed = JSON.parse(text) as unknown;
+		if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+			data = parsed as Record<string, unknown>;
+		}
+	} catch {
+		data = undefined;
+	}
+	const rawFor = (providerId: string): unknown =>
+		data && Object.hasOwn(data, providerId) ? data[providerId] : undefined;
+	const inspect = (providerId: string): StoredLoginCredential => inspectRawStoredLogin(rawFor(providerId));
+	const kind = (providerId: string): StoredLoginCredential["kind"] => {
+		const raw = rawFor(providerId);
+		if (raw === undefined || raw === null) return "absent";
+		if (typeof raw !== "object" || Array.isArray(raw)) return "other";
+		const candidate = raw as Record<string, unknown>;
+		if (candidate.type === "oauth") return isOAuthCredential(raw) ? "oauth" : "other";
+		if (candidate.type !== "api_key") return "other";
+		return typeof candidate.key === "string" && candidate.key !== "" ? "api-key" : "absent";
+	};
+	return {
+		inspect,
+		kind,
+		apiKey: (providerId) => toStoredApiKey(inspect(providerId)),
+		credential: (providerId) => toStoredCredential(inspect(providerId)),
+	};
+}
+
+/** Read pi's stored `/login` API key through pi's credential store. */
+export async function readStoredApiKey(store: CredentialStoreApi, providerId: string): Promise<StoredApiKey> {
+	return toStoredApiKey(await inspectStoredCredential(store, providerId));
+}
+
+/** Read pi's stored `/login` API key straight from auth.json (for when `read()` returns an overlay). */
 export function readStoredApiKeyFromFile(providerId: string, authPath?: string): StoredApiKey {
 	try {
-		return classifyStoredApiKey(authPath === undefined ? readStoredCredential(providerId) : readStoredCredential(providerId, authPath));
-	} catch (error) {
+		return readStoredCredentialSnapshot(authPath).apiKey(providerId);
+	} catch {
 		return { kind: "error", error: "pi's credential could not be read" };
 	}
 }
@@ -175,7 +323,7 @@ export async function captureCredential(
 /** True when a stored OAuth login exists (read-only, via Pi's own reader). */
 export function hasStoredOAuthLogin(providerId: string): boolean {
 	try {
-		return readStoredCredential(providerId)?.type === "oauth";
+		return readStoredCredentialSnapshot().kind(providerId) === "oauth";
 	} catch {
 		return false;
 	}

@@ -264,6 +264,18 @@ table("isOAuthCredential", [
 		failed.kind === "error" && typeof failed.error === "string" && !/LEAK_CODE|\?/.test(failed.error),
 		JSON.stringify(failed),
 	);
+	const opaqueStore = {
+		read: async () => {
+			throw new Error("could not read opaque-refresh-token-7f3a");
+		},
+		modify: async () => undefined,
+	};
+	const opaqueFailure = await readCredential(opaqueStore, "openai");
+	check(
+		"readCredential: a read error never echoes an arbitrary opaque refresh token",
+		opaqueFailure.kind === "error" && !JSON.stringify(opaqueFailure).includes("opaque-refresh-token-7f3a"),
+		JSON.stringify(opaqueFailure),
+	);
 	check("captureCredential still answers undefined for anything that is not an OAuth login", (await captureCredential(store, "openai")) === undefined);
 }
 
@@ -342,6 +354,30 @@ table("isOAuthCredential", [
 				deepEqual(missing, { kind: "absent" }),
 			JSON.stringify({ oauthFromFile, broken, missing }),
 		);
+		writeFileSync(
+			authPath,
+			JSON.stringify({ openai: { type: "api_key", key: "$KG_UNIT_LOGIN_ENV", env: { KG_UNIT_LOGIN_ENV: "opaque-env-login-7f3a" } } }),
+			"utf8",
+		);
+		const envFromFile = canReadFile ? oauthMod.readStoredApiKeyFromFile("openai", authPath) : undefined;
+		check(
+			"readStoredApiKeyFromFile: $ENV-backed key resolves to the same value the live store sees",
+			deepEqual(envFromFile, { kind: "api-key", key: "opaque-env-login-7f3a" }),
+			JSON.stringify(envFromFile),
+		);
+		if (process.platform !== "win32") {
+			writeFileSync(
+				authPath,
+				JSON.stringify({ openai: { type: "api_key", key: "!printf opaque-command-login-7f3a" } }),
+				"utf8",
+			);
+			const commandFromFile = canReadFile ? oauthMod.readStoredApiKeyFromFile("openai", authPath) : undefined;
+			check(
+				"readStoredApiKeyFromFile: command-backed key resolves like pi's store",
+				deepEqual(commandFromFile, { kind: "api-key", key: "opaque-command-login-7f3a" }),
+				JSON.stringify(commandFromFile),
+			);
+		}
 	} finally {
 		rmSync(diskDir, { recursive: true, force: true });
 	}
@@ -702,7 +738,7 @@ try {
 	notifyOverloaded(fakeUi, "openai", 30_000, "all");
 	check(
 		"notifyOverloaded notifies at all with keygate prefix",
-		notified.length === 2 && /^🔑 keygate: openai overloaded — retrying in 30s \(no key change\)$/.test(notified[1][0]),
+		notified.length === 2 && /^🔑 keygate: openai overloaded — cooldown 30s \(no key change\)$/.test(notified[1][0]),
 		JSON.stringify(notified),
 	);
 

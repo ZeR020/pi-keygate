@@ -62,7 +62,7 @@ export function notifyOverloaded(
 ): void {
 	if (!isRoutineNotifiable(level)) return;
 	const seconds = Math.max(1, Math.ceil(cooldownMs / 1000));
-	const text = `🔑 keygate: ${provider} overloaded — retrying in ${seconds}s (no key change)`;
+	const text = `🔑 keygate: ${provider} overloaded — cooldown ${seconds}s (no key change)`;
 	try {
 		ui.notify(text, "warning");
 	} catch {

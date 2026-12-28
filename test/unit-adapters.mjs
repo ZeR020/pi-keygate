@@ -708,5 +708,30 @@ is(
 	});
 }
 
+// --- M6: informational "No credits have been consumed" wording never benches a key
+{
+	for (const message of [
+		"429 Rate limited. No credits have been consumed.",
+		"429 Rate limited. No credits were consumed.",
+		"429 Rate limited. No charges have been incurred.",
+	]) {
+		is(
+			`generic: informational wording is ignored with rateLimit off: ${message}`,
+			classify("gemini", "keys", message, ALL_OFF),
+			{ action: "ignore", status: 429, persistentExhaust: false },
+		);
+		is(
+			`generic: informational wording stays rate-limited with rateLimit on: ${message}`,
+			classify("gemini", "keys", message),
+			{ action: "rate-limited", status: 429, persistentExhaust: false },
+		);
+	}
+	is("generic: no credits remaining still exhausts keys", classify("gemini", "keys", "402 no credits remaining"), {
+		action: "quota",
+		status: 402,
+		persistentExhaust: true,
+	});
+}
+
 console.log(`\n${checks - failures}/${checks} adapter checks pass`);
 if (failures > 0) process.exit(1);
