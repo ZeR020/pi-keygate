@@ -44,21 +44,13 @@ export interface Identity {
 const DECODED_FIELDS = ["access", "id_token"];
 
 /**
- * Identity keys searched inside a decoded payload, most specific first.
- *
- * A human-facing name comes first because it is what the user would recognise,
- * then the stable subject, then provider-specific account fields.
+ * Stable account identifiers searched first inside a decoded payload. A human-facing
+ * name (email/preferred_username/upn) is weak: two accounts can share it, so it must
+ * never outrank or override a conflicting subject/account identifier.
  */
-const CLAIM_KEYS = [
-	"email",
-	"preferred_username",
-	"upn",
-	"sub",
-	"accountId",
-	"userID",
-	"machineID",
-	"projectId",
-];
+const STRONG_CLAIM_KEYS = ["sub", "accountId", "userID", "machineID", "projectId"];
+const WEAK_CLAIM_KEYS = ["email", "preferred_username", "upn"];
+const CLAIM_KEYS = [...STRONG_CLAIM_KEYS, ...WEAK_CLAIM_KEYS];
 
 /** Credential fields that name an account directly, with no decoding. */
 const BLOB_PATHS = ["accountId", "projectId", "userID", "machineID"];
@@ -187,23 +179,122 @@ function identityVia(credential: OAuthCredential, via: string): string | undefin
 // Automatic detection
 // -----------------------------------------------------------------------------
 
-/** Best identity obtainable with no configuration: decoded claims, then blob fields. */
-export function detectIdentity(credential: OAuthCredential): Identity | undefined {
+interface IdentityFacet extends Identity {
+	/** Logical field name shared between decoded claims and blob fields. */
+	field: string;
+	/** Stable identifier (sub/accountId/...) rather than a human-facing name. */
+	strong: boolean;
+}
+
+/** Every identity a credential carries, stable identifiers first, then human-facing names. */
+function identityFacets(credential: OAuthCredential): IdentityFacet[] {
+	const facets: IdentityFacet[] = [];
+	const payloads: Array<{ field: string; payload: unknown }> = [];
 	for (const field of DECODED_FIELDS) {
 		const raw = credential[field];
 		if (typeof raw !== "string" || !raw) continue;
 		const payload = decodeValue(raw);
-		if (typeof payload !== "object" || payload === null) continue;
-		for (const key of CLAIM_KEYS) {
+		if (typeof payload === "object" && payload !== null && !Array.isArray(payload)) {
+			payloads.push({ field, payload });
+		}
+	}
+	const seen = new Set<string>();
+	const add = (facet: IdentityFacet): void => {
+		const key = `${facet.field}::${facet.value}`;
+		if (seen.has(key)) return;
+		seen.add(key);
+		facets.push(facet);
+	};
+	for (const key of STRONG_CLAIM_KEYS) {
+		for (const { field, payload } of payloads) {
 			const value = normalize(readPath(payload, key));
-			if (value) return { value, source: "token-claim", via: `${field}:${key}` };
+			if (value) add({ value, source: "token-claim", via: `${field}:${key}`, field: key, strong: true });
 		}
 	}
 	for (const path of BLOB_PATHS) {
 		const value = normalize(readPath(credential, path));
-		if (value) return { value, source: "credential-field", via: path };
+		if (value) add({ value, source: "credential-field", via: path, field: path, strong: true });
 	}
-	return undefined;
+	for (const key of WEAK_CLAIM_KEYS) {
+		for (const { field, payload } of payloads) {
+			const value = normalize(readPath(payload, key));
+			if (value) add({ value, source: "token-claim", via: `${field}:${key}`, field: key, strong: false });
+		}
+	}
+	return facets;
+}
+
+/** Best identity obtainable with no configuration: stable identifiers, then human-facing names. */
+export function detectIdentity(credential: OAuthCredential): Identity | undefined {
+	const first = identityFacets(credential)[0];
+	return first ? { value: first.value, source: first.source, via: first.via } : undefined;
+}
+
+type IdentityComparison =
+	| { kind: "match"; via: string; source: IdentitySource; strong: boolean }
+	| { kind: "conflict"; existingVia: string; incomingVia: string }
+	| { kind: "unknown" };
+
+function compareFacetGroup(
+	existingFacets: IdentityFacet[],
+	incomingFacets: IdentityFacet[],
+	strong: boolean,
+): IdentityComparison {
+	const incomingGroup = incomingFacets.filter((facet) => facet.strong === strong);
+	const existingGroup = existingFacets.filter((facet) => facet.strong === strong);
+	if (incomingGroup.length === 0 || existingGroup.length === 0) return { kind: "unknown" };
+	let match: { incoming: IdentityFacet; existing: IdentityFacet } | undefined;
+	let conflict: { incoming: IdentityFacet; existing: IdentityFacet } | undefined;
+	for (const incoming of incomingGroup) {
+		const sameField = existingGroup.filter((facet) => facet.field === incoming.field);
+		for (const existing of sameField) {
+			if (existing.value === incoming.value) {
+				if (!match) match = { incoming, existing };
+			} else if (!conflict) {
+				conflict = { incoming, existing };
+			}
+		}
+	}
+	if (conflict) {
+		return { kind: "conflict", existingVia: conflict.existing.via, incomingVia: conflict.incoming.via };
+	}
+	if (match) return { kind: "match", via: match.incoming.via, source: match.incoming.source, strong };
+	// Different providers spell a field differently; equality across strong fields still proves it.
+	for (const incoming of incomingGroup) {
+		for (const existing of existingGroup) {
+			if (existing.value === incoming.value) {
+				return { kind: "match", via: incoming.via, source: incoming.source, strong };
+			}
+		}
+	}
+	// Both credentials carry comparable-grade identities and none agrees: refuse to merge.
+	return { kind: "conflict", existingVia: existingGroup[0]?.via ?? "identity", incomingVia: incomingGroup[0]?.via ?? "identity" };
+}
+
+/**
+ * Compare two credentials by every identity they carry. A shared email cannot override a
+ * conflicting sub/accountId; a single matching strong field proves the same account only
+ * when no other shared strong field disagrees.
+ */
+function compareCredentialIdentities(
+	existing: OAuthCredential,
+	incoming: OAuthCredential,
+): IdentityComparison {
+	const existingFacets = identityFacets(existing);
+	const incomingFacets = identityFacets(incoming);
+	if (existingFacets.length === 0 || incomingFacets.length === 0) return { kind: "unknown" };
+	const existingStrong = existingFacets.find((facet) => facet.strong);
+	const incomingStrong = incomingFacets.find((facet) => facet.strong);
+	if (existingStrong && incomingStrong) return compareFacetGroup(existingFacets, incomingFacets, true);
+	if (existingStrong || incomingStrong) {
+		const existingRef = existingStrong ?? existingFacets[0]!;
+		const incomingRef = incomingStrong ?? incomingFacets[0]!;
+		if (existingRef.value === incomingRef.value) {
+			return { kind: "match", via: incomingRef.via, source: incomingRef.source, strong: true };
+		}
+		return { kind: "conflict", existingVia: existingRef.via, incomingVia: incomingRef.via };
+	}
+	return compareFacetGroup(existingFacets, incomingFacets, false);
 }
 
 /** A short human-readable label for a credential, for state and messages. */
@@ -277,19 +368,8 @@ export function accountNameLabel(
 // Attribution
 // -----------------------------------------------------------------------------
 
-/** Candidate identities for a credential, strongest first. */
-function candidates(credential: OAuthCredential, identityPath?: string): Identity[] {
-	const list: Identity[] = [];
-	if (identityPath) {
-		const fromUser = resolveUserPath(credential, identityPath);
-		if (fromUser) list.push({ ...fromUser, source: "user-path" });
-	}
-	const auto = detectIdentity(credential);
-	if (auto) list.push(auto);
-	// Last: exact equality, which needs no interpretation at all.
-	const refresh = normalize(credential.refresh);
-	if (refresh) list.push({ value: refresh, source: "refresh-token", via: "refresh" });
-	return list;
+function valueForVia(credential: OAuthCredential, via: string): string {
+	return resolveUserPath(credential, via)?.value ?? identityFacets(credential).find((facet) => facet.via === via)?.value ?? "";
 }
 
 export type Attribution =
@@ -323,37 +403,102 @@ export function attributeCredential(args: {
 	identityPath?: string | undefined;
 }): Attribution {
 	const { credential, states, activeName, expectedName, installedByUs, identityPath } = args;
-
 	let ambiguous: Attribution | undefined;
 
-	for (const candidate of candidates(credential, identityPath)) {
+	if (identityPath) {
+		const fromUser = resolveUserPath(credential, identityPath);
+		if (fromUser) {
+			const matching: number[] = [];
+			states.forEach((state, index) => {
+				if (!state.credential) return;
+				if (resolveUserPath(state.credential, identityPath)?.value === fromUser.value) matching.push(index);
+			});
+			if (matching.length === 1) {
+				const index = matching[0] as number;
+				return {
+					kind: "match",
+					index,
+					name: states[index]?.name,
+					via: fromUser.via,
+					source: "user-path",
+					exact: false,
+				};
+			}
+			if (matching.length > 1 && !ambiguous) {
+				ambiguous = {
+					kind: "ambiguous",
+					indexes: matching,
+					names: matching.map((i) => states[i]?.name ?? "?"),
+					value: fromUser.value,
+					via: fromUser.via,
+				};
+			}
+		}
+	}
+
+	const strongMatches: Array<{ index: number; via: string; source: IdentitySource }> = [];
+	const weakMatches: Array<{ index: number; via: string; source: IdentitySource }> = [];
+	let conflicted = false;
+	states.forEach((state, index) => {
+		if (!state.credential) return;
+		const comparison = compareCredentialIdentities(state.credential, credential);
+		if (comparison.kind === "conflict") {
+			conflicted = true;
+			return;
+		}
+		if (comparison.kind !== "match") return;
+		const target = comparison.strong ? strongMatches : weakMatches;
+		target.push({ index, via: comparison.via, source: comparison.source });
+	});
+
+	const matches = strongMatches.length > 0 ? strongMatches : weakMatches;
+	if (matches.length === 1) {
+		const match = matches[0]!;
+		return {
+			kind: "match",
+			index: match.index,
+			name: states[match.index]?.name,
+			via: match.via,
+			source: match.source,
+			exact: false,
+		};
+	}
+	if (matches.length > 1 && !ambiguous) {
+		const first = matches[0]!;
+		ambiguous = {
+			kind: "ambiguous",
+			indexes: matches.map((match) => match.index),
+			names: matches.map((match) => states[match.index]?.name ?? "?"),
+			value: valueForVia(credential, first.via),
+			via: first.via,
+		};
+	}
+
+	// Last: exact equality of the refresh token, which needs no interpretation at all.
+	const refresh = normalize(credential.refresh);
+	if (refresh) {
 		const matching: number[] = [];
 		states.forEach((state, index) => {
-			if (!state.credential) return;
-			if (identityVia(state.credential, candidate.via) === candidate.value) matching.push(index);
+			if (state.credential && normalize(state.credential.refresh) === refresh) matching.push(index);
 		});
-
 		if (matching.length === 1) {
 			const index = matching[0] as number;
 			return {
 				kind: "match",
 				index,
 				name: states[index]?.name,
-				via: candidate.via,
-				source: candidate.source,
-				exact: candidate.source === "refresh-token",
+				via: "refresh",
+				source: "refresh-token",
+				exact: true,
 			};
 		}
 		if (matching.length > 1 && !ambiguous) {
-			// More than one slot shares this value — two logins to the same account,
-			// or a coarse field such as a shared projectId. Remember it and keep
-			// going: a later candidate (usually the refresh token) may separate them.
 			ambiguous = {
 				kind: "ambiguous",
 				indexes: matching,
 				names: matching.map((i) => states[i]?.name ?? "?"),
-				value: candidate.value,
-				via: candidate.via,
+				value: refresh,
+				via: "refresh",
 			};
 		}
 	}
@@ -368,7 +513,7 @@ export function attributeCredential(args: {
 	//     the live credential describe the same thing.
 	// Without the second condition, a credential the user installed by hand would
 	// be stamped onto whatever slot happened to be marked active.
-	if (activeName !== undefined && expectedName !== undefined && activeName === expectedName && installedByUs) {
+	if (!conflicted && activeName !== undefined && expectedName !== undefined && activeName === expectedName && installedByUs) {
 		const index = states.findIndex((s) => s.name === activeName);
 		if (index >= 0) return { kind: "active-fallback", index, name: activeName };
 	}
@@ -398,25 +543,29 @@ export function checkTripwire(args: {
 	// An empty slot cannot be clobbered.
 	if (!target.credential) return { ok: true };
 
-	const pick = (from: OAuthCredential): Identity | undefined => {
-		if (identityPath) {
+	if (identityPath) {
+		const pick = (from: OAuthCredential): Identity | undefined => {
 			const byPath = resolveUserPath(from, identityPath);
 			if (byPath) return byPath;
-		}
-		return detectIdentity(from);
-	};
+			return detectIdentity(from);
+		};
+		const incoming = pick(credential);
+		const existing = pick(target.credential);
+		// Unprovable is not the same as safe to assume. When either side carries no
+		// stable identity there is nothing to compare, so the write proceeds — the
+		// alternative would block every provider whose credentials are opaque.
+		if (!incoming || !existing) return { ok: true };
+		if (incoming.value === existing.value) return { ok: true };
+		return {
+			ok: false,
+			reason: `slot "${target.name}" holds a different account identity (via ${existing.via}); the live credential identifies another account (via ${incoming.via})`,
+		};
+	}
 
-	const incoming = pick(credential);
-	const existing = pick(target.credential);
-
-	// Unprovable is not the same as safe to assume. When either side carries no
-	// stable identity there is nothing to compare, so the write proceeds — the
-	// alternative would block every provider whose credentials are opaque.
-	if (!incoming || !existing) return { ok: true };
-	if (incoming.value === existing.value) return { ok: true };
-
+	const comparison = compareCredentialIdentities(target.credential, credential);
+	if (comparison.kind === "match" || comparison.kind === "unknown") return { ok: true };
 	return {
 		ok: false,
-		reason: `slot "${target.name}" holds a different account identity (via ${existing.via}); the live credential identifies another account (via ${incoming.via})`,
+		reason: `slot "${target.name}" holds a different account identity (via ${comparison.existingVia}); the live credential identifies another account (via ${comparison.incomingVia})`,
 	};
 }

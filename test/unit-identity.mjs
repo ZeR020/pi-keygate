@@ -138,14 +138,21 @@ check("a structured value cannot be an identity directly", resolveUserPath(cred(
 // 4. detectIdentity — best effort when nothing is configured
 // ---------------------------------------------------------------------------
 
-check("an email claim is detected", detectIdentity(jwtCred)?.value === "user@example.com");
+check(
+	"a stable subject outranks an email claim",
+	detectIdentity(jwtCred)?.value === "user_acct1" && detectIdentity(jwtCred)?.via === "access:sub",
+);
+check(
+	"an email-only claim is still detected",
+	detectIdentity(cred({ access: jwt({ email: "only@example.com" }) }))?.value === "only@example.com",
+);
 check("preferred_username is used when email is absent", detectIdentity(cred({ access: jwt({ preferred_username: "pref@x.y" }) }))?.value === "pref@x.y");
 check("sub is used when no name is present", detectIdentity(cred({ access: jwt({ sub: "subject-1" }) }))?.value === "subject-1");
 check("an opaque token falls back to accountId", detectIdentity(cred({ access: "opaque", accountId: "acct-9" }))?.value === "acct-9");
 check("projectId is used when accountId is absent", detectIdentity(cred({ access: "opaque", projectId: "proj-9" }))?.value === "proj-9");
 check("nothing detectable yields undefined", detectIdentity(cred({ access: "opaque" })) === undefined);
 check("identityLabel is undefined for a missing credential", identityLabel(undefined) === undefined);
-check("identityLabel names a credential", identityLabel(jwtCred) === "user@example.com");
+check("identityLabel names a credential by its stable identity", identityLabel(jwtCred) === "user_acct1");
 
 // ---------------------------------------------------------------------------
 // The regression: attribution must follow the credential, not the caller
@@ -176,7 +183,7 @@ check(
 	"attribution does NOT pick the active slot acct-student — this is the bug",
 	!(attributed.kind === "match" && attributed.name === "acct-student"),
 );
-check("the match is explained by the email claim", attributed.kind === "match" && attributed.via === "access:email");
+check("the match is explained by the stable subject claim", attributed.kind === "match" && attributed.via === "access:sub");
 check("the match is not merely an exact refresh-token hit", attributed.kind === "match" && attributed.exact === false);
 
 // The same routing must hold when the caller passes no expectation at all,
@@ -210,7 +217,7 @@ check("a cross-account write is refused", trip.ok === false, trip.ok ? "allowed"
 check(
 	"#1 the refusal names the target slot and field paths, not raw identity values",
 	/^slot "acct-student" /.test(trip.reason ?? "") &&
-		/via access:email/.test(trip.reason ?? "") &&
+		/via access:sub/.test(trip.reason ?? "") &&
 		!/user@example\.com|student@example\.edu/.test(trip.reason ?? ""),
 	trip.reason,
 );
@@ -401,7 +408,7 @@ const wouldHaveBeen = { ...poolConfig.providers[0].accounts[4], credential: live
 const wouldHaveIdentity = detectIdentity(wouldHaveBeen.credential)?.value;
 check(
 	"replay: stamping it onto acct-student would have made the slot claim acct-user1's login",
-	wouldHaveIdentity === "user@example.com" && wouldHaveBeen.name === "acct-student",
+	wouldHaveIdentity === "user_acct1" && wouldHaveBeen.name === "acct-student",
 );
 
 // ---------------------------------------------------------------------------
@@ -565,5 +572,51 @@ check(
 	exactRefreshWins.kind === "match" && exactRefreshWins.name === "B",
 	JSON.stringify(exactRefreshWins),
 );
+
+// H5: a shared email must never merge two accounts with different sub/accountId.
+{
+	const sameEmailA = cred({
+		access: jwt({ email: "shared@example.com", sub: "sub-alpha" }),
+		refresh: "R-H5-A",
+		accountId: "acct-H5-A",
+	});
+	const sameEmailB = cred({
+		access: jwt({ email: "shared@example.com", sub: "sub-beta" }),
+		refresh: "R-H5-B",
+		accountId: "acct-H5-B",
+	});
+	const trip = checkTripwire({ target: slot("A", sameEmailA), credential: sameEmailB });
+	check(
+		"H5: identical email with different sub/accountId is refused by the tripwire",
+		trip.ok === false && /via access:sub/.test(trip.reason ?? ""),
+		trip.ok ? "allowed" : trip.reason,
+	);
+	const attributed = attributeCredential({
+		credential: sameEmailB,
+		states: [slot("A", sameEmailA)],
+		activeName: "A",
+		expectedName: "A",
+		installedByUs: true,
+	});
+	check("H5: identical email with different sub/accountId does not match in attribution", attributed.kind === "none", JSON.stringify(attributed));
+	const sameStableNewEmail = cred({
+		access: jwt({ email: "renamed@example.com", sub: "sub-alpha" }),
+		refresh: "R-H5-C",
+		accountId: "acct-H5-A",
+	});
+	check(
+		"H5: matching sub+accountId still matches when the email changed",
+		checkTripwire({ target: slot("A", sameEmailA), credential: sameStableNewEmail }).ok === true,
+	);
+	const sameSubDifferentAccount = cred({
+		access: jwt({ email: "shared@example.com", sub: "sub-alpha" }),
+		refresh: "R-H5-D",
+		accountId: "acct-H5-D",
+	});
+	check(
+		"H5: matching sub with a different accountId is still refused",
+		checkTripwire({ target: slot("A", sameEmailA), credential: sameSubDifferentAccount }).ok === false,
+	);
+}
 console.log(`\n${checks - failures}/${checks} identity checks pass`);
 if (failures > 0) process.exit(1);
