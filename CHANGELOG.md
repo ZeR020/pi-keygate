@@ -5,6 +5,60 @@ Notable changes to **pi-keygate**.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] — 2026-12-28
+
+### Added
+
+- **Five new built-in provider adapters (10 total):** `deepseek`, `anthropic`, `openrouter`,
+  `google` (registered as `google`), and `xai`. Covers DeepSeek balance/auth/overload responses,
+  Anthropic spend-cap codes and status-less SSE auth errors, OpenRouter transient `402` holds and
+  non-rotatable `403`s (plus short-circuiting `429` before upstream metadata matching), Google JSON
+  error envelopes and `RetryInfo` cooldowns, and xAI `400` invalid-key and team credit errors.
+- **Expanded status parsing & overload matching:** added `405`, `410`, `415`, `424`, `520`, and
+  `524` status recognition, underscore-safe overload matching (`overloaded_error`,
+  `server_overloaded`, `server_is_overloaded`), River `503` provider-wide overload and status-less
+  fallbacks, Neuralwatt `503` `fleet_capacity` / `model_overloaded`, and OpenAI / `openai-codex`
+  billing/spend-limit `429` codes and policy/region `403` ignores.
+
+### Fixed
+
+- **Safer error classification & exhaustion:** transient `429` OAuth refresh failures are ignored;
+  provider adapters run before generic overload and refresh regexes (preserving `529`
+  short-circuiting); short Google `429`s with `quota_exceeded` use retry delay instead of a
+  midnight-Pacific cooldown; xAI zero-RPM `429`s and non-billing statuses no longer permanently
+  exhaust keys; Fireworks low-balance `402` throttles survive advisory wording and negated billing
+  text; generic fallback gates `unauthorized` wording by status and ignores OpenRouter-style
+  request-size `402`s; Codex/OpenRouter reset cooldowns are capped at 7 days.
+- **Rotation, attribution & active-key clarity:** replaced `auth.json` keys persist exhaustion
+  correctly by fingerprint; sequential same-credential SDK retries and missing
+  `after_provider_response` events no longer poison request attribution; quota footer updates
+  immediately on swaps, pins, and clears; toggling global `useStoredLoginFirst` takes effect
+  immediately; `quota-first` re-probes stale spent balances; equal-expiry differing refresh tokens
+  are no longer treated as mutually newer; `/keygate status` reports `installed: no` for stale
+  `auth.json` pointers; `/keygate quota` keeps pool-level errors on the header row only.
+- **TUI visibility & secret safety:** Pools keeps masked active keys visible at 80–88 columns and
+  wraps overflow lines; Provider Detail and Pools wrap full keys when `showFullKeys` is enabled;
+  bulk paste previews mask token-like labels; `!command` `auth.json` lookups use a 5 s TTL and
+  never cache failures; token redaction adds `fw_`, `xai-`, `AIza`, and `gsk_` prefixes; redirect
+  responses cancel unused 3xx bodies; cross-process lock wait raised to 250 ms.
+
+### Performance
+
+- **Faster startup & lower idle memory:** lazy-loads `src/commands.ts` and `src/tui.ts` on
+  `/keygate` invocation and lazily initializes `Intl.DateTimeFormat` for Pacific midnight resets.
+- **Lower per-turn overhead:** prunes dead `.reclaim.*` guard files older than 60 s, skips
+  duplicate `syncExhaustion()` and fresh-cache loads on hot paths, caches key fingerprints per
+  entry and `quotaConfigKey` per pool, hoists `leasedIndices()` out of retry loops, skips
+  `loadState()` with zero pools, skips no-op `saveActive()` locks, deduplicates status footer
+  updates, and caches `parseDuration` regexes / `splitPath` lookups.
+
+### Docs
+
+- Updated adapter documentation and caveats (including prompt-cache impact of rotating strategies,
+  Google per-project quotas, xAI team scopes, Anthropic subscription headers, and OpenRouter
+  mid-stream limits), clarified `showFullKeys` in contributor docs, and aligned lockfile metadata
+  with `package.json`.
+
 ## [0.2.1] — 2026-12-28
 
 ### Fixed
