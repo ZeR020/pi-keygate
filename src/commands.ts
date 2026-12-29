@@ -181,9 +181,6 @@ export const COMMAND_HELP = [
 	{ usage: "help", description: "show this command list" },
 ] as const;
 
-export const COMMAND_DESCRIPTION =
-	"manage credential pools — /keygate status, account, add, import, enable, remove, " +
-	"strategy, triggers, quota, notifications, reset, reload";
 
 /** Full command help shown by bare `/keygate` when headless or `/keygate help`. */
 export function commandHelpText(): string {

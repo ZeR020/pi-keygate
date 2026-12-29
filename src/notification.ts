@@ -76,10 +76,13 @@ export function notifyExhausted(
 	provider: string,
 	failedKeys: ReadonlyArray<string>,
 	kind: "keys" | "oauth" = "keys",
+	temporary = false,
 ): void {
 	const list = failedKeys.length > 0 ? failedKeys.join(", ") : "(none)";
 	const noun = kind === "oauth" ? "accounts" : "keys";
-	const text = `🔑 keygate: ${provider} — all ${noun} exhausted (${list}). Surfacing original error.`;
+	const text = temporary
+		? `🔑 keygate: ${provider} — all ${noun} cooled down or unavailable (${list}). Surfacing original error.`
+		: `🔑 keygate: ${provider} — all ${noun} exhausted (${list}). Surfacing original error.`;
 	try {
 		ui.notify(text, "error");
 	} catch {

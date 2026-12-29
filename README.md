@@ -18,11 +18,15 @@ Manage multiple API keys and OAuth accounts per provider in [pi](https://pi.dev)
 ## Install
 
 ```bash
-pi install git:github.com/ZeR020/pi-keygate
+pi install npm:pi-keygate
 ```
 
 <details>
-<summary>Install from a local checkout</summary>
+<summary>Install from git or a local checkout</summary>
+
+```bash
+pi install git:github.com/ZeR020/pi-keygate
+```
 
 ```bash
 pi install /path/to/pi-keygate
@@ -40,7 +44,7 @@ pi install /path/to/pi-keygate
 - **Provider adapters** — includes specific error handling for `river`, `neuralwatt`, `fireworks`, `openai-codex`, `openai`, `deepseek`, `anthropic`, `openrouter`, `google`, and `xai`, along with a conservative fallback and custom regex triggers for other providers.
 - **Tabbed TUI (`/keygate`)** — manage pools, triggers, and settings in three tabs (`Pools`, `Triggers`, `Settings`), including bulk key paste and `.txt` file import.
 - **Rotation strategies** — `failover` (default), `round-robin`, `stalest-first`, `random`, and `quota-first`.
-- **Credential handling** — keys are masked in the UI and notifications (`••••last4`), state and config files are written atomically with mode `0600`, and corrupt JSON files are never overwritten. The global `showFullKeys` setting (OFF by default) can reveal full API keys in the local TUI and `/keygate status` only; traces, notifications, errors, and masked entry stay masked.
+- **Credential handling** — keys are masked in the UI and notifications (`••••last4`), state and config files are written atomically with mode `0600`, and corrupt JSON files are never overwritten. The global `showFullKeys` setting (OFF by default) can reveal full API keys in the local TUI and `/keygate status` only; traces, notifications, errors, and masked key entry stay masked.
 
 ## Default Triggers
 
@@ -95,7 +99,7 @@ Environment variable references (`$VAR` / `${VAR}`) are expanded when the config
 | `/keygate status [provider]` | Show the credential in effect per pool, its entries' usage, cooldowns, and exhaustion |
 | `/keygate account <provider> [name\|index]` | Pin or switch an entry |
 | `/keygate add <provider> [name]` | Add or update a key, or capture the current OAuth login |
-| `/keygate import <provider> <filePath>` | Bulk-import API keys from a `.txt` file |
+| `/keygate import <provider> <filePath> [--raw]` | Bulk-import API keys from a `.txt` file |
 | `/keygate enable <provider> [name\|--all]` | Re-enable exhausted API keys |
 | `/keygate remove <provider> <name\|index>` | Remove an entry |
 | `/keygate strategy <provider> [strategy]` | Show or change the rotation strategy |
@@ -104,6 +108,7 @@ Environment variable references (`$VAR` / `${VAR}`) are expanded when the config
 | `/keygate notifications [all\|quiet\|silent]` | Show or change notification level |
 | `/keygate reset` | Hand providers back to pi and pause routing |
 | `/keygate reload` | Reload config and resume routing |
+| `/keygate help` | Show the command list |
 
 ## Documentation
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Focused unit tests for Task 7 (commands.ts): parsing, completions, planners, handler fixes.
+// Focused unit tests for commands.ts: parsing, completions, planners, handler fixes.
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -42,7 +42,7 @@ const eqCase = (label, actual, expected) => {
 // ---------------------------------------------------------------------------
 
 eqCase(
-	"SUBCOMMANDS lists every Task 7 subcommand in order",
+	"SUBCOMMANDS lists every commands.ts subcommand in order",
 	[...SUBCOMMANDS],
 	["status", "account", "add", "import", "enable", "remove", "strategy", "triggers", "quota", "notifications", "reset", "reload", "help"],
 );

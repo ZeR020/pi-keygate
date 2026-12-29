@@ -22,7 +22,7 @@ const REFRESH_WRAPPER_RE = /OAuth refresh failed|token refresh failed|token refr
 const REFRESH_TERMINAL_RE = /invalid_grant|invalid_refresh_token|refresh_token_expired|refresh_token_invalidated|refresh_token_reused|invalid_client/i;
 const REFRESH_TRANSIENT_RE = /ECONN[A-Z0-9_]*|ETIMEDOUT|timed out|fetch failed|network error|\b(?:429|500|502|503|504)\b|service unavailable/i;
 const REFRESH_TERMINAL_STATUS_RE = /\b(?:401|403)\b/;
-const BILLING_DEPLETED_RE = /insufficient_quota|insufficient[_\s]+credits?|credit_balance_exhausted|(?:credit|available)\s+balance\s+(?:is\s+)?(?:too\s+low|exhausted|zero|depleted|empty|\$?0+(?:\.0+)?(?![\d.]))|insufficient\s+available\s+balance|no\s+available\s+balance|out\s+of\s+credits?|out of budget|insufficient budget|billing\s+(?:account\s+)?(?:depleted|exhausted|disabled|hard limit)|billing hard limit|account\s+(?:is\s+)?(?:depleted|in arrears)|no\s+credits?\s+(?:remaining|left|available|on\s+(?:your|the)\s+account|in\s+(?:your|the)\s+account|for\s+(?:this|the)\s+(?:request|account))/i;
+const BILLING_DEPLETED_RE = /insufficient_quota|insufficient[_\s]+credits?|insufficient[_\s]+balance|credit_balance_exhausted|(?:credit|available)\s+balance\s+(?:is\s+)?(?:too\s+low|exhausted|zero|depleted|empty|\$?0+(?:\.0+)?(?![\d.]))|insufficient\s+available\s+balance|no\s+available\s+balance|out\s+of\s+(?:credits?|budget)|insufficient\s+budget|billing\s+(?:account\s+)?(?:depleted|exhausted|disabled|hard\s+limit)|billing\s+hard\s+limit|account\s+(?:is\s+)?(?:depleted|in\s+arrears)|no\s+credits?\s+(?:remaining|left|available|on\s+(?:your|the)\s+account|in\s+(?:your|the)\s+account|for\s+(?:this|the)\s+(?:request|account))/i;
 const TRANSIENT_LIMIT_RE = /(?:requests?|tokens?|queries|calls?)\s*(?:\/|per\s+)(?:min|minute|sec|second|hour|day)|\b(?:rpm|tpm|rpd|tpd)\b|too many requests|rate.?limit/i;
 
 const BILLING_PAYMENT_REQUIRED_RE = /\bpayment required\b/i;
@@ -30,7 +30,8 @@ const BILLING_PAYMENT_REQUIRED_RE = /\bpayment required\b/i;
 // was billed, so it is removed before depletion is read; real wording ("no credits
 // remaining", "payment required") has no such verb and stays.
 const BILLING_NEGATED_RE = /\bno\s+(?:credits?|payments?|charges?|fees?)\b(?:\s+[A-Za-z]+){0,4}?\s+(?:charged|required|applied|deducted|billed|incurred|debited|used|consumed|spent|taken|collected|assessed)\b/gi;
-const BILLING_NOT_DEPLETED_RE = /\b(?:not|never|no|without|isn['’]?t|aren['’]?t|wasn['’]?t|weren['’]?t)\s+(?:(?:an?|the|due\s+to|caused\s+by|because\s+of)\s+){0,2}(?:insufficient_quota|insufficient[_\s]+credits?|credit_balance_exhausted|out\s+of\s+credits?|payment\s+required)\b/gi;
+const BILLING_NOT_DEPLETED_RE = /\b(?:not|never|no|without|isn['’]?t|aren['’]?t|wasn['’]?t|weren['’]?t)\s+(?:(?:an?|the|due\s+to|caused\s+by|because\s+of)\s+){0,2}(?:insufficient_quota|insufficient[_\s]+credits?|insufficient[_\s]+balance|credit_balance_exhausted|(?:credit|available)\s+balance\s+(?:is\s+)?(?:too\s+low|exhausted|zero|depleted|empty|\$?0+(?:\.0+)?(?![\d.]))|insufficient\s+available\s+balance|no\s+available\s+balance|out\s+of\s+(?:credits?|budget)|insufficient\s+budget|billing\s+(?:account\s+)?(?:depleted|exhausted|disabled|hard\s+limit)|billing\s+hard\s+limit|account\s+(?:is\s+)?(?:depleted|in\s+arrears)|no\s+credits?\s+(?:remaining|left|available|on\s+(?:your|the)\s+account|in\s+(?:your|the)\s+account|for\s+(?:this|the)\s+(?:request|account))|payment[_\s]+required)\b/gi;
+const STRUCTURED_DEPLETION_RE = /\b(?:insufficient_quota|insufficient_funds|credit_balance_exhausted|insufficient_balance|billing_hard_limit_reached|billing_not_active)\b/i;
 const OAUTH_USAGE_LIMIT_RE = /quota exceeded|usage limit/i;
 const RATE_LIMITED_RE = /rate.?limit|too many requests/i;
 const UNAUTHORIZED_RE = /unauthorized|forbidden|invalid_api_key/i;
@@ -44,20 +45,23 @@ const STATUS_RES = [
 const NW_REQUEST_TOO_LARGE_RE = /tpm_uncached_request_too_large/i;
 const NW_FLEET_CAPACITY_RE = /fleet_capacity|model_overloaded/i;
 const NW_IGNORE_RE = /economic_hold_exceeded|X-Economic-Hold-Exceeded\s*:\s*true|reserved by in-flight requests|session allowance exhausted|exceeds request allowance/i;
-const NW_QUOTA_RE = /credit_balance_exhausted|insufficient budget|api key allowance reached|payment required/i;
-const FW_LOW_BALANCE_RE = /\bbalance\s+is\s+running\s+low\b|\brequests\s+are\s+rate[ -]limited\b/i;
-const FW_EMPTY_RE = /\b(?:(?:credits?|balance)\s+(?:(?:is|are)\s+)?(?:depleted|exhausted|zero|empty)|no\s+credits?\s+(?:remaining|left|available))\b/i;
+const NW_QUOTA_RE = /credit_balance_exhausted|insufficient budget|payment required/i;
+const NW_SCOPED_CAP_RE = /api key allowance reached|session spending cap|monthly overage spending limit/i;
+const FW_LOW_BALANCE_RE = /\bbalance\s+is\s+(?:running\s+|getting\s+)?low\b|\brequests\s+(?:are|may\s+be)(?:\s+being)?\s+rate[ -]limited\b/i;
+const FW_EMPTY_RE = /\b(?:(?:credits?|balance)\s+(?:(?:is|are|has\s+been|have\s+been)\s+)?(?:depleted|exhausted|zero|empty|\$?0+(?:\.0+)?(?![\d.]))|no\s+credits?\s+(?:remaining|left|available))\b/i;
 const FW_SUSPENDED_RE = /Account (?:\S+ )?is suspended/i;
 const CODEX_USAGE_LIMIT_RE = /usage_limit_reached|spend_limit_reached|usage_not_included|credit_balance_exhausted|organization_usage_limit_exceeded|(?:api_key|project|organization)_spend_limit_exceeded|billing_not_active|billing_hard_limit_reached|insufficient_quota|exceeded your current quota|You have hit your ChatGPT usage limit/i;
 const OPENAI_SUBSCRIPTION_LIMIT_RE = /subscription_sharing_(?:workplace_individual_)?usage_limit_exceeded/i;
-const OPENAI_BILLING_LIMIT_RE = /credit_balance_exhausted|billing_not_active|(?:api_key|project|organization)_spend_limit_exceeded|organization_usage_limit_exceeded|billing_hard_limit_reached|insufficient_quota|exceeded your current quota/i;
+const OPENAI_BILLING_LIMIT_RE = /credit_balance_exhausted|billing_not_active|insufficient_quota|exceeded your current quota/i;
+const OPENAI_SCOPED_CAP_RE = /(?:api_key|project|organization)_spend_limit_exceeded|organization_usage_limit_exceeded|subscription_sharing_(?:workplace_individual_)?usage_limit_exceeded|billing_hard_limit_reached/i;
 const OPENAI_POLICY_403_RE = /subscription_sharing_user_not_eligible|subscription_sharing_route_not_supported|chatpass_v2_scope_not_authorized|chatpass_v2_invalid_authorization_context|unsupported_country_region_territory|country(?:\s*\/\s*|\s*,\s*|\s+(?:or\s+)?)region(?:\s*,?\s*or\s+territory)?\s+not\s+supported/i;
 const DEEPSEEK_BALANCE_RE = /insufficient[_\s]+balance/i;
 const DEEPSEEK_AUTH_RE = /authentication fails|authentication_error/i;
 const DEEPSEEK_RATE_LIMIT_RE = /rate_limit_reached/i;
 const DEEPSEEK_OVERLOADED_RE = /overloaded_error|server_overloaded|server overloaded|server is busy/i;
 const ANTHROPIC_SPEND_LIMIT_RE = /enforced_spend_limit_reached|contract_spend_limit_reached/i;
-const ANTHROPIC_400_QUOTA_RE = /You have reached your specified API usage limits|workspace API usage limits|credit balance is too low/i;
+const ANTHROPIC_USAGE_LIMIT_RE = /You have reached your specified API usage limits|workspace API usage limits/i;
+const ANTHROPIC_BALANCE_LOW_RE = /credit balance is too low/i;
 const ANTHROPIC_CORS_RE = /CORS requests are not allowed for this Organization/i;
 const ANTHROPIC_AUTH_RE = /authentication_error|invalid x-api-key|x-api-key header is required|OAuth access token is (?:invalid|expired)/i;
 const ANTHROPIC_POLICY_403_RE = /linked_billing_required|user_profile_billing_not_authorized|user_profile_not_billable|organization_media_urls_disabled|sandbox_egress_restricted/i;
@@ -69,7 +73,7 @@ const OR_REASON_RE = /"reason"\s*:\s*"([^"]+)"/;
 const OR_PROVIDER_CODE_RE = /"provider_code"\s*:\s*(?:"([^"]+)"|(\d+))/;
 const OR_IGNORE_402_RE = /openrouter_in_flight_budget|in_flight_budget_exhausted|weight_exceeds_budget|requires more credits|fewer max_tokens|can only afford/i;
 const OR_KEY_LIMIT_RE = /openrouter_key_limit/i;
-const OR_RESETS_AT_RE = /"resets_at"\s*:\s*(?:"(?!null)[^"]+"|\d+)|\bresets\s+\d{4}-\d{2}-\d{2}T/i;
+const OR_RESETS_AT_RE = /"resets_at"\s*:\s*(?:"(?!null)[^"]+"|\d+)|\bresets\s+\d{4}-\d{2}-\d{2}T|\bresets\s+(?:daily|weekly|monthly|hourly|tomorrow|in\s+\d+)\b/i;
 const OR_MESSAGE_RESET_RE = /\bresets\s+(\d{4}-\d{2}-\d{2}T[^\s,}"']+)/i;
 const OR_STATUSLESS_AUTH_RE = /\bauthentication(?:_error)?\b|Invalid API key|User not found\.|No API key in the Authorization header|Missing Authentication header|API key expired|Malformed authentication credential|No cookie auth credentials found/i;
 const OR_STATUSLESS_QUOTA_RE = /\bpayment_required\b|\bbilling_error\b|Insufficient credits/i;
@@ -146,7 +150,8 @@ const getPacificTimeFormat = (): Intl.DateTimeFormat =>
 const CODEX_MAX_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
 const IMPLAUSIBLE_RESET_MS = 365 * 24 * 60 * 60 * 1000;
 
-const XAI_BILLING_RE = /used all available credits|all available credits|monthly spending limit|spending limit|purchase more credits|run out of credits|out of credits|run out of available resources|active Grok subscription|need a Grok subscription|personal-team-blocked:spending-limit|free-usage-exhausted|doesn['’]?t have any credits|does not have any credits/i;
+const XAI_BILLING_RE = /(?:used|exhausted|depleted)\s+(?:all\s+)?(?:your\s+|the\s+|its\s+)?available\s+credits|run(?:ning)?\s+out\s+of\s+(?:available\s+)?(?:credits?|resources)|(?:have|has)?\s*(?:run\s+)?out\s+of\s+credits?|free-usage-exhausted|doesn['’]?t\s+have\s+any\s+credits|does\s+not\s+have\s+any\s+credits/i;
+const XAI_PERIODIC_CAP_RE = /\bmonthly\s+spending\s+limit\b|(?:reached|exceeded|hit)\s+(?:your\s+|its\s+|the\s+)?(?:monthly\s+)?spending\s+limit|monthly\s+spending\s+limit\s+(?:reached|exceeded)|personal-team-blocked:spending-limit|spending\s+limit\s+reached/i;
 const XAI_INVALID_KEY_RE = /incorrect api key|invalid api key/i;
 const XAI_ZERO_RPM_RE = /Requests per Minute\s*\(actual\/limit\)\s*:\s*0\s*\/\s*0/i;
 
@@ -163,8 +168,14 @@ const parseStatus = (msg: string): number => {
  * "payment required" is only the 402 reason phrase quoted by a rate-limit message, never
  * proof of a spent balance.
  */
+const isBillingStatus = (status: number): boolean => status === 0 || status === 402 || status === 429;
+
+const stripBillingNegations = (msg: string): string =>
+	msg.replace(BILLING_NEGATED_RE, " ").replace(BILLING_NOT_DEPLETED_RE, " ");
+
 const billingDepleted = (msg: string, status: number): boolean => {
-	const text = msg.replace(BILLING_NEGATED_RE, " ").replace(BILLING_NOT_DEPLETED_RE, " ");
+	if (!isBillingStatus(status)) return false;
+	const text = stripBillingNegations(msg);
 	return BILLING_DEPLETED_RE.test(text) || (status !== 429 && BILLING_PAYMENT_REQUIRED_RE.test(text));
 };
 
@@ -224,6 +235,31 @@ const parseCodexCooldown = (msg: string): number | undefined => {
 						? 60_000
 						: 1_000;
 		bump(Number(retry[1]) * unitMs);
+	}
+
+	const regain = msg.match(/regain access on\s+(\d{4}-\d{2}-\d{2})(?:\s+at\s+(\d{2}:\d{2})(?::(\d{2}))?(?:\s+([A-Z]{2,5}))?)?/i);
+	if (regain?.[1]) {
+		const time = regain[2] ? `${regain[2]}${regain[3] ? `:${regain[3]}` : ""}` : "00:00";
+		const zone = regain[4] ? ` ${regain[4].toUpperCase()}` : "";
+		const parsed = Date.parse(`${regain[1]} ${time}${zone}`);
+		const delta = parsed - now;
+		if (Number.isFinite(delta) && delta > 0 && delta <= IMPLAUSIBLE_RESET_MS) bump(delta);
+	}
+
+	const proseResetsIn = msg.match(/\bresets\s+in\s+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?)\b/i);
+	if (proseResetsIn?.[1] && proseResetsIn[2]) {
+		const unit = proseResetsIn[2].toLowerCase();
+		const unitMs =
+			unit.startsWith("ms") || unit.startsWith("milli")
+				? 1
+				: unit.startsWith("d")
+					? 86_400_000
+					: unit.startsWith("h")
+						? 3_600_000
+						: unit.startsWith("m")
+							? 60_000
+							: 1_000;
+		bump(Number(proseResetsIn[1]) * unitMs);
 	}
 	return cooldown;
 };
@@ -425,18 +461,21 @@ const NEURALWATT: ProviderAdapter = {
 	id: "neuralwatt",
 	classifyError(msg, poolKind) {
 		const status = parseStatus(msg);
+		const text = stripBillingNegations(msg);
 		if (NW_REQUEST_TOO_LARGE_RE.test(msg)) return makeResult("ignore", status || 429, "non-retryable oversized request", poolKind);
 		if (NW_FLEET_CAPACITY_RE.test(msg)) return makeResult("overloaded", status || 503, "provider capacity overload", poolKind);
 		if (status === 429 || status === 503) return makeResult("rate-limited", status, `${status} rate limited`, poolKind);
 		if (status === 401 || status === 403) return makeResult("unauthorized", status, `${status} unauthorized`, poolKind);
+		if (isBillingStatus(status) && NW_SCOPED_CAP_RE.test(text)) {
+			return makeResult("rate-limited", status || 402, "Neuralwatt scoped cap resets", poolKind, parseCodexCooldown(msg));
+		}
 		// 429 always wins above; holds and session/request caps are temporary, not dead keys.
 		if (status === 402) {
-			if (NW_IGNORE_RE.test(msg)) return makeResult("ignore", 402, "temporary hold or scoped allowance", poolKind);
+			if (NW_IGNORE_RE.test(text)) return makeResult("ignore", 402, "temporary hold or scoped allowance", poolKind);
 			return makeResult("quota", 402, "402 credit balance exhausted", poolKind);
 		}
-		if (NW_IGNORE_RE.test(msg)) return makeResult("ignore", status, "temporary hold or scoped allowance", poolKind);
-		// Negated/informational wording ("no payment required") is not depletion evidence.
-		if (NW_QUOTA_RE.test(msg.replace(BILLING_NEGATED_RE, " "))) return makeResult("quota", status || 402, "credit balance exhausted", poolKind);
+		if (NW_IGNORE_RE.test(text)) return makeResult("ignore", status, "temporary hold or scoped allowance", poolKind);
+		if (isBillingStatus(status) && NW_QUOTA_RE.test(text)) return makeResult("quota", status || 402, "credit balance exhausted", poolKind);
 		return undefined;
 	},
 };
@@ -447,13 +486,11 @@ const FIREWORKS: ProviderAdapter = {
 		const status = parseStatus(msg);
 		if (status === 402) {
 			// Fireworks also uses billing_error for throttling accounts with credits left.
-			const text = msg.replace(BILLING_NEGATED_RE, " ");
+			const text = stripBillingNegations(msg);
 			const explicitEmpty = FW_EMPTY_RE.test(text);
-			const depleted = BILLING_DEPLETED_RE.test(text);
 			if (FW_LOW_BALANCE_RE.test(text) && !explicitEmpty) {
 				return makeResult("rate-limited", 402, "402 low balance — rate limited", poolKind);
 			}
-			if (depleted) return makeResult("quota", 402, "402 credits depleted", poolKind);
 			return makeResult("quota", 402, "402 credits depleted", poolKind);
 		}
 		if (status === 412) {
@@ -486,18 +523,16 @@ const OPENAI: ProviderAdapter = {
 	classifyError(msg, poolKind) {
 		const status = parseStatus(msg);
 		if (OPENAI_POLICY_403_RE.test(msg)) return makeResult("ignore", status || 403, "policy or region restriction", poolKind);
-		if (status === 429) {
-			if (OPENAI_SUBSCRIPTION_LIMIT_RE.test(msg)) {
-				return makeResult("quota", 429, "ChatGPT subscription usage limit reached", poolKind);
+		const text = stripBillingNegations(msg);
+		const scopedCap = OPENAI_SCOPED_CAP_RE.test(text) || OPENAI_SUBSCRIPTION_LIMIT_RE.test(text);
+		if (isBillingStatus(status)) {
+			if (scopedCap) {
+				return makeResult("rate-limited", status || 429, "OpenAI scoped spend cap resets", poolKind, parseCodexCooldown(msg));
 			}
-			if (OPENAI_BILLING_LIMIT_RE.test(msg)) return makeResult("quota", 429, "429 insufficient quota", poolKind);
-			return makeResult("rate-limited", 429, "429 rate limited", poolKind);
-		}
-		if (OPENAI_SUBSCRIPTION_LIMIT_RE.test(msg)) {
-			return makeResult("quota", status || 429, "ChatGPT subscription usage limit reached", poolKind);
-		}
-		if (OPENAI_BILLING_LIMIT_RE.test(msg)) {
-			return makeResult("quota", status || 429, "insufficient quota", poolKind);
+			if (OPENAI_BILLING_LIMIT_RE.test(text)) {
+				return makeResult("quota", status || 429, status === 429 ? "429 insufficient quota" : "insufficient quota", poolKind);
+			}
+			if (status === 429) return makeResult("rate-limited", 429, "429 rate limited", poolKind);
 		}
 		if (status === 401 || status === 403) return makeResult("unauthorized", status, `${status} unauthorized`, poolKind);
 		return undefined;
@@ -508,6 +543,7 @@ const DEEPSEEK: ProviderAdapter = {
 	id: "deepseek",
 	classifyError(msg, poolKind) {
 		const status = parseStatus(msg);
+		const text = stripBillingNegations(msg);
 		if (status === 403) return makeResult("ignore", 403, "403 permission or policy error", poolKind);
 		if (status === 402) return makeResult("quota", 402, "402 insufficient balance", poolKind);
 		if (status === 401) return makeResult("unauthorized", 401, "401 unauthorized", poolKind);
@@ -515,7 +551,7 @@ const DEEPSEEK: ProviderAdapter = {
 		if (status === 503) return makeResult("overloaded", 503, "503 server overloaded", poolKind);
 		// Status-loss fallbacks for stripped/streamed DeepSeek error bodies.
 		if (status === 0) {
-			if (DEEPSEEK_BALANCE_RE.test(msg)) return makeResult("quota", 402, "insufficient balance", poolKind);
+			if (DEEPSEEK_BALANCE_RE.test(text)) return makeResult("quota", 402, "insufficient balance", poolKind);
 			if (DEEPSEEK_AUTH_RE.test(msg)) return makeResult("unauthorized", 401, "authentication failed", poolKind);
 			if (DEEPSEEK_RATE_LIMIT_RE.test(msg)) return makeResult("rate-limited", 429, "rate limit reached", poolKind);
 			if (DEEPSEEK_OVERLOADED_RE.test(msg)) return makeResult("overloaded", 503, "server overloaded", poolKind);
@@ -528,11 +564,14 @@ const ANTHROPIC: ProviderAdapter = {
 	id: "anthropic",
 	classifyError(msg, poolKind) {
 		const status = parseStatus(msg);
-		if ((status === 429 || status === 0) && ANTHROPIC_SPEND_LIMIT_RE.test(msg)) {
-			return makeResult("quota", 429, "Anthropic spend limit reached", poolKind);
+		if (
+			(status === 429 || status === 0 || status === 400) &&
+			(ANTHROPIC_SPEND_LIMIT_RE.test(msg) || ANTHROPIC_USAGE_LIMIT_RE.test(msg))
+		) {
+			return makeResult("rate-limited", status || 429, "Anthropic usage or spend limit resets", poolKind, parseCodexCooldown(msg));
 		}
-		if (status === 400 && ANTHROPIC_400_QUOTA_RE.test(msg)) {
-			return makeResult("quota", 400, "Anthropic usage or credit limit", poolKind);
+		if (status === 400 && ANTHROPIC_BALANCE_LOW_RE.test(msg)) {
+			return makeResult("quota", 400, "Anthropic credit balance low", poolKind);
 		}
 		if (status === 402) return makeResult("quota", 402, "402 billing error", poolKind);
 		if (status === 401 && ANTHROPIC_CORS_RE.test(msg)) {
@@ -559,12 +598,12 @@ const OPENROUTER: ProviderAdapter = {
 	id: "openrouter",
 	classifyError(msg, poolKind) {
 		const status = parseStatus(msg);
+		const text = stripBillingNegations(msg);
 		const hasJson = msg.includes("{");
 		const errorType = hasJson ? readJsonField(msg, OR_ERROR_TYPE_RE) : "";
 		const limitSource = hasJson ? readJsonField(msg, OR_LIMIT_SOURCE_RE) : "";
 		const reason = hasJson ? readJsonField(msg, OR_REASON_RE) : "";
 		const providerCode = hasJson ? readJsonField(msg, OR_PROVIDER_CODE_RE) : "";
-
 		if (status === 401 || (status === 0 && (errorType === "authentication" || OR_STATUSLESS_AUTH_RE.test(msg)))) {
 			return makeResult("unauthorized", 401, "401 unauthorized", poolKind);
 		}
@@ -615,7 +654,7 @@ const OPENROUTER: ProviderAdapter = {
 			) {
 				return makeResult("ignore", 402, "non-depletion 402 budget or request error", poolKind);
 			}
-			if (errorType === "payment_required" || OR_STATUSLESS_QUOTA_RE.test(msg)) {
+			if (errorType === "payment_required" || OR_STATUSLESS_QUOTA_RE.test(text)) {
 				return makeResult("quota", 402, "credits depleted", poolKind);
 			}
 			if (errorType === "rate_limit_exceeded" || OR_STATUSLESS_RATE_RE.test(msg)) {
@@ -637,7 +676,7 @@ const GOOGLE: ProviderAdapter = {
 		const statusName = info?.statusName ?? "";
 		const codeLower = (info?.codeName ?? "").toLowerCase();
 		const reason = info?.reason ?? "";
-
+		const text = stripBillingNegations(msg);
 		if (status === 401 || statusName === "UNAUTHENTICATED" || codeLower === "authentication") {
 			return makeResult("unauthorized", 401, "Google authentication error", poolKind);
 		}
@@ -656,11 +695,11 @@ const GOOGLE: ProviderAdapter = {
 		if (status === 400 && GOOGLE_FREE_TIER_COUNTRY_RE.test(msg)) {
 			return makeResult("ignore", 400, "Google free tier unavailable in country", poolKind);
 		}
-		if (status === 402 || GOOGLE_PREPAY_DEPLETED_RE.test(msg)) {
+		if (status === 402 || (isBillingStatus(status) && GOOGLE_PREPAY_DEPLETED_RE.test(text))) {
 			return makeResult("quota", status || 402, "Google prepay credits depleted", poolKind);
 		}
-		if (status === 429 && GOOGLE_MONTHLY_CAP_RE.test(msg)) {
-			return makeResult("quota", 429, "Google monthly spending cap", poolKind);
+		if (status === 429 && GOOGLE_MONTHLY_CAP_RE.test(text)) {
+			return makeResult("rate-limited", 429, "Google monthly spending cap resets", poolKind, parseGoogleRetryCooldown(info?.retryDelay ?? "", msg));
 		}
 		if (status === 403 && GOOGLE_BILLING_OR_DENIED_RE.test(msg)) {
 			return makeResult("ignore", 403, "Google project or billing restriction", poolKind);
@@ -702,13 +741,17 @@ const XAI: ProviderAdapter = {
 	id: "xai",
 	classifyError(msg, poolKind) {
 		const status = parseStatus(msg);
-		const text = msg.replace(BILLING_NEGATED_RE, " ");
+		const text = stripBillingNegations(msg);
 		const billingStatus = status === 0 || status === 402 || status === 403 || status === 429;
 		const billingWording = XAI_BILLING_RE.test(text);
+		const periodicCap = XAI_PERIODIC_CAP_RE.test(text);
 		if (billingStatus && billingWording) {
-			return makeResult("quota", status || 402, "xAI credits or subscription exhausted", poolKind);
+			return makeResult("quota", status || 402, "xAI credits exhausted", poolKind);
 		}
-		if (!billingStatus && billingWording && status !== 401) {
+		if (billingStatus && periodicCap) {
+			return makeResult("rate-limited", status || 402, "xAI periodic spending cap resets", poolKind, parseCodexCooldown(msg));
+		}
+		if (!billingStatus && (billingWording || periodicCap) && status !== 401) {
 			if (status === 400 && XAI_INVALID_KEY_RE.test(text)) {
 				return makeResult("unauthorized", 400, "400 invalid API key", poolKind);
 			}
@@ -844,14 +887,17 @@ export function classifyProviderError(args: {
 	if (custom) return customResult(custom.reason, msg, poolKind);
 	if (ignoredProvider) return ignoredProvider;
 
-	if (status === 402 && GENERIC_402_IGNORE_RE.test(msg)) {
-		return makeResult("ignore", 402, "temporary hold", poolKind);
+	if ((status === 402 || status === 0) && GENERIC_402_IGNORE_RE.test(msg)) {
+		return makeResult("ignore", status || 402, "temporary hold", poolKind);
 	}
 	// Generic split: explicit billing depletion is persistent; transient RPM/TPM
 	// and rate-limit wording wins over generic "plan and billing details" advice.
+	const stripped = stripBillingNegations(msg);
 	const depleted = billingDepleted(msg, status);
-	if (status === 429 && TRANSIENT_LIMIT_RE.test(msg) && !depleted) {
-		return gate(makeResult("rate-limited", 429, "rate limited", poolKind), triggers);
+	if (status === 429 && TRANSIENT_LIMIT_RE.test(msg)) {
+		if (!depleted || !STRUCTURED_DEPLETION_RE.test(stripped)) {
+			return gate(makeResult("rate-limited", 429, "rate limited", poolKind), triggers);
+		}
 	}
 	if (depleted || status === 402) {
 		return gate(makeResult("quota", status || 402, "billing depleted", poolKind), triggers);

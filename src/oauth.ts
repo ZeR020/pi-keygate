@@ -15,7 +15,6 @@ import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { OAuthCredential } from "./types.ts";
 
-export type { OAuthCredential };
 
 /** Structural view of Pi's credential store; capability-checked so field moves degrade inert. */
 export interface CredentialStoreApi {

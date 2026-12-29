@@ -375,10 +375,6 @@ export class QuotaProbes {
 		if (Number.isFinite(ms) && ms > 0) this.#coolDown(providerId, Math.min(ms, EXHAUSTION_CAP_MS));
 	}
 
-	/** Whether a probe for this entry is currently running. */
-	isInFlight(providerId: string, entryName: string): boolean {
-		return this.#inFlight.get(probeKey(providerId, entryName))?.generation === this.#generation;
-	}
 
 	/** The previous result for an entry, for diagnostics. */
 	lastResult(providerId: string, entryName: string): QuotaProbeResult | undefined {
@@ -691,7 +687,7 @@ function requestEnvSecrets(
 /** Every string leaf in a credential is treated as secret, including arbitrary provider fields. */
 function credentialSecrets(credential: unknown): string[] {
 	const secrets: string[] = [];
-	const visit = (value: unknown, depth: number, key?: string): void => {
+	const visit = (value: unknown, depth: number): void => {
 		if (depth > 6 || value === null || value === undefined) return;
 		if (typeof value === "string") {
 			if (value) secrets.push(value);
@@ -704,7 +700,7 @@ function credentialSecrets(credential: unknown): string[] {
 		if (typeof value === "object") {
 			for (const [innerKey, inner] of Object.entries(value as Record<string, unknown>)) {
 				if (depth === 0 && innerKey === "type") continue;
-				visit(inner, depth + 1, innerKey);
+				visit(inner, depth + 1);
 			}
 		}
 	};

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // =============================================================================
 // fake-openai-server.mjs — scriptable OpenAI-compatible endpoint for testing
-// pi-keygate / cx-providers behavior offline.
+// pi-keygate behavior offline.
 // =============================================================================
 //
 // Implements `POST /v1/chat/completions` (SSE streaming, like pi always uses)
@@ -10,22 +10,11 @@
 // with the `Authorization` header it arrived with, which is how you verify that
 // keygate actually swapped keys between retries.
 //
-//   node fake-openai-server.mjs [--port 8787] [--host 127.0.0.1] [--quiet]
+//   node fake-openai-server.mjs [--port 8787] [--host 127.0.0.1] [--plan JSON] [--quiet]
 //   node fake-openai-server.mjs --selftest        # exercise own plan engine
 //
-// Then in cx-providers (~/.pi/cx/providers.json) add a provider like:
-//   {
-//     "id": "krtest",
-//     "name": "KR Test",
-//     "baseUrl": "http://127.0.0.1:8787/v1",
-//     "api": "openai-completions",
-//     "apiKey": "sk-a",            # pi sends this as Bearer unless overridden
-//     "models": [{ "id": "fake-gpt", "name": "Fake GPT", "reasoning": false,
-//                  "input": ["text"], "cost": { "input": 0, "output": 0,
-//                  "cacheRead": 0, "cacheWrite": 0 },
-//                  "contextWindow": 128000, "maxTokens": 1024 }]
-//   }
-// and in ~/.pi/keygate.json:
+// Point a test provider at `http://127.0.0.1:8787/v1` (the end-to-end harness writes
+// its models.json under RUN_ROOT) and configure the pool in pi-keygate.json:
 //   { "providers": [{ "name": "krtest",
 //       "keys": [{ "name": "A", "value": "sk-a" }, { "name": "B", "value": "sk-b" }] }] }
 //
@@ -232,7 +221,6 @@ const state = {
 	cursor: 0,
 	requests: 0,
 	log: [],
-	installedAt: Date.now(),
 };
 
 /** byKey wins outright; otherwise sequence (with attempts), else default. */

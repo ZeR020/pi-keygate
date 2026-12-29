@@ -1,13 +1,16 @@
 // quota-cache.ts — shared on-disk quota readings across pi sessions.
 //
-// Two files per entry in the leases dir (name-keyed via safeName; no secrets):
-//   <provider>.<entry>.quota-cache.json   last attempt / snapshot
-//   <provider>.<entry>.quota-claim        exclusive probe claim
+// Files per entry in the leases dir (name-keyed via safeName; no secrets):
+//   <provider>.<entry>.quota-cache.json          last attempt / snapshot
+//   <provider>.<entry>.quota-cache.json.save-lock exclusive save lock
+//   <provider>.<entry>.quota-claim               exclusive probe claim
+// plus transient .reclaim guard files during stale recovery.
 // IO only and best-effort; records hold the endpoint origin (never resolved URL).
 import * as fs from "node:fs";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import * as path from "node:path";
-import { claimFile, releaseFile, pidAlive, readOwner, safeName, type ClaimResult } from "./lease.ts";
+import { claimFile, releaseFile, readOwner, safeName, type ClaimResult } from "./lease.ts";
+import { atomicWriteFile, pidAlive } from "./fs-lock.ts";
 import { acquireReclaimGuard, pruneDeadReclaimGuards, releaseReclaimGuard } from "./guard.ts";
 import { CLOCK_SKEW_MS, endpointTimeout, interpolate, retryPolicy, sanitizeErrorText, toFieldValue } from "./quota.ts";
 import type { OAuthCredential, PoolKind, QuotaConfig, QuotaEndpointConfig, QuotaInterpolation, QuotaSnapshot } from "./types.ts";
@@ -34,13 +37,12 @@ export interface QuotaCacheRecord {
 	snapshot?: QuotaSnapshot;
 	/** Epoch ms of the last attempt, success or failure. */
 	attemptedAt: number;
-	/** Diagnostic only; nothing reads it back. */
+	/** Diagnostic only; load() reads it back but callers do not consume it. */
 	error?: string;
 	/** Epoch ms the provider said to stop asking until, when the last attempt was a 429 that said so. */
 	retryAfterUntil?: number;
 }
 
-export type { ClaimResult };
 
 const RECORD_VERSION = 2;
 const RECORD_SUFFIX = ".quota-cache.json";
@@ -389,14 +391,8 @@ export class QuotaCacheStore {
 	save(record: QuotaCacheRecord): boolean {
 		const file = this.recordFile(record.providerId, record.entry);
 		const lock = `${file}${SAVE_LOCK_SUFFIX}`;
-		let guard: ReturnType<typeof acquireReclaimGuard> | undefined;
 		let locked = false;
-		let tmp: string | undefined;
-		let fd: number | undefined;
 		try {
-			fs.mkdirSync(this.#dir, { recursive: true, mode: 0o700 });
-			guard = acquireReclaimGuard(file, this.#pid);
-			if (!guard) return false;
 			// One saver at a time per record, so the stored record cannot change between the
 			// comparison below and the rename. A lock is taken over only from an owner that is
 			// gone, never for age: a saver that stalls makes the next one decline (best effort)
@@ -405,47 +401,11 @@ export class QuotaCacheStore {
 			if (!locked) return false;
 			if (this.#outrankedByStored(file, record)) return false;
 			const data = JSON.stringify(record);
-			for (let attempt = 0; attempt < 5; attempt += 1) {
-				const candidate = `${file}.${this.#pid}.${randomBytes(6).toString("hex")}.tmp`;
-				try {
-					fd = fs.openSync(candidate, "wx", 0o600);
-					// Track our exclusively created path before any write can partially fail.
-					tmp = candidate;
-					break;
-				} catch (error) {
-					if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-				}
-			}
-			if (!tmp || fd === undefined) throw new Error("could not create a unique temp file");
-			try {
-				fs.writeFileSync(fd, data, { encoding: "utf-8" });
-			} finally {
-				fs.closeSync(fd);
-				fd = undefined;
-			}
-			fs.chmodSync(tmp, 0o600);
-			fs.renameSync(tmp, file);
-			tmp = undefined;
-			return true;
+			return atomicWriteFile(file, data, { pid: this.#pid, suffix: ".tmp" }) === undefined;
 		} catch {
-			if (fd !== undefined) {
-				try {
-					fs.closeSync(fd);
-				} catch {
-					// best effort cleanup
-				}
-			}
-			if (tmp) {
-				try {
-					fs.rmSync(tmp, { force: true });
-				} catch {
-					// Best effort: an orphaned temp file is pruned once it is an hour old.
-				}
-			}
 			return false;
 		} finally {
 			if (locked) releaseFile(lock, { pid: this.#pid });
-			if (guard) releaseReclaimGuard(file, guard);
 		}
 	}
 
@@ -513,6 +473,10 @@ export class QuotaCacheStore {
 			return;
 		}
 		pruneDeadReclaimGuards(this.#dir, names, now);
+		const saveLockHeld = (recordFile: string): boolean => {
+			const owner = readOwner(`${recordFile}${SAVE_LOCK_SUFFIX}`);
+			return owner !== undefined && pidAlive(owner);
+		};
 		for (const name of names) {
 			const isTmp = name.endsWith(".tmp") && name.includes(".quota-");
 			// Claims and the per-record save lock are both owner files: gone when their owner is.
@@ -526,7 +490,7 @@ export class QuotaCacheStore {
 			const initiallyEligible = isTmp
 				? age > TMP_MAX_AGE_MS
 				: isRecord
-					? age > RECORD_MAX_AGE_MS
+					? age > RECORD_MAX_AGE_MS && !saveLockHeld(file)
 					: (() => {
 							const owner = readOwner(file);
 							const abandoned = owner === undefined ? age > 60_000 : !pidAlive(owner);
@@ -544,7 +508,7 @@ export class QuotaCacheStore {
 				if (isTmp) {
 					if (currentAge <= TMP_MAX_AGE_MS) continue;
 				} else if (isRecord) {
-					if (currentAge <= RECORD_MAX_AGE_MS) continue;
+					if (currentAge <= RECORD_MAX_AGE_MS || saveLockHeld(file)) continue;
 				} else {
 					const owner = readOwner(file);
 					// An EMPTY claim may be one another process is still writing: give it a

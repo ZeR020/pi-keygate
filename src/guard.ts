@@ -7,6 +7,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomBytes } from "node:crypto";
+import { pidAlive } from "./fs-lock.ts";
 
 const INCOMPLETE_GUARD_GRACE_MS = 5_000;
 const DEAD_GUARD_GRACE_MS = 60_000;
@@ -62,16 +63,6 @@ function ownerPid(payload: string): number | undefined {
 
 function ownerOf(snapshot: FileSnapshot): number | undefined {
 	return ownerPid(snapshot.payload);
-}
-
-function pidAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		// Only ESRCH proves the process is gone; any other error (EPERM, EIO, ...) fails closed as alive.
-		return errnoCode(error) !== "ESRCH";
-	}
 }
 
 /** True only for a parseable owner PID that still exists (EPERM counts alive). */

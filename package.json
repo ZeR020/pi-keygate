@@ -1,6 +1,6 @@
 {
   "name": "pi-keygate",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Unified credential router for pi. Native API-key and OAuth pools with configurable credit-exhaustion and rate-limit failover, provider adapters, and tabbed TUI. No custom providers, no fetch hacks.",
   "keywords": [
     "pi",
@@ -68,6 +68,7 @@
     "src/types.ts",
     "src/config.ts",
     "src/state.ts",
+    "src/fs-lock.ts",
     "src/adapters.ts",
     "src/rotation.ts",
     "src/oauth.ts",

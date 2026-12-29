@@ -8,7 +8,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { acquireReclaimGuard, releaseReclaimGuard } from "./guard.ts";
+import { pidAlive } from "./fs-lock.ts";
 import { leaseDir } from "./config.ts";
+
 
 /** How long a claim may live before a recycled pid is assumed. */
 const LEASE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -65,16 +67,6 @@ function snapshotClaim(file: string): ClaimSnapshot | undefined {
 function sameClaimSnapshot(a: ClaimSnapshot, b: ClaimSnapshot): boolean {
 	return a.stat.dev === b.stat.dev && a.stat.ino === b.stat.ino && a.stat.size === b.stat.size &&
 		a.stat.mtimeMs === b.stat.mtimeMs && a.payload === b.payload;
-}
-
-/** True when a process with this pid is still running. */
-export function pidAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "EPERM";
-	}
 }
 
 /** True when a claim is abandoned and may be taken over. */

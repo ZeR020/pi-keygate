@@ -3235,6 +3235,66 @@ if (configImportError === undefined) {
 		});
 		const store = new QuotaCacheStore(dir);
 		check("cache: save succeeds", store.save(rec()) === true);
+		{
+			const { syncBuiltinESMExports } = await import("node:module");
+			const fsM = (await import("node:fs")).default;
+			const recordFile = store.recordFile("tokenharbor", "no-outer-guard");
+			const guardFiles = [];
+			const originalWrite = fsM.writeFileSync;
+			fsM.writeFileSync = (target, ...args) => {
+				if (typeof target === "string" && target.startsWith(`${recordFile}.reclaim.`)) guardFiles.push(target);
+				return originalWrite(target, ...args);
+			};
+			syncBuiltinESMExports();
+			let savedNoGuard;
+			try {
+				savedNoGuard = store.save(rec({ entry: "no-outer-guard" }));
+			} finally {
+				fsM.writeFileSync = originalWrite;
+				syncBuiltinESMExports();
+			}
+			check(
+				"cache: save uses its save-lock without creating a guard on the record file",
+				savedNoGuard === true && guardFiles.length === 0 && fsm.existsSync(recordFile),
+				JSON.stringify({ savedNoGuard, guardFiles }),
+			);
+
+			const activeFile = store.recordFile("tokenharbor", "active-prune");
+			originalWrite(activeFile, JSON.stringify(rec({ entry: "active-prune" })));
+			const oldTime = new Date(Date.now() - 31 * 24 * HOUR);
+			fsm.utimesSync(activeFile, oldTime, oldTime);
+			const pruner = new QuotaCacheStore(dir);
+			let pruned = false;
+			let recordSurvived;
+			let lockSurvived;
+			let tempSurvived;
+			const hookWrite = fsM.writeFileSync;
+			fsM.writeFileSync = (target, ...args) => {
+				if (typeof target === "number" && !pruned) {
+					pruned = true;
+					pruner.prune(Date.now());
+					recordSurvived = fsm.existsSync(activeFile);
+					lockSurvived = fsm.existsSync(`${activeFile}.save-lock`);
+					const base = pathm.basename(activeFile);
+					tempSurvived = fsm.readdirSync(dir).some((name) => name.startsWith(`${base}.`) && name.includes(".tmp"));
+				}
+				return hookWrite(target, ...args);
+			};
+			syncBuiltinESMExports();
+			let savedDuringPrune;
+			try {
+				savedDuringPrune = store.save(rec({ entry: "active-prune" }));
+			} finally {
+				fsM.writeFileSync = hookWrite;
+				syncBuiltinESMExports();
+			}
+			check(
+				"cache: prune cannot delete an active save's temp, lock or record while save holds its lock",
+				pruned && savedDuringPrune === true && recordSurvived === true && lockSurvived === true && tempSurvived === true &&
+					fsm.existsSync(activeFile) && !fsm.existsSync(`${activeFile}.save-lock`),
+				JSON.stringify({ pruned, savedDuringPrune, recordSurvived, lockSurvived, tempSurvived }),
+			);
+		}
 		check("cache: the record round-trips", sameShape(store.load("tokenharbor", "k 1", ORIGIN, IDENTITY, NOW + 1000), rec()));
 		const names = fsm.readdirSync(dir);
 		check("cache: named like a lease (percent-encoded), no temp file left behind", names.includes("tokenharbor.k%201.quota-cache.json") && !names.some((n) => n.endsWith(".tmp")), JSON.stringify(names));

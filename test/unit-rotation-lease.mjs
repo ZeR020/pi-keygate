@@ -763,6 +763,27 @@ try {
 		}
 	}
 
+	// M3: a stale-spent balance never outranks an unprobed entry under quota-first.
+	{
+		const now = NOW;
+		const stale = now - quota.EXHAUSTION_CAP_MS - 1_000;
+		const mixedStates = rotation.initKeyStates([
+			{ name: "stale-spent", value: "sk-stale-spent" },
+			{ name: "unprobed", value: "sk-unprobed" },
+		]);
+		mixedStates[0].quota = {
+			buckets: [{ id: "bal", kind: "balance", unit: "usd", remaining: 0, observedAt: stale }],
+			primary: "bal",
+			source: "endpoint",
+			fetchedAt: stale,
+		};
+		check(
+			"M3: stale-spent balance does not outrank an unprobed entry",
+			rotation.pickStrategyNext(mixedStates, 0, "quota-first", now) === 1,
+			String(rotation.pickStrategyNext(mixedStates, 0, "quota-first", now)),
+		);
+	}
+
 	fs.rmSync(join(dir, `${lease.safeName("p")}.${lease.safeName("race")}.lease`), { force: true });
 } finally {
 	if (process.env.PI_CODING_AGENT_DIR === leaseHome) delete process.env.PI_CODING_AGENT_DIR;

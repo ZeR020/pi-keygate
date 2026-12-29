@@ -33,7 +33,6 @@ import {
 	OAUTH_ACCOUNTS_3,
 	OAUTH_ACCOUNTS_DEAD_FIRST,
 	OAUTH_ACCOUNTS_DEAD_ONLY,
-	OAUTH_ACCOUNTS_DEAD_SECOND,
 	OAUTH_ACCOUNTS_EXPIRING_FIRST,
 	oauthCases,
 } from "./oauth-cases.mjs";
@@ -72,7 +71,6 @@ const OAUTH_LOG = join(ARTIFACTS, "oauth.log");
 /** The REAL user auth.json. The suite asserts this is byte-identical. */
 const REAL_AUTH_JSON = join(homedir(), ".pi", "agent", "auth.json");
 
-/** Extra pi CLI options for OAuth cases. */
 /**
  * Extra pi CLI options for OAuth cases.
  *
@@ -555,7 +553,6 @@ const CONFIGS = {
 		cooldownMs: 0,
 	},
 	"accounts-dead-first": ACCOUNTS(OAUTH_ACCOUNTS_DEAD_FIRST),
-	"accounts-dead-second": ACCOUNTS(OAUTH_ACCOUNTS_DEAD_SECOND),
 	"accounts-dead-only": ACCOUNTS(OAUTH_ACCOUNTS_DEAD_ONLY),
 	// rotateOnQuota disabled: a quota error must NOT rotate.
 	"accounts-no-quota": ACCOUNTS(OAUTH_ACCOUNTS, { rotateOnQuota: false }),
@@ -2646,20 +2643,6 @@ function orderedBefore(trace, earlier, later) {
 	return a !== -1 && b !== -1 && a < b;
 }
 
-/**
- * True when the final `rotate` line comes after the final `continue` line: the
- * last rotation was suppressed (cooled key) so it never bought another request.
- */
-function lastRotateAfterLastContinue(trace) {
-	const lines = trace.join("\n").split("\n");
-	let lastRotate = -1;
-	let lastContinue = -1;
-	lines.forEach((line, i) => {
-		if (line.startsWith("rotate")) lastRotate = i;
-		if (line.startsWith("continue")) lastContinue = i;
-	});
-	return lastRotate !== -1 && lastRotate > lastContinue;
-}
 
 // ---------------------------------------------------------------------------
 // fixture

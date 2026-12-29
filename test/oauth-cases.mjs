@@ -87,28 +87,6 @@ export const OAUTH_ACCOUNTS_DEAD_FIRST = [
 	account("a2", "access-2"),
 ];
 
-/**
- * The MIRROR of the above: here the dead account is LAST.
- *
- * The shutdown handover must not install a dead credential, and it can only be
- * asked not to when the pool's ACTIVE account is the dead one. With the dead entry
- * first, a rotation walks away from it and the active account ends up healthy, so
- * that guard is never reached. Reaching it requires the dead account to be the one
- * rotation settles on.
- */
-export const OAUTH_ACCOUNTS_DEAD_SECOND = [
-	account("a1", "access-1"),
-	{
-		name: "a2",
-		credential: {
-			type: "oauth",
-			access: "access-dead",
-			refresh: "refresh-dead",
-			expires: Date.now() + 30_000,
-			accountId: "a2",
-		},
-	},
-];
 
 /**
  * A pool whose ONLY account is dead, with an already-expired access token.
@@ -366,7 +344,7 @@ export const oauthCases = [
 	{
 		// An OAuth pool pointed at a provider without an `oauth` auth method must
 		// be skipped: installing a blob there could never resolve.
-		name: "oauth-pool-on-krapi-provider-is-skipped",
+		name: "oauth-pool-on-non-oauth-provider-is-skipped",
 		config: "accounts-wrong-provider",
 		oauth: true,
 		auth: authJson(),
@@ -432,7 +410,7 @@ export const oauthCases = [
 				return [
 					["pi recovered", /PONG/.test(pi.stdout)],
 					["pi refreshed the expired account", /oauth:refreshed-/.test(String(keys[0]))],
-					["the refreshed credential was written back to keygate.json", typeof a1?.access === "string" && a1.access.startsWith("refreshed-")],
+					["the refreshed credential was written back to pi-keygate.json", typeof a1?.access === "string" && a1.access.startsWith("refreshed-")],
 					["the persisted expiry moved forward, not left at login time", typeof a1?.expires === "number" && Number.isFinite(a1.expires) && a1.expires > Date.now()],
 					["the refresh token was carried through", typeof a1?.refresh === "string" && a1.refresh.startsWith("refresh-")],
 					["the write was traced", traceHas(trace, "persist kroauth a1")],
@@ -466,7 +444,7 @@ export const oauthCases = [
 		// Without the drift check the pool kept its old copy and then installed it OVER
 		// the new login on the next rotation, so the account failed with invalid_grant
 		// despite having just been authenticated. Observed live: five `/login`s and not
-		// one trace line, with the new refresh token absent from keygate.json.
+		// one trace line, with the new refresh token absent from pi-keygate.json.
 		name: "oauth-login-drift-is-recorded",
 		config: "accounts-expiring-first",
 		oauth: true,

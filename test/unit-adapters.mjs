@@ -90,10 +90,10 @@ is("neuralwatt: 402 Insufficient budget is quota", classify("neuralwatt", "keys"
 	status: 402,
 	persistentExhaust: true,
 });
-is("neuralwatt: 402 API key allowance reached is quota", classify("neuralwatt", "keys", "402 API key allowance reached"), {
-	action: "quota",
+is("neuralwatt: 402 API key allowance reached is rate-limited", classify("neuralwatt", "keys", "402 API key allowance reached"), {
+	action: "rate-limited",
 	status: 402,
-	persistentExhaust: true,
+	persistentExhaust: false,
 });
 is("neuralwatt: other 402 payment required is quota", classify("neuralwatt", "keys", "402 Payment Required"), {
 	action: "quota",
@@ -297,14 +297,14 @@ is("openai: 429 insufficient_quota bare on keys is persistent quota", classify("
 	persistentExhaust: true,
 });
 is(
-	"openai: 429 subscription_sharing_usage_limit_exceeded on accounts is non-persistent quota",
+	"openai: 429 subscription_sharing_usage_limit_exceeded on accounts is non-persistent rate-limited",
 	classify("openai", "oauth", "429 subscription_sharing_usage_limit_exceeded"),
-	{ action: "quota", status: 429, persistentExhaust: false },
+	{ action: "rate-limited", status: 429, persistentExhaust: false },
 );
 is(
-	"openai: 429 subscription_sharing_workplace_individual_usage_limit_exceeded on accounts is non-persistent quota",
+	"openai: 429 subscription_sharing_workplace_individual_usage_limit_exceeded on accounts is non-persistent rate-limited",
 	classify("openai", "oauth", "429 subscription_sharing_workplace_individual_usage_limit_exceeded"),
-	{ action: "quota", status: 429, persistentExhaust: false },
+	{ action: "rate-limited", status: 429, persistentExhaust: false },
 );
 is("openai: generic 429 on keys is rate-limited", classify("openai", "keys", "429 rate_limit_exceeded"), {
 	action: "rate-limited",
@@ -582,10 +582,10 @@ is(
 			persistentExhaust: true,
 		});
 	}
-	is("generic: explicit depletion still wins over an RPM 429", classify("gemini", "keys", "429 requests per minute exceeded; insufficient credit balance"), {
-		action: "quota",
+	is("generic: RPM 429 with prose credit-balance wording stays rate-limited", classify("gemini", "keys", "429 requests per minute exceeded; insufficient credit balance"), {
+		action: "rate-limited",
 		status: 429,
-		persistentExhaust: true,
+		persistentExhaust: false,
 	});
 }
 
@@ -697,15 +697,15 @@ is(
 		status: 402,
 		persistentExhaust: true,
 	});
-	is("generic: insufficient credits inside a 429 still exhausts keys", classify("gemini", "keys", "429 requests per minute exceeded; insufficient credits"), {
-		action: "quota",
+	is("generic: insufficient-credits prose inside a 429 stays rate-limited", classify("gemini", "keys", "429 requests per minute exceeded; insufficient credits"), {
+		action: "rate-limited",
 		status: 429,
-		persistentExhaust: true,
+		persistentExhaust: false,
 	});
-	is("generic: no credits remaining inside a 429 still exhausts keys", classify("gemini", "keys", "429 requests per minute exceeded; no credits remaining"), {
-		action: "quota",
+	is("generic: no-credits-remaining prose inside a 429 stays rate-limited", classify("gemini", "keys", "429 requests per minute exceeded; no credits remaining"), {
+		action: "rate-limited",
 		status: 429,
-		persistentExhaust: true,
+		persistentExhaust: false,
 	});
 	is("generic: payment required outside a 429 still exhausts keys", classify("gemini", "keys", "payment required"), {
 		action: "quota",
@@ -821,21 +821,31 @@ is(
 
 // --- v0.2.2 OpenAI / OpenAI Codex 429 billing codes and non-rotatable 403 policies
 {
-	const billingCodes = [
-		"credit_balance_exhausted",
-		"billing_not_active",
+	const genuineBillingCodes = ["credit_balance_exhausted", "billing_not_active", "insufficient_quota"];
+	const scopedCapCodes = [
 		"api_key_spend_limit_exceeded",
 		"project_spend_limit_exceeded",
 		"organization_spend_limit_exceeded",
 		"organization_usage_limit_exceeded",
 		"billing_hard_limit_reached",
-		"insufficient_quota",
 	];
-	for (const code of billingCodes) {
+	for (const code of genuineBillingCodes) {
 		is(`openai: 429 ${code} is persistent quota on keys`, classify("openai", "keys", `429 ${code}`), {
 			action: "quota",
 			status: 429,
 			persistentExhaust: true,
+		});
+		is(`openai-codex: 429 ${code} is quota`, classify("openai-codex", "oauth", `429 ${code}`), {
+			action: "quota",
+			status: 429,
+			persistentExhaust: false,
+		});
+	}
+	for (const code of scopedCapCodes) {
+		is(`openai: 429 ${code} is non-persistent rate-limited on keys`, classify("openai", "keys", `429 ${code}`), {
+			action: "rate-limited",
+			status: 429,
+			persistentExhaust: false,
 		});
 		is(`openai-codex: 429 ${code} is quota`, classify("openai-codex", "oauth", `429 ${code}`), {
 			action: "quota",
@@ -854,9 +864,9 @@ is(
 		persistentExhaust: false,
 	});
 	is(
-		"openai: 429 JSON spend-limit code is quota",
+		"openai: 429 JSON scoped spend-limit code is rate-limited",
 		classify("openai", "keys", 'OpenAI API error (429): {"message":"limit","type":"insufficient_quota","param":null,"code":"api_key_spend_limit_exceeded"}'),
-		{ action: "quota", status: 429, persistentExhaust: true },
+		{ action: "rate-limited", status: 429, persistentExhaust: false },
 	);
 }
 
@@ -1067,27 +1077,31 @@ is(
 {
 	const anthropic429Spend =
 		'429 {"type":"error","error":{"type":"rate_limit_error","message":"You have reached your API usage limits.","details":{"error_code":"enforced_spend_limit_reached"}}}';
-	is("anthropic: 429 enforced_spend_limit_reached is quota", classify("anthropic", "keys", anthropic429Spend), {
-		action: "quota",
+	is("anthropic: 429 enforced_spend_limit_reached is rate-limited", classify("anthropic", "keys", anthropic429Spend), {
+		action: "rate-limited",
 		status: 429,
-		persistentExhaust: true,
+		persistentExhaust: false,
 	});
-	is("anthropic: statusless contract_spend_limit_reached is quota", classify("anthropic", "keys", '{"type":"error","error":{"type":"rate_limit_error","details":{"error_code":"contract_spend_limit_reached"}}}'), {
-		action: "quota",
+	is("anthropic: statusless contract_spend_limit_reached is rate-limited", classify("anthropic", "keys", '{"type":"error","error":{"type":"rate_limit_error","details":{"error_code":"contract_spend_limit_reached"}}}'), {
+		action: "rate-limited",
 		status: 429,
-		persistentExhaust: true,
+		persistentExhaust: false,
 	});
 	for (const message of [
 		'400 {"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified API usage limits. You will regain access on 2027-01-01."}}',
 		'400 {"type":"error","error":{"type":"invalid_request_error","message":"You have reached your workspace API usage limits."}}',
-		'400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}',
 	]) {
-		is(`anthropic: 400 spend or credit limit is quota: ${message}`, classify("anthropic", "keys", message), {
-			action: "quota",
+		is(`anthropic: 400 usage limit is rate-limited: ${message}`, classify("anthropic", "keys", message), {
+			action: "rate-limited",
 			status: 400,
-			persistentExhaust: true,
+			persistentExhaust: false,
 		});
 	}
+	is(
+		"anthropic: 400 credit balance too low is quota",
+		classify("anthropic", "keys", '400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}'),
+		{ action: "quota", status: 400, persistentExhaust: true },
+	);
 	is("anthropic: 402 billing_error is quota", classify("anthropic", "keys", '402 {"type":"error","error":{"type":"billing_error"}}'), {
 		action: "quota",
 		status: 402,
@@ -1153,8 +1167,8 @@ is(
 			persistentExhaust: false,
 		});
 	}
-	is("anthropic: oauth pool spend cap quota is non-persistent", classify("anthropic", "oauth", anthropic429Spend), {
-		action: "quota",
+	is("anthropic: oauth pool spend cap is non-persistent rate-limited", classify("anthropic", "oauth", anthropic429Spend), {
+		action: "rate-limited",
 		status: 429,
 		persistentExhaust: false,
 	});
@@ -1373,10 +1387,10 @@ is(
 		status: 402,
 		persistentExhaust: true,
 	});
-	is("google: 429 monthly spending cap is quota", classify("google", "keys", googleBody({ code: 429, message: "Your project has exceeded its monthly spending cap.", status: "RESOURCE_EXHAUSTED" })), {
-		action: "quota",
+	is("google: 429 monthly spending cap is rate-limited", classify("google", "keys", googleBody({ code: 429, message: "Your project has exceeded its monthly spending cap.", status: "RESOURCE_EXHAUSTED" })), {
+		action: "rate-limited",
 		status: 429,
-		persistentExhaust: true,
+		persistentExhaust: false,
 	});
 	is("google: FREE_TIER_VERIFICATION_REQUIRED is ignored", classify("google", "keys", googleBody({ code: 403, message: "Project 1 must be verified before it can use the Gemini API Free tier.", status: "PERMISSION_DENIED", details: detailsWith({ reason: "FREE_TIER_VERIFICATION_REQUIRED" }) })), {
 		action: "ignore",
@@ -1483,27 +1497,46 @@ is(
 
 // --- xai adapter
 {
-	for (const phrase of [
+	const xaiGenuinePhrases = [
 		"Your team 123 has either used all available credits or reached its monthly spending limit.",
 		"used all available credits",
-		"all available credits",
-		"reached its monthly spending limit",
-		"spending limit reached",
-		"purchase more credits",
-		"raise your spending limit",
 		"You have run out of credits",
 		"out of credits",
 		"You have either run out of available resources or do not have an active Grok subscription.",
-		"you need a Grok subscription",
-		"personal-team-blocked:spending-limit",
 		"subscription:free-usage-exhausted",
 		"Your newly created team doesn't have any credits",
 		"Your team does not have any credits",
-	]) {
-		is(`xai: explicit credit/entitlement exhaustion is quota: ${phrase}`, classify("xai", "keys", `xai API error (403): 403 "${phrase}"`), {
+	];
+	for (const phrase of xaiGenuinePhrases) {
+		is(`xai: explicit credit exhaustion is quota: ${phrase}`, classify("xai", "keys", `xai API error (403): 403 "${phrase}"`), {
 			action: "quota",
 			status: 403,
 			persistentExhaust: true,
+		});
+	}
+	const xaiPeriodicPhrases = [
+		"reached its monthly spending limit",
+		"spending limit reached",
+		"personal-team-blocked:spending-limit",
+	];
+	for (const phrase of xaiPeriodicPhrases) {
+		is(`xai: periodic spending cap is rate-limited: ${phrase}`, classify("xai", "keys", `xai API error (403): 403 "${phrase}"`), {
+			action: "rate-limited",
+			status: 403,
+			persistentExhaust: false,
+		});
+	}
+	const xaiNonBillingPhrases = [
+		"all available credits",
+		"purchase more credits",
+		"raise your spending limit",
+		"you need a Grok subscription",
+	];
+	for (const phrase of xaiNonBillingPhrases) {
+		is(`xai: billing upsell/subscription wording is unauthorized: ${phrase}`, classify("xai", "keys", `xai API error (403): 403 "${phrase}"`), {
+			action: "unauthorized",
+			status: 403,
+			persistentExhaust: false,
 		});
 	}
 	is("xai: 429 credit exhaustion remains quota", classify("xai", "keys", 'xai API error (429): 429 "Your team has used all available credits or reached its monthly spending limit."'), {
@@ -1721,6 +1754,237 @@ is(
 		persistentExhaust: false,
 		cooldownMs: (v) => v === WEEK_MS,
 	});
+}
+
+// --- v0.2.3 exhaustion/attribution hardening (H1-H4, M1)
+{
+	// H1: status-guarded depletion fallbacks and complete negation stripping.
+	is("H1: generic 400 billing wording is ignored", classify("groq", "keys", "400 Bad Request: insufficient credits for this prompt"), {
+		action: "ignore",
+		status: 400,
+		persistentExhaust: false,
+	});
+	is("H1: generic 500 out-of-budget wording is ignored", classify("together", "keys", "500 Internal Error: out of budget"), {
+		action: "ignore",
+		status: 500,
+		persistentExhaust: false,
+	});
+	is("H1: generic statusless request-size hold is ignored before depletion", classify("custom", "keys", "insufficient credits: requires more credits, or fewer max_tokens (temporary hold)"), {
+		action: "ignore",
+		status: 402,
+		persistentExhaust: false,
+	});
+	is("H1: generic 429 transient limit with insufficient_credits stays rate-limited", classify("custom", "keys", "429 rate limit exceeded: insufficient_credits — upgrade plan"), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+	});
+	is("H1: generic 429 transient limit with structured insufficient_quota stays quota", classify("custom", "keys", "429 rate limit exceeded: insufficient_quota"), {
+		action: "quota",
+		status: 429,
+		persistentExhaust: true,
+	});
+	is("H1: generic expanded negation strips out-of-budget wording", classify("custom", "keys", "not out of budget"), {
+		action: "ignore",
+		status: 0,
+		persistentExhaust: false,
+	});
+	is("H1: generic expanded negation strips credit-balance wording", classify("custom", "keys", "not credit balance is too low"), {
+		action: "ignore",
+		status: 0,
+		persistentExhaust: false,
+	});
+	is("H1: neuralwatt 400 payment-required flag is ignored", classify("neuralwatt", "keys", "400 Bad Request: payment required flag missing"), {
+		action: "ignore",
+		status: 400,
+		persistentExhaust: false,
+	});
+	is("H1: neuralwatt 400 negated payment-required is ignored", classify("neuralwatt", "keys", "400 Error: not payment required"), {
+		action: "ignore",
+		status: 400,
+		persistentExhaust: false,
+	});
+	is("H1: openai 400 quoted insufficient_quota is ignored", classify("openai", "keys", "400 Bad Request: field references insufficient_quota"), {
+		action: "ignore",
+		status: 400,
+		persistentExhaust: false,
+	});
+	is("H1: openai 429 negated insufficient_quota stays rate-limited", classify("openai", "keys", "429 Rate limit exceeded: not insufficient_quota"), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+	});
+	is("H1: google 400 quoted prepay depletion is ignored", classify("google", "keys", "400 invalid argument: mentions prepayment credits are depleted"), {
+		action: "ignore",
+		status: 400,
+		persistentExhaust: false,
+	});
+	is("H1: openrouter statusless negated payment_required is ignored", classify("openrouter", "keys", "error: not payment_required"), {
+		action: "ignore",
+		status: 0,
+		persistentExhaust: false,
+	});
+	is("H1: deepseek statusless negated insufficient balance is ignored", classify("deepseek", "keys", "error: not insufficient balance"), {
+		action: "ignore",
+		status: 0,
+		persistentExhaust: false,
+	});
+	is("H1: xai 403 negated out-of-credits is unauthorized", classify("xai", "keys", 'xai API error (403): 403 "Error: not out of credits"'), {
+		action: "unauthorized",
+		status: 403,
+		persistentExhaust: false,
+	});
+
+	// H2: resetting/periodic/scoped caps are non-persistent rate limits.
+	is(
+		"H2: anthropic 429 enforced_spend_limit_reached is rate-limited",
+		classify("anthropic", "keys", '429 {"type":"error","error":{"type":"rate_limit_error","message":"You have reached your API usage limits.","details":{"error_code":"enforced_spend_limit_reached"}}}'),
+		{ action: "rate-limited", status: 429, persistentExhaust: false },
+	);
+	is(
+		"H2: anthropic statusless contract_spend_limit_reached is rate-limited",
+		classify("anthropic", "keys", '{"type":"error","error":{"type":"rate_limit_error","details":{"error_code":"contract_spend_limit_reached"}}}'),
+		{ action: "rate-limited", status: 429, persistentExhaust: false },
+	);
+	is(
+		"H2: anthropic 400 usage limit with reset date is rate-limited with cooldown",
+		classify("anthropic", "keys", '400 {"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified API usage limits. You will regain access on 2027-01-01 at 00:00 UTC."}}'),
+		{
+			action: "rate-limited",
+			status: 400,
+			persistentExhaust: false,
+			cooldownMs: (value) => typeof value === "number" && value > 0 && value <= 7 * 24 * 60 * MINUTE,
+		},
+	);
+	is(
+		"H2: anthropic 400 workspace usage limit is rate-limited",
+		classify("anthropic", "keys", '400 {"type":"error","error":{"type":"invalid_request_error","message":"You have reached your workspace API usage limits."}}'),
+		{ action: "rate-limited", status: 400, persistentExhaust: false },
+	);
+	is(
+		"H2: anthropic 400 credit balance too low remains quota",
+		classify("anthropic", "keys", '400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}'),
+		{ action: "quota", status: 400, persistentExhaust: true },
+	);
+	for (const code of [
+		"project_spend_limit_exceeded",
+		"organization_spend_limit_exceeded",
+		"organization_usage_limit_exceeded",
+		"api_key_spend_limit_exceeded",
+		"billing_hard_limit_reached",
+	]) {
+		is(`H2: openai 429 ${code} is non-persistent rate-limited`, classify("openai", "keys", `429 ${code}`), {
+			action: "rate-limited",
+			status: 429,
+			persistentExhaust: false,
+		});
+	}
+	is("H2: openai 429 subscription sharing cap is non-persistent rate-limited", classify("openai", "keys", "429 subscription_sharing_usage_limit_exceeded"), {
+		action: "rate-limited",
+		status: 429,
+		persistentExhaust: false,
+	});
+	is(
+		"H2: openai scoped cap with resets_at carries cooldown",
+		classify("openai", "keys", `429 project_spend_limit_exceeded {"resets_at":${Date.now() + 30 * MINUTE}}`),
+		{
+			action: "rate-limited",
+			status: 429,
+			persistentExhaust: false,
+			cooldownMs: (value) => typeof value === "number" && value > 29 * MINUTE && value <= 30 * MINUTE + 5000,
+		},
+	);
+	is("H2: openai credit_balance_exhausted remains persistent quota", classify("openai", "keys", "429 credit_balance_exhausted"), {
+		action: "quota",
+		status: 429,
+		persistentExhaust: true,
+	});
+	is(
+		"H2: google monthly spending cap is rate-limited",
+		classify("google", "keys", JSON.stringify({ error: { code: 429, message: "Your project has exceeded its monthly spending cap.", status: "RESOURCE_EXHAUSTED" } })),
+		{ action: "rate-limited", status: 429, persistentExhaust: false },
+	);
+	is(
+		"H2: neuralwatt API key allowance reached is rate-limited",
+		classify("neuralwatt", "keys", "402 API key allowance reached. Increase the limit in your dashboard."),
+		{ action: "rate-limited", status: 402, persistentExhaust: false },
+	);
+	is(
+		"H2: neuralwatt session spending cap is rate-limited",
+		classify("neuralwatt", "keys", '402 {"error":{"message":"Session spending cap reached.","code":"payment_required"}}'),
+		{ action: "rate-limited", status: 402, persistentExhaust: false },
+	);
+	is(
+		"H2: neuralwatt monthly overage spending limit is rate-limited",
+		classify("neuralwatt", "keys", "402 Monthly overage spending limit reached."),
+		{ action: "rate-limited", status: 402, persistentExhaust: false },
+	);
+	is(
+		"H2: xai monthly spending limit is rate-limited",
+		classify("xai", "keys", 'xai API error (403): 403 "Your team has reached its monthly spending limit."'),
+		{ action: "rate-limited", status: 403, persistentExhaust: false },
+	);
+	is(
+		"H2: xai personal-team spending-limit block is rate-limited",
+		classify("xai", "keys", 'xai API error (403): 403 "personal-team-blocked:spending-limit"'),
+		{ action: "rate-limited", status: 403, persistentExhaust: false },
+	);
+
+	// H3: tightened xAI billing matching.
+	for (const message of [
+		"429 Rate limit reached. Purchase more credits to increase your rate limit.",
+		"429 Too many requests. Check your spending limit settings.",
+	]) {
+		is(`H3: xai 429 upsell stays rate-limited: ${message}`, classify("xai", "keys", message), {
+			action: "rate-limited",
+			status: 429,
+			persistentExhaust: false,
+		});
+	}
+	is("H3: xai subscription-gated 403 is unauthorized, not quota", classify("xai", "keys", 'xai API error (403): 403 "This model requires an active Grok subscription."'), {
+		action: "unauthorized",
+		status: 403,
+		persistentExhaust: false,
+	});
+	is("H3: xai bare all-available-credits 403 is unauthorized, not quota", classify("xai", "keys", 'xai API error (403): 403 "all available credits"'), {
+		action: "unauthorized",
+		status: 403,
+		persistentExhaust: false,
+	});
+
+	// H4: Fireworks low-balance variants and explicit empty wording.
+	for (const message of [
+		'402 {"type":"error","error":{"type":"billing_error","message":"Your account balance is low. Please add credits to continue."}}',
+		"402 Your balance is getting low. Requests may be rate limited.",
+		"402 Your account balance is low and requests are being rate limited.",
+	]) {
+		is(`H4: fireworks low-balance variant stays rate-limited: ${message}`, classify("fireworks", "keys", message), {
+			action: "rate-limited",
+			status: 402,
+			persistentExhaust: false,
+			reason: "402 low balance — rate limited",
+		});
+	}
+	for (const message of [
+		"402 Your balance is $0.00; requests are rate limited.",
+		"402 Your credits have been exhausted.",
+		"402 credits are exhausted",
+	]) {
+		is(`H4: fireworks explicit empty wording remains quota: ${message}`, classify("fireworks", "keys", message), {
+			action: "quota",
+			status: 402,
+			persistentExhaust: true,
+		});
+	}
+
+	// M1: OpenRouter prose reset phrasing.
+	for (const phrase of ["monthly", "daily", "weekly", "hourly", "tomorrow", "in 30 minutes"]) {
+		is(`M1: openrouter key limit with resets ${phrase} is rate-limited`, classify("openrouter", "keys", `403 openrouter_key_limit exceeded; resets ${phrase}`), {
+			action: "rate-limited",
+			status: 403,
+			persistentExhaust: false,
+		});
+	}
 }
 console.log(`\n${checks - failures}/${checks} adapter checks pass`);
 if (failures > 0) process.exit(1);

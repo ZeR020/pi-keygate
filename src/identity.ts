@@ -50,7 +50,6 @@ const DECODED_FIELDS = ["access", "id_token"];
  */
 const STRONG_CLAIM_KEYS = ["sub", "accountId", "userID", "machineID", "projectId"];
 const WEAK_CLAIM_KEYS = ["email", "preferred_username", "upn"];
-const CLAIM_KEYS = [...STRONG_CLAIM_KEYS, ...WEAK_CLAIM_KEYS];
 
 /** Credential fields that name an account directly, with no decoding. */
 const BLOB_PATHS = ["accountId", "projectId", "userID", "machineID"];
@@ -170,10 +169,6 @@ export function resolveUserPath(credential: OAuthCredential, identityPath: strin
 	return { value: found, source, via: spec };
 }
 
-/** Read one credential's identity through a given path. */
-function identityVia(credential: OAuthCredential, via: string): string | undefined {
-	return resolveUserPath(credential, via)?.value;
-}
 
 // -----------------------------------------------------------------------------
 // Automatic detection
