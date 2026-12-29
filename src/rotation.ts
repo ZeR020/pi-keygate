@@ -54,10 +54,6 @@ function availableAt(state: KeyState): number {
 	return Math.max(state.cooldownUntil, state.overloadedUntil, state.quotaExhaustedUntil ?? 0);
 }
 
-/** True when this key's provider is currently marked overloaded. */
-export function isOverloaded(state: KeyState, now: number): boolean {
-	return state.overloadedUntil !== 0 && state.overloadedUntil > now;
-}
 
 /** Mark a key as bad for `cooldownMs`. */
 export function markBad(
@@ -278,12 +274,6 @@ export function compareQuotaUrgency(
 	);
 }
 
-/**
- * `quota-first`: rank available entries by urgency of their primary bucket.
- * Windows sort by resetAt ASC then fullness; balances by remaining DESC after
- * windows; spent buckets are skipped. Ties rotate forward from currentIndex.
- * No rankable reading degrades to round-robin from the next slot.
- */
 /** Whether a spent `balance` exclusion is old enough that a top-up may have made it stale. */
 export function isStaleSpentBalance(state: KeyState, now: number): boolean {
 	const bucket = enforcementBucket(state.quota);
@@ -292,6 +282,12 @@ export function isStaleSpentBalance(state: KeyState, now: number): boolean {
 	return observedAt !== undefined && now - observedAt >= EXHAUSTION_CAP_MS;
 }
 
+/**
+ * `quota-first`: rank available entries by urgency of their primary bucket.
+ * Windows sort by resetAt ASC then fullness; balances by remaining DESC after
+ * windows; spent buckets are skipped. Ties rotate forward from currentIndex.
+ * No rankable reading degrades to round-robin from the next slot.
+ */
 function pickQuotaFirst(
 	states: KeyState[],
 	currentIndex: number,
@@ -302,23 +298,44 @@ function pickQuotaFirst(
 		let bestWindow: WindowUrgency | undefined;
 		let bestBalanceIdx = -1;
 		let bestBalanceRemaining = Number.NEGATIVE_INFINITY;
+		let bestStaleBalanceIdx = -1;
+		let bestStaleBalanceRemaining = Number.NEGATIVE_INFINITY;
+		let bestUnprobedIdx = -1;
+		const betterByRotation = (index: number, incumbent: number): boolean =>
+			incumbent < 0 ||
+			rotationRank(index, currentIndex, states.length) <
+				rotationRank(incumbent, currentIndex, states.length);
 		for (let i = 0; i < states.length; i++) {
 			const s = states[i];
 			if (!s || !isAvailable(s, now)) continue;
 			if (skipLeased && (leased?.has(i) ?? false)) continue;
 			// Selection is enforcement: only the bucket the config nominated ranks or excludes.
 			const bucket = enforcementBucket(s.quota);
-			if (!bucket) continue;
-			if (isBucketSpent(bucket) && !isStaleSpentBalance(s, now)) continue;
+			if (!bucket) {
+				if (betterByRotation(i, bestUnprobedIdx)) bestUnprobedIdx = i;
+				continue;
+			}
+			const spent = isBucketSpent(bucket);
+			if (spent && !isStaleSpentBalance(s, now)) continue;
+			if (spent) {
+				if (bucket.kind !== "balance") continue;
+				const remaining = bucket.remaining;
+				if (remaining === undefined) continue;
+				const better =
+					remaining > bestStaleBalanceRemaining ||
+					(remaining === bestStaleBalanceRemaining && betterByRotation(i, bestStaleBalanceIdx));
+				if (better) {
+					bestStaleBalanceRemaining = remaining;
+					bestStaleBalanceIdx = i;
+				}
+				continue;
+			}
 			if (bucket.kind === "balance") {
 				const remaining = bucket.remaining;
 				if (remaining === undefined) continue;
 				const better =
 					remaining > bestBalanceRemaining ||
-					(remaining === bestBalanceRemaining &&
-						bestBalanceIdx >= 0 &&
-						rotationRank(i, currentIndex, states.length) <
-							rotationRank(bestBalanceIdx, currentIndex, states.length));
+					(remaining === bestBalanceRemaining && betterByRotation(i, bestBalanceIdx));
 				if (better) {
 					bestBalanceRemaining = remaining;
 					bestBalanceIdx = i;
@@ -347,7 +364,10 @@ function pickQuotaFirst(
 						rotationRank(bestWindow.index, currentIndex, states.length));
 			if (better) bestWindow = urgency;
 		}
-		return bestWindow !== undefined ? bestWindow.index : bestBalanceIdx;
+		if (bestWindow !== undefined) return bestWindow.index;
+		if (bestBalanceIdx >= 0) return bestBalanceIdx;
+		if (bestUnprobedIdx >= 0) return bestUnprobedIdx;
+		return bestStaleBalanceIdx;
 	};
 
 	const free = pick(true);

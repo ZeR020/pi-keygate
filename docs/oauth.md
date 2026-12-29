@@ -227,7 +227,7 @@ skipped when unchanged, and never writes tokens or key values.
 
 Keygate persists the active name on every switch and resumes there next session (falling forward
 past cooled/exhausted entries). `/keygate reset` clears active pointers and API-key overlays,
-records what pi holds for accounts pools — without writing to pi's credential store —,
+records what pi holds for accounts pools (without writing to pi's credential store),
 releases leases, and pauses routing; it also clears active pointers in state while **preserving**
-session resumes routing and still skips exhausted keys. Re-enable depleted keys explicitly with
-`/keygate enable <provider> [name|--all]` or the TUI.
+exhausted records. A new session resumes routing and still skips exhausted keys. Re-enable depleted
+keys explicitly with `/keygate enable <provider> [name|--all]` or the TUI.

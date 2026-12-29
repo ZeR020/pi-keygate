@@ -342,7 +342,7 @@ export function buildEntryViews(snapshot: TuiSnapshot, providerId: string, now: 
 
 	if (runtime) {
 		const onLogin = runtime.installed?.name === STORED_LOGIN_NAME;
-		const rows = (runtime.keys ?? []).map((entry, index) =>
+		const rows = (runtime.keys ?? []).map((entry) =>
 			toEntryView({
 				name: entry.name,
 				kind: runtime.kind,
@@ -1604,7 +1604,7 @@ function poolCountsPieces(item: DiscoveredProviderItem, available: number): Piec
 	];
 }
 
-/** The source in effect as a short label: `auth.json`, `pool: <entry>`, or a bare legacy name. */
+/** The source in effect as a short label: `auth.json` or `pool: <entry>`. */
 function activeSourceText(item: DiscoveredProviderItem): string | undefined {
 	if (item.activeSource === "login") return "auth.json";
 	if (item.activeSource === "pool") return item.activeName === undefined ? "pool" : `pool: ${cleanText(item.activeName)}`;
@@ -2982,21 +2982,6 @@ function buildBoard(surface: Surface, snapshot: TuiSnapshot, view: TuiViewState,
 	}
 }
 
-/** Body lines for one screen, each exactly the shell content lane and within the budget. */
-function renderBoard(surface: Surface, snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
-	const geo = geometry(opts.width, (opts.frameHeight ?? opts.height) >= CARDS_MIN_HEIGHT || view.dialog !== undefined);
-	const board = buildBoard(surface, snapshot, view, geo);
-	return drawBody(board.groups, geo, opts.theme, Math.max(0, Math.floor(opts.height)), {
-		headings: opts.headings ?? true,
-		spacers: opts.spacers ?? true,
-		collapse: opts.collapse ?? false,
-		pad: (opts.frameHeight ?? opts.height) >= ROOMY_MIN_HEIGHT,
-	});
-}
-
-function renderBody(snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
-	return renderBoard(surfaceOf(view), snapshot, view, opts);
-}
 
 function clampFrame(lines: readonly string[], height: number): string[] {
 	if (lines.length <= height) return [...lines];
@@ -3089,29 +3074,6 @@ export function renderTui(snapshot: TuiSnapshot, view: TuiViewState, opts: Rende
 	return clampFrame(lines, frameHeight);
 }
 
-export function renderPoolsList(snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
-	return renderBoard("pools", snapshot, view, opts);
-}
-
-export function renderDetailView(snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
-	return renderBoard("detail", snapshot, view, opts);
-}
-
-export function renderAddProvider(snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
-	return renderBoard("add", snapshot, view, opts);
-}
-
-export function renderKindChooser(snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
-	return renderBoard("kind", snapshot, view, opts);
-}
-
-export function renderTriggersTab(snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
-	return renderBoard("triggers", snapshot, view, opts);
-}
-
-export function renderSettingsTab(snapshot: TuiSnapshot, view: TuiViewState, opts: RenderOptions): string[] {
-	return renderBoard("settings", snapshot, view, opts);
-}
 
 // ---------------------------------------------------------------------------
 // Session: the view state and the controller work behind every card

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Focused Wave 7 regression tests: findings #1, #2, #3, #6, #7, #10, #11, #12.
+// Focused regression tests: findings #1, #2, #3, #6, #7, #10, #11, #12.
 // Run: node test/unit-regressions.mjs
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -533,6 +533,7 @@ try {
 			activeProvider: "fireworks",
 		});
 		await first.call("session_start", { type: "session_start", reason: "start" });
+		await first.call("before_provider_request", { type: "before_provider_request", payload: {} });
 		await first.call("message_end", errorMessage("fireworks", "402 Payment Required"));
 		const stateAfter = readState(files.stateFile);
 		const record = stateAfter?.providers?.fireworks?.exhausted?.A;
@@ -598,6 +599,7 @@ try {
 			activeProvider: "fireworks",
 		});
 		await mock.call("session_start", { type: "session_start", reason: "start" });
+		await mock.call("before_provider_request", { type: "before_provider_request", payload: {} });
 		await mock.call("message_end", errorMessage("fireworks", "401 Unauthorized"));
 		const firstContinue = await mock.call(
 			"agent_before_settle",
@@ -605,6 +607,7 @@ try {
 		);
 		check("#10 first turn gets its continuation", firstContinue?.continue === true, JSON.stringify(firstContinue));
 		await mock.call("before_agent_start", { type: "before_agent_start" });
+		await mock.call("before_provider_request", { type: "before_provider_request", payload: {} });
 		await mock.call("message_end", errorMessage("fireworks", "401 Unauthorized"));
 		const secondContinue = await mock.call(
 			"agent_before_settle",
@@ -737,5 +740,5 @@ try {
 	rmSync(baseDir, { recursive: true, force: true });
 }
 
-console.log(`\n${checks - failures}/${checks} wave 7 regression checks pass`);
+console.log(`\n${checks - failures}/${checks} regression checks pass`);
 if (failures > 0) process.exit(1);

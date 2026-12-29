@@ -774,9 +774,6 @@ export function leaseDir(): string {
 	return path.join(getAgentDir(), "extensions", LEASE_DIR_NAME);
 }
 
-export function configSearchPaths(): string[] {
-	return [configPath()];
-}
 
 export function loadConfig(): KeyGateConfig {
 	const file = configPath();

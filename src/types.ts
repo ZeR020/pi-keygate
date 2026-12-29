@@ -90,7 +90,6 @@ export interface KeyGateState {
 }
 
 export type RotationReason = "rate-limited" | "unauthorized" | "quota" | "refresh-failed";
-export type ProviderEventReason = RotationReason | "overloaded";
 export type ErrorAction = RotationReason | "overloaded" | "ignore";
 
 export interface ErrorClassification {

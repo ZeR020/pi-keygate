@@ -34,10 +34,13 @@ src/
   tui.ts            3-tab interactive TUI (Pools / Triggers / Settings)
 docs/               user and developer documentation
 test/
-  fake-openai-server.mjs  scriptable OpenAI-compatible test endpoint
-  run.mjs                 end-to-end test suite
-  fixture/                isolated agent dir and provider fixtures
-  unit-*.mjs              focused unit test suites
+  fake-openai-server.mjs          scriptable OpenAI-compatible test endpoint
+  oauth-cases.mjs                 OAuth end-to-end test cases (loaded by run.mjs)
+  oauth-fixture-smoke.mjs         standalone manual OAuth fixture smoke check
+  verify-runtime-credentials.mjs  credential-store runtime probe
+  run.mjs                         end-to-end test suite
+  fixture/                        isolated agent dir and provider fixtures
+  unit-*.mjs                      focused unit test suites
 schema.json         JSON Schema for pi-keygate.json
 ```
 
@@ -56,6 +59,7 @@ schema.json         JSON Schema for pi-keygate.json
 - `test/unit-identity.mjs` — credential attribution and tripwire
 - `test/unit-quota.mjs` — quota parsing, formatting, probing, caching
 - `test/unit-regressions.mjs` — security, concurrency, and edge-case regressions
+- `test/fake-openai-server.mjs --selftest` — fake endpoint self-check
 - `test/run.mjs` — end-to-end suite against real pi and `fake-openai-server.mjs`
 
 Useful runner flags: `node test/run.mjs <filter>`, `--verbose`, `--keep-open`. Nothing in the suite
@@ -75,5 +79,7 @@ modifies `~/.pi/agent/auth.json` — `test/run.mjs` verifies its SHA-256 before 
 ## Publishing
 
 CI (`.github/workflows/ci.yml`) runs typecheck, `npm test`, and `npm run test:probe` on pushes and
-pull requests. Tag pushes (`v*`) run `.github/workflows/publish.yml` to verify typecheck and tag
-version; npm Trusted Publishing is gated behind `ENABLE_NPM_PUBLISH=true`.
+pull requests. Tag pushes (`v*`) and manual `workflow_dispatch` runs (with optional `tag` input)
+execute `.github/workflows/publish.yml`, which gates publishing on typecheck, `npm test`,
+`test:probe`, `npm pack --dry-run --json`, and tag/version parity; npm publishing is gated behind
+`ENABLE_NPM_PUBLISH=true` and supports both `NPM_TOKEN` and Trusted Publishing (OIDC).

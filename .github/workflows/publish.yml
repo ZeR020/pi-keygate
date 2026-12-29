@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to publish (e.g. v0.2.2)"
+        description: "Existing release tag to publish (e.g. vX.Y.Z)"
         required: false
         type: string
 
@@ -31,7 +31,7 @@ jobs:
           # No registry-url here: this job only verifies, it never publishes, so
           # it has no use for npm auth.
           package-manager-cache: false
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       # The package's own scripts, so what is verified here is exactly what
       # `npm run ...` runs on a developer's machine. tsc comes from the install
       # above — the package's own devDependency, never a registry lookalike.

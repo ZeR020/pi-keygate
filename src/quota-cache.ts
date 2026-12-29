@@ -1,8 +1,10 @@
 // quota-cache.ts — shared on-disk quota readings across pi sessions.
 //
-// Two files per entry in the leases dir (name-keyed via safeName; no secrets):
-//   <provider>.<entry>.quota-cache.json   last attempt / snapshot
-//   <provider>.<entry>.quota-claim        exclusive probe claim
+// Files per entry in the leases dir (name-keyed via safeName; no secrets):
+//   <provider>.<entry>.quota-cache.json          last attempt / snapshot
+//   <provider>.<entry>.quota-cache.json.save-lock exclusive save lock
+//   <provider>.<entry>.quota-claim               exclusive probe claim
+// plus transient .reclaim guard files during stale recovery.
 // IO only and best-effort; records hold the endpoint origin (never resolved URL).
 import * as fs from "node:fs";
 import { createHash } from "node:crypto";
@@ -35,13 +37,12 @@ export interface QuotaCacheRecord {
 	snapshot?: QuotaSnapshot;
 	/** Epoch ms of the last attempt, success or failure. */
 	attemptedAt: number;
-	/** Diagnostic only; nothing reads it back. */
+	/** Diagnostic only; load() reads it back but callers do not consume it. */
 	error?: string;
 	/** Epoch ms the provider said to stop asking until, when the last attempt was a 429 that said so. */
 	retryAfterUntil?: number;
 }
 
-export type { ClaimResult };
 
 const RECORD_VERSION = 2;
 const RECORD_SUFFIX = ".quota-cache.json";

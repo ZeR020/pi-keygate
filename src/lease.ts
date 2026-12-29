@@ -11,7 +11,6 @@ import { acquireReclaimGuard, releaseReclaimGuard } from "./guard.ts";
 import { pidAlive } from "./fs-lock.ts";
 import { leaseDir } from "./config.ts";
 
-export { pidAlive };
 
 /** How long a claim may live before a recycled pid is assumed. */
 const LEASE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
