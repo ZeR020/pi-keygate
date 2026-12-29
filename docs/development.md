@@ -23,8 +23,9 @@ src/
   rotation.ts       entry selection, strategies, and quota urgency
   oauth.ts          pi credential-store install/capture/clearOverlay helpers
   identity.ts       identity attribution and overwrite tripwire
+  fs-lock.ts        shared PID liveness, atomic 0600 writes, and cross-process locks
   lease.ts          cross-process wx leases
-  guard.ts          ownership-safe unique reclaim guards and PID liveness helpers
+  guard.ts          ownership-safe unique reclaim guards
   notification.ts   gated notifications (all/quiet/silent; exhaustion always shown)
   quota.ts          quota parsing, merging, and formatting
   quota-probe.ts    HTTP quota prober

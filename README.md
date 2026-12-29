@@ -18,11 +18,15 @@ Manage multiple API keys and OAuth accounts per provider in [pi](https://pi.dev)
 ## Install
 
 ```bash
-pi install git:github.com/ZeR020/pi-keygate
+pi install npm:pi-keygate
 ```
 
 <details>
-<summary>Install from a local checkout</summary>
+<summary>Install from git or a local checkout</summary>
+
+```bash
+pi install git:github.com/ZeR020/pi-keygate
+```
 
 ```bash
 pi install /path/to/pi-keygate

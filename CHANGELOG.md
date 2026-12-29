@@ -5,6 +5,29 @@ Notable changes to **pi-keygate**.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] — 2026-12-29
+
+### Performance
+
+- **Leaner hot paths:** removed a redundant reclaim-guard cycle from quota-cache saves
+  (pruning now skips records whose live save lock is held), scoped per-turn credential
+  reconciliation and stored-login sync to the active provider while keeping full pool scans
+  on session start, reload, and prepare, and skipped `auth.json` snapshots when no targeted
+  pool needs the overlay view or OAuth takeover guard.
+- **Leaner filesystem I/O:** removed a redundant `chmod` from atomic writes and consolidated
+  cross-process locks, stale-lock recovery, exclusive `0600` temp-file writes, and PID
+  liveness helpers into a shared module.
+
+### Changed
+
+- **Install docs:** `pi install npm:pi-keygate` is now the primary install command; git and
+  local-checkout installs are under collapsible alternatives.
+- Removed unused compatibility types and helpers.
+
+### Docs
+
+- Documented the shared filesystem helper in the development layout.
+
 ## [0.2.2] — 2026-12-28
 
 ### Added

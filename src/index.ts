@@ -1984,11 +1984,12 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		return { kind: "pool", index: attribution.index };
 	}
 
-	async function reconcileCredentials(ctx: ExtensionContext): Promise<number> {
+	async function reconcileCredentials(ctx: ExtensionContext, scope?: string): Promise<number> {
 		if (!storeApi) return 0;
 		let adopted = 0;
 		for (const rt of runtimes.values()) {
 			if (rt.kind !== "oauth") continue;
+			if (scope !== undefined && rt.providerId !== scope) continue;
 			try {
 				const wasInactive = rt.installed === undefined;
 				const live = await captureDrift(rt, undefined, () => ensureOverlayCleared(rt.providerId, ctx));
@@ -2003,9 +2004,9 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	}
 
 	/** The one way in: reconcile what pi holds, then activate what the pools say. */
-	async function reconcileAndActivate(ctx: ExtensionContext): Promise<void> {
-		const adopted = await reconcileCredentials(ctx);
-		await activate(ctx);
+	async function reconcileAndActivate(ctx: ExtensionContext, scope?: string): Promise<void> {
+		const adopted = await reconcileCredentials(ctx, scope);
+		await activate(ctx, scope);
 		if (adopted > 0) announceActivation(ctx);
 	}
 	async function swapToEntry(
@@ -2144,7 +2145,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	async function refreshStoredLogin(
 		rt: ProviderRuntime,
 		ctx: ExtensionContext,
-		snapshot?: StoredCredentialFileSnapshot,
+		getSnapshot?: () => StoredCredentialFileSnapshot,
 	): Promise<"usable" | "benched" | "none" | "unknown" | "oauth"> {
 		if (!storeApi && !storeApiChecked) {
 			credentialsStore(ctx.modelRegistry, undefined);
@@ -2158,7 +2159,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		const overlay = overlayPresent(rt.providerId);
 		const stored: StoredLoginCredential =
 			overlay === true || (overlay === undefined && injected.has(rt.providerId))
-				? (snapshot ?? readStoredCredentialSnapshot()).inspect(rt.providerId)
+				? (getSnapshot?.() ?? readStoredCredentialSnapshot()).inspect(rt.providerId)
 				: await inspectStoredCredential(storeApi, rt.providerId);
 		if (stored.kind === "error") {
 			trace(`login ${rt.providerId} (pi's credential could not be read)`);
@@ -2265,7 +2266,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 	 * `/logout`, a new key or an explicit re-enable must not wait for the next session.
 	 * Returns how many pools this call put on pi's `/login` key.
 	 */
-	async function syncStoredLogins(ctx: ExtensionContext, maySwitch: boolean): Promise<number> {
+	async function syncStoredLogins(ctx: ExtensionContext, maySwitch: boolean, scope?: string): Promise<number> {
 		if (!config) return 0;
 		let switched = 0;
 		let fileSnapshot: StoredCredentialFileSnapshot | undefined;
@@ -2273,6 +2274,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			(fileSnapshot ??= readStoredCredentialSnapshot());
 		for (const providerCfg of config.providers) {
 			const providerId = resolveProviderId(ctx.modelRegistry, providerCfg.name);
+			if (scope !== undefined && providerId !== scope) continue;
 			const rt = runtimes.get(providerId);
 			if (!rt || rt.kind !== "keys") continue;
 			if (!resolveStoredLoginFirst(config, providerCfg)) {
@@ -2286,7 +2288,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				}
 				continue;
 			}
-			const status = await refreshStoredLogin(rt, ctx, snapshot());
+			const status = await refreshStoredLogin(rt, ctx, () => snapshot());
 			if (status === "oauth") rt.storedOAuth = true;
 			else if (status !== "unknown") rt.storedOAuth = false;
 			if (!maySwitch) continue;
@@ -2303,7 +2305,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		return switched;
 	}
 
-	async function activate(ctx: ExtensionContext): Promise<void> {
+	async function activate(ctx: ExtensionContext, scope?: string): Promise<void> {
 		if (paused) return;
 		ensurePrepared(ctx);
 		if (!config || config.providers.length === 0) return;
@@ -2314,7 +2316,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		for (const rt of runtimes.values()) {
 			if (rt.pinned && installedEntry(rt)?.exhausted) rt.pinned = false;
 		}
-		const onLogin = await syncStoredLogins(ctx, true);
+		const onLogin = await syncStoredLogins(ctx, true, scope);
 		let newlyBootstrapped = onLogin;
 		let accounted = 0;
 		for (const providerCfg of config.providers) {
@@ -2953,7 +2955,8 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			rt.continuations = 0;
 			rt.pendingContinue = false;
 		}
-		await reconcileAndActivate(ctx);
+		const activeId = servingProviderId(ctx);
+		await reconcileAndActivate(ctx, activeId !== undefined && runtimes.has(activeId) ? activeId : undefined);
 		if (hasEndpointQuota()) {
 			const seeded = await seedQuotaFromCache(servingProviderId(ctx));
 			if (seeded) renderQuotaFooter(ctx);

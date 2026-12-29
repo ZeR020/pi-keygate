@@ -4826,6 +4826,344 @@ try {
 			);
 		}
 	}
+
+	// -----------------------------------------------------------------------
+	// 20. v0.2.3 M3: per-turn credentials sync scoped to the active provider
+	// -----------------------------------------------------------------------
+	{
+		const writeAuthMap = (credentials) => {
+			const agentDir = process.env.PI_CODING_AGENT_DIR;
+			if (!agentDir) throw new Error("no fixture agent dir");
+			writeFileSync(join(agentDir, "auth.json"), JSON.stringify(credentials, null, 2));
+		};
+		const startSession = (mock) => mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const turn = (mock) => mock.call("before_agent_start", { type: "before_agent_start" }, mock.ctx);
+		const readProviders = (mock) => mock.events.filter((event) => event.type === "read").map((event) => event.providerId);
+		const oauthProvider = () => defaultProvider("openai", { apiKey: {}, oauth: {} });
+		const oauthAnthropicProvider = () => defaultProvider("anthropic", { apiKey: {}, oauth: {} });
+		const oauthAccount = (name, access = `access-${name}`, refresh = `refresh-${name}`, expires = 9_000_000_000_000) => ({
+			credential: makeOAuth({ accountId: name, access, refresh, expires }),
+		});
+
+		// Inactive OAuth pool is not read/reconciled on another provider's turn.
+		{
+			const files = scenario("v023-m3-inactive-oauth", {
+				leases: false,
+				providers: [
+					{
+						name: "openai",
+						accounts: [
+							{ name: "A", ...oauthAccount("A") },
+							{ name: "B", ...oauthAccount("B") },
+						],
+					},
+					{ name: "anthropic", accounts: [{ name: "C", ...oauthAccount("C") }, { name: "D", ...oauthAccount("D") }] },
+				],
+			});
+			const mock = makeMock({
+				providers: { openai: oauthProvider(), anthropic: oauthAnthropicProvider() },
+				stored: {
+					openai: makeOAuth({ accountId: "A", access: "access-A", refresh: "refresh-A", expires: 9_000_000_000_000 }),
+					anthropic: makeOAuth({ accountId: "C", access: "access-C", refresh: "refresh-C", expires: 9_000_000_000_000 }),
+				},
+				activeProvider: "openai",
+			});
+			await startSession(mock);
+			const sessionReads = readProviders(mock);
+			mock.events.length = 0;
+			mock.setStored(
+				"anthropic",
+				makeOAuth({ accountId: "D", access: "login-d", refresh: "login-d-refresh", expires: 9_000_000_000_900 }),
+			);
+			await turn(mock);
+			const reads = readProviders(mock);
+			const anthropicRuntime = mock.controller.getRuntimes().get("anthropic");
+			check(
+				"v023 M3: session_start reconciles every OAuth pool",
+				sessionReads.includes("openai") && sessionReads.includes("anthropic"),
+				JSON.stringify(sessionReads),
+			);
+			check(
+				"v023 M3: before_agent_start skips inactive OAuth pools",
+				!reads.includes("anthropic") && reads.every((providerId) => providerId === "openai"),
+				JSON.stringify(reads),
+			);
+			check(
+				"v023 M3: inactive OAuth drift is not adopted on another provider's turn",
+				anthropicRuntime?.currentIndex === 0 && anthropicRuntime?.keys[1]?.credential?.access === "access-D",
+				JSON.stringify({
+					currentIndex: anthropicRuntime?.currentIndex,
+					access: anthropicRuntime?.keys.map((key) => key.credential?.access),
+					state: readState(files.stateFile),
+				}),
+			);
+		}
+
+		// Inactive keys pool is not read or refreshed on another provider's turn.
+		{
+			const files = scenario("v023-m3-inactive-keys", {
+				leases: false,
+				providers: [
+					{ name: "fireworks", keys: [{ name: "A", value: "opaque-m3-a" }] },
+					{ name: "anthropic", keys: [{ name: "C", value: "opaque-m3-c" }] },
+				],
+			});
+			writeAuthMap({
+				fireworks: { type: "api_key", key: "opaque-m3-login-fw" },
+				anthropic: { type: "api_key", key: "opaque-m3-login-an" },
+			});
+			const mock = makeMock({
+				providers: { fireworks: defaultProvider("fireworks"), anthropic: defaultProvider("anthropic") },
+				stored: {
+					fireworks: { type: "api_key", key: "opaque-m3-login-fw" },
+					anthropic: { type: "api_key", key: "opaque-m3-login-an" },
+				},
+				activeProvider: "fireworks",
+			});
+			await startSession(mock);
+			const sessionReads = readProviders(mock);
+			mock.events.length = 0;
+			writeAuthMap({
+				fireworks: { type: "api_key", key: "opaque-m3-login-fw" },
+				anthropic: { type: "api_key", key: "opaque-m3-login-an-2" },
+			});
+			mock.setStored("anthropic", { type: "api_key", key: "opaque-m3-login-an-2" });
+			await turn(mock);
+			const reads = readProviders(mock);
+			const anthropicRuntime = mock.controller.getRuntimes().get("anthropic");
+			check(
+				"v023 M3: session_start scans every keys pool's stored login",
+				sessionReads.includes("fireworks") && sessionReads.includes("anthropic"),
+				JSON.stringify(sessionReads),
+			);
+			check(
+				"v023 M3: before_agent_start skips inactive keys pools",
+				!reads.includes("anthropic") && reads.every((providerId) => providerId === "fireworks"),
+				JSON.stringify(reads),
+			);
+			check(
+				"v023 M3: an inactive stored-login change waits for a full scan",
+				anthropicRuntime?.storedLogin?.value === "opaque-m3-login-an",
+				JSON.stringify({ storedLogin: anthropicRuntime?.storedLogin?.value, state: readState(files.stateFile) }),
+			);
+		}
+
+		// No auth.json snapshot when no targeted pool needs the overlay view.
+		{
+			scenario("v023-m3-no-overlay-snapshot", {
+				leases: false,
+				useStoredLoginFirst: true,
+				providers: [{ name: "fireworks", keys: [{ name: "A", value: "opaque-m3-pool" }] }],
+			});
+			const authFile = join(process.env.PI_CODING_AGENT_DIR, "auth.json");
+			writeAuthMap({ fireworks: { type: "api_key", key: "opaque-m3-login" } });
+			const mock = makeMock({
+				providers: { fireworks: defaultProvider("fireworks") },
+				stored: { fireworks: { type: "api_key", key: "opaque-m3-login" } },
+				activeProvider: "fireworks",
+			});
+			await startSession(mock);
+			const runtime = mock.controller.getRuntimes().get("fireworks");
+			let authReads = 0;
+			const originalRead = fs.readFileSync;
+			fs.readFileSync = (file, ...args) => {
+				if (String(file) === authFile) authReads += 1;
+				return originalRead.call(fs, file, ...args);
+			};
+			syncBuiltinESMExports();
+			try {
+				await turn(mock);
+			} finally {
+				fs.readFileSync = originalRead;
+				syncBuiltinESMExports();
+			}
+			check(
+				"v023 M3: syncStoredLogins avoids auth.json snapshot when no overlay is present",
+				authReads === 0 && runtime?.storedLogin?.value === "opaque-m3-login",
+				JSON.stringify({ authReads, storedLogin: runtime?.storedLogin?.value }),
+			);
+		}
+		{
+			scenario("v023-m3-oauth-turn-no-keys-snapshot", {
+				leases: false,
+				providers: [
+					{ name: "openai", accounts: [{ name: "A", ...oauthAccount("A") }] },
+					{ name: "fireworks", keys: [{ name: "K", value: "opaque-m3-k" }] },
+				],
+			});
+			const authFile = join(process.env.PI_CODING_AGENT_DIR, "auth.json");
+			writeAuthMap({ fireworks: { type: "api_key", key: "opaque-m3-fw-login" } });
+			const mock = makeMock({
+				providers: { openai: oauthProvider(), fireworks: defaultProvider("fireworks") },
+				stored: {
+					openai: makeOAuth({ accountId: "A", access: "access-A", refresh: "refresh-A", expires: 9_000_000_000_000 }),
+					fireworks: { type: "api_key", key: "opaque-m3-fw-login" },
+				},
+				activeProvider: "openai",
+			});
+			await startSession(mock);
+			let authReads = 0;
+			const originalRead = fs.readFileSync;
+			fs.readFileSync = (file, ...args) => {
+				if (String(file) === authFile) authReads += 1;
+				return originalRead.call(fs, file, ...args);
+			};
+			syncBuiltinESMExports();
+			try {
+				await turn(mock);
+			} finally {
+				fs.readFileSync = originalRead;
+				syncBuiltinESMExports();
+			}
+			check(
+				"v023 M3: an active OAuth turn does not read auth.json for inactive keys pools",
+				authReads === 0,
+				JSON.stringify({ authReads }),
+			);
+		}
+
+		// Active provider still detects mid-session /login, /logout and OAuth drift.
+		{
+			scenario("v023-m3-active-login-logout", {
+				leases: false,
+				providers: [
+					{
+						name: "fireworks",
+						keys: [
+							{ name: "A", value: "opaque-m3-pool-a" },
+							{ name: "B", value: "opaque-m3-pool-b" },
+						],
+					},
+				],
+			});
+			writeAuthMap({ fireworks: { type: "api_key", key: "opaque-m3-login-1" } });
+			const mock = makeMock({
+				providers: { fireworks: defaultProvider("fireworks") },
+				stored: { fireworks: { type: "api_key", key: "opaque-m3-login-1" } },
+				activeProvider: "fireworks",
+			});
+			await startSession(mock);
+			const runtime = mock.controller.getRuntimes().get("fireworks");
+			writeAuthMap({ fireworks: { type: "api_key", key: "opaque-m3-login-2" } });
+			mock.setStored("fireworks", { type: "api_key", key: "opaque-m3-login-2" });
+			await turn(mock);
+			check(
+				"v023 M3: active provider detects a mid-session /login on before_agent_start",
+				runtime?.installed?.name === "__stored_login__" && runtime?.storedLogin?.value === "opaque-m3-login-2",
+				JSON.stringify({ installed: runtime?.installed, storedLogin: runtime?.storedLogin?.value }),
+			);
+			writeAuthMap({});
+			mock.stored.delete("fireworks");
+			await turn(mock);
+			check(
+				"v023 M3: active provider detects a mid-session /logout on before_agent_start",
+				runtime?.installed?.name === "A" && runtime?.storedLogin === undefined,
+				JSON.stringify({ installed: runtime?.installed, storedLogin: runtime?.storedLogin }),
+			);
+		}
+		{
+			const files = scenario(
+				"v023-m3-active-oauth-drift",
+				{
+					leases: false,
+					providers: [
+						{
+							name: "openai",
+							accounts: [
+								{ name: "A", ...oauthAccount("A") },
+								{ name: "B", ...oauthAccount("B") },
+							],
+						},
+						{ name: "anthropic", accounts: [{ name: "C", ...oauthAccount("C") }] },
+					],
+				},
+				{ state: { version: 1, providers: { openai: { active: "A" } } } },
+			);
+			const mock = makeMock({
+				providers: { openai: oauthProvider(), anthropic: oauthAnthropicProvider() },
+				stored: {
+					openai: makeOAuth({ accountId: "A", access: "access-A", refresh: "refresh-A", expires: 9_000_000_000_000 }),
+					anthropic: makeOAuth({ accountId: "C", access: "access-C", refresh: "refresh-C", expires: 9_000_000_000_000 }),
+				},
+				activeProvider: "openai",
+			});
+			await startSession(mock);
+			mock.setStored(
+				"openai",
+				makeOAuth({ accountId: "B", access: "login-b", refresh: "login-b-refresh", expires: 9_000_000_000_900 }),
+			);
+			await turn(mock);
+			const runtime = mock.controller.getRuntimes().get("openai");
+			check(
+				"v023 M3: active OAuth pool still detects mid-session credential drift",
+				runtime?.currentIndex === 1 &&
+					runtime?.keys[1]?.credential?.access === "login-b" &&
+					readState(files.stateFile)?.providers?.openai?.active === "B",
+				JSON.stringify({
+					currentIndex: runtime?.currentIndex,
+					access: runtime?.keys.map((key) => key.credential?.access),
+					state: readState(files.stateFile),
+				}),
+			);
+		}
+
+		// reloadAll / session_start / prepare keep the full cross-pool scan.
+		{
+			scenario("v023-m3-full-scan-oauth", {
+				leases: false,
+				providers: [
+					{ name: "openai", accounts: [{ name: "A", ...oauthAccount("A") }] },
+					{ name: "anthropic", accounts: [{ name: "C", ...oauthAccount("C") }] },
+				],
+			});
+			const mock = makeMock({
+				providers: { openai: oauthProvider(), anthropic: oauthAnthropicProvider() },
+				stored: {
+					openai: makeOAuth({ accountId: "A", access: "access-A", refresh: "refresh-A", expires: 9_000_000_000_000 }),
+					anthropic: makeOAuth({ accountId: "C", access: "access-C", refresh: "refresh-C", expires: 9_000_000_000_000 }),
+				},
+				activeProvider: "openai",
+			});
+			await startSession(mock);
+			const startReads = readProviders(mock);
+			mock.events.length = 0;
+			await mock.controller.reloadAll(mock.ctx, { resume: true });
+			const reloadReads = readProviders(mock);
+			check(
+				"v023 M3: reloadAll scans every pool",
+				reloadReads.includes("openai") && reloadReads.includes("anthropic"),
+				JSON.stringify({ startReads, reloadReads }),
+			);
+		}
+		{
+			scenario("v023-m3-full-scan-prepare", {
+				leases: false,
+				providers: [
+					{ name: "fireworks", keys: [{ name: "A", value: "opaque-m3-prepare-a" }] },
+					{ name: "anthropic", keys: [{ name: "C", value: "opaque-m3-prepare-c" }] },
+				],
+			});
+			writeAuthMap({
+				fireworks: { type: "api_key", key: "opaque-m3-prepare-fw" },
+				anthropic: { type: "api_key", key: "opaque-m3-prepare-an" },
+			});
+			const mock = makeMock({
+				providers: { fireworks: defaultProvider("fireworks"), anthropic: defaultProvider("anthropic") },
+				stored: {
+					fireworks: { type: "api_key", key: "opaque-m3-prepare-fw" },
+					anthropic: { type: "api_key", key: "opaque-m3-prepare-an" },
+				},
+				activeProvider: "fireworks",
+			});
+			await mock.controller.prepare(mock.ctx);
+			const prepareReads = readProviders(mock);
+			check(
+				"v023 M3: prepare scans every pool",
+				prepareReads.includes("fireworks") && prepareReads.includes("anthropic"),
+				JSON.stringify(prepareReads),
+			);
+		}
+	}
 } finally {
 	restoreEnv();
 	try {

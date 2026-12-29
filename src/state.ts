@@ -1,22 +1,16 @@
 // state.ts — separate atomic runtime state store for pi-keygate.
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExhaustedRecord, KeyGateState, ProviderState } from "./types.ts";
-import { acquireReclaimGuard, isLiveOwnerPayload, releaseReclaimGuard, removeOwnedFile } from "./guard.ts";
+import { atomicWriteFile, withFileLock } from "./fs-lock.ts";
 
 const STATE_FILE = "pi-keygate-state.json";
-const LOCK_TTL_MS = 5_000;
-const LOCK_WAIT_MS = 250;
-/** How many times a release retries for its reclaim guard before freeing its own lock unguarded. */
-const RELEASE_GUARD_RETRIES = 3;
 type LoadResult = { state: KeyGateState; warning?: string; corrupt?: boolean };
 type SaveResult = { ok: true } | { ok: false; error: string };
 type ClearResult = { ok: true; cleared: number } | { ok: false; error: string };
 type ReadResult = { ok: true; state: KeyGateState } | { ok: false; error: string; corrupt?: boolean };
-
-const writeLockDepth = new Map<string, number>();
 
 const emptyState = (): KeyGateState => ({ version: 1, providers: Object.create(null) as Record<string, ProviderState> });
 
@@ -108,163 +102,9 @@ export function loadState(file?: string): LoadResult {
 	return { state: read.state, corrupt: false };
 }
 
-type LockOwnership = { payload: string; dev: number; ino: number };
-type FileSnapshot = { stat: fs.Stats; payload: string };
-
-function sleepSync(ms: number): void {
-	try {
-		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-	} catch {
-		// Shared memory unavailable; the deadline still bounds the retry loop.
-	}
-}
-
-function snapshotFile(file: string): FileSnapshot | undefined {
-	try {
-		return { stat: fs.statSync(file), payload: fs.readFileSync(file, "utf-8") };
-	} catch {
-		return undefined;
-	}
-}
-
-function sameSnapshot(a: FileSnapshot, b: FileSnapshot): boolean {
-	return a.stat.dev === b.stat.dev && a.stat.ino === b.stat.ino && a.stat.size === b.stat.size &&
-		a.stat.mtimeMs === b.stat.mtimeMs && a.payload === b.payload;
-}
-
-function createLockFile(file: string, payload: string): LockOwnership | undefined {
-	try {
-		fs.writeFileSync(file, payload, { encoding: "utf-8", flag: "wx", mode: 0o600 });
-		const stat = fs.statSync(file);
-		return { payload, dev: stat.dev, ino: stat.ino };
-	} catch {
-		return undefined;
-	}
-}
-
-
-function acquireLock(lock: string): LockOwnership | undefined {
-	try {
-		fs.mkdirSync(path.dirname(lock), { recursive: true, mode: 0o700 });
-	} catch {
-		return undefined;
-	}
-	const payload = `${process.pid}:${randomBytes(8).toString("hex")}\n`;
-	const deadline = Date.now() + LOCK_WAIT_MS;
-	for (;;) {
-		const created = createLockFile(lock, payload);
-		if (created) return created;
-		const before = snapshotFile(lock);
-		if (before && Date.now() - before.stat.mtimeMs > LOCK_TTL_MS && !isLiveOwnerPayload(before.payload)) {
-			const guard = acquireReclaimGuard(lock);
-			if (guard) {
-				try {
-					const current = snapshotFile(lock);
-					if (current && sameSnapshot(before, current) && Date.now() - current.stat.mtimeMs > LOCK_TTL_MS && !isLiveOwnerPayload(current.payload)) {
-						fs.rmSync(lock, { force: true });
-					}
-				} catch {
-					releaseReclaimGuard(lock, guard);
-					return undefined;
-				}
-				releaseReclaimGuard(lock, guard);
-				continue;
-			}
-		}
-		if (Date.now() >= deadline) return undefined;
-		sleepSync(1);
-	}
-}
-
-function releaseLock(lock: string, ownership: LockOwnership): void {
-	let guard = acquireReclaimGuard(lock);
-	if (!guard) {
-		// The guard could not be taken: a live reclaim is in progress, or the directory is
-		// momentarily unusable. Retry a few times, then free OUR OWN lock without a guard —
-		// it is still verified by payload and inode, and a lock its live owner removes can
-		// strand nobody. Giving up here instead would leave it until the TTL expires and
-		// make the very next write report "locked by another writer".
-		for (let attempt = 0; attempt < RELEASE_GUARD_RETRIES && !guard; attempt += 1) {
-			sleepSync(LOCK_WAIT_MS);
-			guard = acquireReclaimGuard(lock);
-		}
-		if (!guard) {
-			removeOwnedFile(lock, ownership);
-			return;
-		}
-	}
-	try {
-		removeOwnedFile(lock, ownership);
-	} finally {
-		releaseReclaimGuard(lock, guard);
-	}
-}
-
-function withLock<T>(file: string, fn: () => T, onLockFailure: () => T): T {
-	const lock = `${file}.lock`;
-	const depth = writeLockDepth.get(lock) ?? 0;
-	const ownership = depth === 0 ? acquireLock(lock) : undefined;
-	if (depth === 0 && !ownership) return onLockFailure();
-	writeLockDepth.set(lock, depth + 1);
-	try {
-		return fn();
-	} finally {
-		const left = (writeLockDepth.get(lock) ?? 1) - 1;
-		if (left > 0) {
-			writeLockDepth.set(lock, left);
-		} else {
-			writeLockDepth.delete(lock);
-			if (ownership) releaseLock(lock, ownership);
-		}
-	}
-}
-
 function writeState(file: string, state: KeyGateState): SaveResult {
-	let temp: string | undefined;
-	let fd: number | undefined;
-	try {
-		fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-		const data = `${JSON.stringify(state, null, 2)}\n`;
-		for (let attempt = 0; attempt < 5; attempt += 1) {
-			const candidate = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.keygate.tmp`;
-			try {
-				fd = fs.openSync(candidate, "wx", 0o600);
-				// Track our exclusively created path before any write can partially fail.
-				temp = candidate;
-				break;
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			}
-		}
-		if (!temp || fd === undefined) throw new Error("could not create a unique temp file");
-		try {
-			fs.writeFileSync(fd, data, { encoding: "utf-8" });
-		} finally {
-			fs.closeSync(fd);
-			fd = undefined;
-		}
-		fs.chmodSync(temp, 0o600);
-		fs.renameSync(temp, file);
-		temp = undefined;
-	} catch (error) {
-		if (fd !== undefined) {
-			try {
-				fs.closeSync(fd);
-			} catch {
-				// best effort cleanup
-			}
-		}
-		if (temp) {
-			try {
-				fs.rmSync(temp, { force: true });
-			} catch {
-				// best effort cleanup.
-			}
-		}
-		const code = (error as NodeJS.ErrnoException).code ?? "write error";
-		return { ok: false, error: `cannot write ${file}: ${code}` };
-	}
-	return { ok: true };
+	const error = atomicWriteFile(file, `${JSON.stringify(state, null, 2)}\n`);
+	return error === undefined ? { ok: true } : { ok: false, error };
 }
 
 function mutateState<T>(
@@ -274,7 +114,7 @@ function mutateState<T>(
 	fail: (error: string) => T,
 ): T {
 	const target = file ?? statePath();
-	return withLock(
+	return withFileLock(
 		target,
 		() => {
 			const read = readState(target);
