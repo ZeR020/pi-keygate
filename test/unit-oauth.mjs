@@ -441,23 +441,29 @@ table("isOAuthCredential", [
 			let fakeNow = 1_800_000_000_000;
 			Date.now = () => fakeNow;
 			try {
-				writeFileSync(cmdFile, "opaque-command-ttl-one\n", "utf8");
+				writeFileSync(cmdFile, "opaque-command-stamp-one\n", "utf8");
 				writeFileSync(authPath, JSON.stringify({ openai: { type: "api_key", key: `!cat ${cmdFile}` } }), "utf8");
 				if (canClear) oauthMod.clearCommandResultCache();
-				const ttlFirst = oauthMod.readStoredApiKeyFromFile("openai", authPath);
-				writeFileSync(cmdFile, "opaque-command-ttl-two\n", "utf8");
-				const ttlWithin = oauthMod.readStoredApiKeyFromFile("openai", authPath);
-				fakeNow += 5_001;
-				const ttlExpired = oauthMod.readStoredApiKeyFromFile("openai", authPath);
+				const stampFirst = oauthMod.readStoredApiKeyFromFile("openai", authPath);
+				writeFileSync(cmdFile, "opaque-command-stamp-two\n", "utf8");
+				fakeNow += 60_000;
+				const stampUnchangedAuth = oauthMod.readStoredApiKeyFromFile("openai", authPath);
+				// Touch auth.json with a changed size/content to invalidate the mtime/size-keyed cache immediately.
+				writeFileSync(
+					authPath,
+					JSON.stringify({ openai: { type: "api_key", key: `!cat ${cmdFile}` }, note: "changed" }),
+					"utf8",
+				);
+				const stampChangedAuth = oauthMod.readStoredApiKeyFromFile("openai", authPath);
 				check(
-					"command cache: entries expire after the short TTL",
-					ttlFirst.kind === "api-key" &&
-						ttlFirst.key === "opaque-command-ttl-one" &&
-						ttlWithin.kind === "api-key" &&
-						ttlWithin.key === "opaque-command-ttl-one" &&
-						ttlExpired.kind === "api-key" &&
-						ttlExpired.key === "opaque-command-ttl-two",
-					JSON.stringify({ ttlFirst, ttlWithin, ttlExpired }),
+					"command cache (F9): unchanged auth.json stays cached past 5s and invalidates when auth.json changes",
+					stampFirst.kind === "api-key" &&
+						stampFirst.key === "opaque-command-stamp-one" &&
+						stampUnchangedAuth.kind === "api-key" &&
+						stampUnchangedAuth.key === "opaque-command-stamp-one" &&
+						stampChangedAuth.kind === "api-key" &&
+						stampChangedAuth.key === "opaque-command-stamp-two",
+					JSON.stringify({ stampFirst, stampUnchangedAuth, stampChangedAuth }),
 				);
 			} finally {
 				Date.now = realNow;

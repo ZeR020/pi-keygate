@@ -304,6 +304,7 @@ try {
 		});
 		const mock = makeMock({
 			providers: { openai: defaultProvider("openai", { apiKey: {}, oauth: {} }) },
+			activeProvider: "openai",
 			stored: {
 				openai: makeOAuth({
 					access: "live-access",
@@ -318,8 +319,8 @@ try {
 
 		const firstRead = mock.events.findIndex((event) => event.type === "read");
 		const firstRemove = mock.events.findIndex((event) => event.type === "remove");
-		check("session_start: reconcile reads pi store before any OAuth activation", firstRead >= 0 && firstRemove > firstRead, JSON.stringify(mock.events.slice(0, 6)));
-		check("session_start: preserves an unmatched newer opaque OAuth login without installing over it", firstRemove > firstRead && mock.storeCalls.modifies === 0, `modifies=${mock.storeCalls.modifies}`);
+		check("session_start: reconcile reads pi store without redundant overlay removal", firstRead >= 0 && (firstRemove < 0 || firstRemove > firstRead), JSON.stringify(mock.events.slice(0, 6)));
+		check("session_start: preserves an unmatched newer opaque OAuth login without installing over it", mock.storeCalls.modifies === 0 && firstRead >= 0, `modifies=${mock.storeCalls.modifies}`);
 		const installed = mock.stored.get("openai");
 		check("session_start: unmatched live credential remains byte-for-byte installed", installed?.access === "live-access" && installed?.refresh === "live-refresh" && installed?.expires === 9_000_000_000_000 && installed?.clientId === "issued-client" && deepEqual(installed?.scopes, ["openid", "chatgpt.tokens.use.direct"]), JSON.stringify(installed));
 		const config = readConfig(files.configFile);
@@ -908,8 +909,7 @@ try {
 		await sendRequest(mock, "fireworks");
 		await mock.call("message_end", errorMessage("fireworks", "401 Unauthorized"), mock.ctx);
 		const fallback = await mock.call("agent_before_settle", settleEvent([], false, []), mock.ctx);
-		const fallbackDrafts = fallback?.entries ?? [];
-		check("agent_before_settle fallback: continues with hidden pi-keygate.retry message", fallback?.continue === true && fallbackDrafts.some((entry) => entry.type === "custom_message" && entry.customType === "pi-keygate.retry" && entry.display === false), JSON.stringify(fallback));
+		check("agent_before_settle fallback: returns undefined instead of injecting synthetic Retrying user message", fallback === undefined, JSON.stringify(fallback));
 	}
 
 	// -----------------------------------------------------------------------
@@ -3982,19 +3982,23 @@ try {
 			await startSession(mock);
 			const runtime = mock.controller.getRuntimes().get("openai");
 			const accounts = readConfig(files.configFile).providers[0].accounts;
+			const readsAfterStart = mock.storeCalls.reads;
+			await mock.call("session_shutdown", { type: "session_shutdown" }, mock.ctx);
 			check(
 				"v021 post-modify replacement: changed unattributable credential does not overwrite installed A",
-				runtime?.installed?.name === "A" &&
+				runtime?.installed === undefined &&
 					accounts[0].credential.access === "opaque-a" &&
 					accounts[0].credential.refresh === "r-a" &&
 					accounts[1].credential.access === "opaque-b" &&
 					mock.stored.get("openai")?.refresh === "replacement-refresh" &&
 					mock.storeCalls.modifies === 1 &&
-					mock.notifications.some((entry) => entry.kind === "warning" && /not saving|does not match/.test(entry.message)) &&
+					readsAfterStart === 2 &&
+					mock.notifications.some((entry) => entry.kind === "warning" && /not saving|does not match|no pool account matches/.test(entry.message)) &&
 					!JSON.stringify(mock.notifications).includes("replacement-refresh") &&
 					!JSON.stringify(mock.notifications).includes("replacement-access"),
 				JSON.stringify({
 					installed: runtime?.installed,
+					readsAfterStart,
 					accounts: accounts.map((entry) => [entry.name, entry.credential.access, entry.credential.refresh]),
 					account: accounts[0].credential,
 					storedRefresh: mock.stored.get("openai")?.refresh,
@@ -5598,6 +5602,247 @@ try {
 					mock.controller.getRuntimes().get("fireworks")?.keys.map((k) => k.name).join(",") === "key-3,key-1,backup",
 				JSON.stringify({ moved, namesAfterMove }),
 			);
+		}
+	}
+
+	// -----------------------------------------------------------------------
+	// v0.2.5 native-transparency & lean/perf regressions (F1, F5, F6, F7, F8, F10)
+	// -----------------------------------------------------------------------
+	{
+		const startSession = (mock) => mock.call("session_start", { type: "session_start", reason: "start" }, mock.ctx);
+		const turn = (mock) => mock.call("before_agent_start", { type: "before_agent_start" }, mock.ctx);
+
+		// F1: omitting the only non-system message leaves no runnable context -> returns undefined (no "Retrying.").
+		{
+			scenario("v025-f1-no-retrying-custom-message", {
+				useStoredLoginFirst: false,
+				providers: [{ name: "fireworks", keys: [{ name: "A", value: "sk-f1-a" }, { name: "B", value: "sk-f1-b" }] }],
+			});
+			const mock = makeMock({
+				providers: { fireworks: defaultProvider("fireworks") },
+				activeProvider: "fireworks",
+			});
+			await startSession(mock);
+			await sendRequest(mock, "fireworks");
+			await mock.call("message_end", errorMessage("fireworks", "401 Unauthorized"), mock.ctx);
+			const proposal = await mock.call(
+				"agent_before_settle",
+				settleEvent([assistantErrorIn("only-err", "fireworks")], false, []),
+				mock.ctx,
+			);
+			check(
+				"v025 F1: non-omittable trailing error returns undefined without synthetic Retrying message",
+				proposal === undefined,
+				JSON.stringify(proposal),
+			);
+		}
+
+		// F5: before_agent_start skips reconcileAndActivate when active provider has no pool.
+		{
+			scenario("v025-f5-skip-unpooled-turn-reconcile", {
+				providers: [
+					{
+						name: "openai",
+						accounts: [
+							{ name: "A", credential: makeOAuth({ access: "f5-a", refresh: "r-f5-a", accountId: "A" }) },
+							{ name: "B", credential: makeOAuth({ access: "f5-b", refresh: "r-f5-b", accountId: "B" }) },
+						],
+					},
+					{
+						name: "fireworks",
+						keys: [{ name: "K1", value: "sk-f5-k1" }],
+					},
+				],
+			});
+			const mock = makeMock({
+				providers: {
+					openai: defaultProvider("openai", { apiKey: {}, oauth: {} }),
+					fireworks: defaultProvider("fireworks"),
+					unpooled: defaultProvider("unpooled"),
+				},
+				stored: {},
+				activeProvider: "unpooled",
+			});
+			await startSession(mock);
+			mock.storeCalls.reads = 0;
+			mock.events.length = 0;
+			await turn(mock);
+			check(
+				"v025 F5: before_agent_start on unpooled provider skips reconciling pooled providers",
+				mock.storeCalls.reads === 0 && mock.events.length === 0,
+				JSON.stringify({ reads: mock.storeCalls.reads, events: mock.events }),
+			);
+		}
+
+		// F6: ensureOverlayCleared skips removeRuntimeApiKey when no overlay is present.
+		{
+			scenario("v025-f6-skip-noop-remove-overlay", {
+				providers: [
+					{
+						name: "openai",
+						accounts: [
+							{ name: "A", credential: makeOAuth({ access: "f6-a", refresh: "r-f6-a", accountId: "A" }) },
+							{ name: "B", credential: makeOAuth({ access: "f6-b", refresh: "r-f6-b", accountId: "B" }) },
+						],
+					},
+				],
+			});
+			const mock = makeMock({
+				providers: { openai: defaultProvider("openai", { apiKey: {}, oauth: {} }) },
+				stored: {},
+				activeProvider: "openai",
+			});
+			await startSession(mock);
+			await mock.controller.pinEntry(mock.ctx, "openai", "B");
+			check(
+				"v025 F6: OAuth activation and pin skip removeRuntimeApiKey when no overlay exists",
+				mock.removeCalls.length === 0,
+				JSON.stringify(mock.removeCalls),
+			);
+			await mock.registry.runtime.setRuntimeApiKey("openai", "sk-f6-foreign");
+			await mock.controller.pinEntry(mock.ctx, "openai", "A");
+			check(
+				"v025 F6: OAuth pin still clears a real runtime overlay when present",
+				mock.removeCalls.includes("openai") && !mock.registry.runtime.credentials.hasRuntimeApiKey("openai"),
+				JSON.stringify(mock.removeCalls),
+			);
+		}
+
+		// F7: OAuth swap reuses preRead and applyAccount's written credential without post-write store.read().
+		{
+			scenario("v025-f7-fewer-oauth-reads", {
+				providers: [
+					{
+						name: "openai",
+						accounts: [
+							{ name: "A", credential: makeOAuth({ access: "f7-a", refresh: "r-f7-a", accountId: "A" }) },
+							{ name: "B", credential: makeOAuth({ access: "f7-b", refresh: "r-f7-b", accountId: "B" }) },
+						],
+					},
+				],
+			});
+			const mock = makeMock({
+				providers: { openai: defaultProvider("openai", { apiKey: {}, oauth: {} }) },
+				stored: {},
+				activeProvider: "openai",
+			});
+			await startSession(mock);
+			const startReads = mock.storeCalls.reads;
+			mock.storeCalls.reads = 0;
+			mock.storeCalls.modifies = 0;
+			await sendRequest(mock, "openai");
+			await mock.call("message_end", errorMessage("openai", "401 Unauthorized"), mock.ctx);
+			check(
+				"v025 F7: OAuth activation and swap avoid redundant store.read() calls",
+				startReads <= 2 && mock.storeCalls.reads === 1 && mock.storeCalls.modifies === 1,
+				JSON.stringify({ startReads, swapReads: mock.storeCalls.reads, swapModifies: mock.storeCalls.modifies }),
+			);
+		}
+
+		// F8: ensurePrepared shares one auth.json read across keys pools and skips duplicate loadState on initial activate.
+		{
+			const files = scenario(
+				"v025-f8-dedupe-startup-reads",
+				{
+					providers: [
+						{ name: "fireworks", keys: [{ name: "A", value: "sk-f8-fw" }] },
+						{ name: "anthropic", keys: [{ name: "A", value: "sk-f8-an" }] },
+						{ name: "openai", keys: [{ name: "A", value: "sk-f8-oa" }] },
+					],
+				},
+				{
+					state: {
+						version: 1,
+						providers: {
+							fireworks: { active: "A" },
+							anthropic: { active: "A" },
+							openai: { active: "A" },
+						},
+					},
+				},
+			);
+			const authFile = join(files.agentDir, "auth.json");
+			writeFileSync(authFile, JSON.stringify({}), "utf8");
+			const originalReadFileSync = fs.readFileSync;
+			let authReads = 0;
+			let stateReads = 0;
+			fs.readFileSync = (...args) => {
+				const target = String(args[0] ?? "");
+				if (target === authFile) authReads += 1;
+				if (target === files.stateFile) stateReads += 1;
+				return originalReadFileSync.apply(fs, args);
+			};
+			syncBuiltinESMExports();
+			try {
+				const mock = makeMock({
+					providers: {
+						fireworks: defaultProvider("fireworks"),
+						anthropic: defaultProvider("anthropic"),
+						openai: defaultProvider("openai"),
+					},
+					activeProvider: "fireworks",
+				});
+				await startSession(mock);
+				check(
+					"v025 F8: initial session_start reads auth.json once across 3 keys pools and avoids duplicate state read",
+					authReads === 1 && stateReads === 1,
+					JSON.stringify({ authReads, stateReads }),
+				);
+			} finally {
+				fs.readFileSync = originalReadFileSync;
+				syncBuiltinESMExports();
+			}
+		}
+
+		// F10: OAuth requestFingerprint caches SHA-256 across requests and invalidates on credential mutation.
+		{
+			scenario("v025-f10-oauth-fingerprint-cache", {
+				providers: [
+					{
+						name: "openai",
+						accounts: [
+							{ name: "A", credential: makeOAuth({ access: "f10-a", refresh: "r-f10-a", accountId: "A" }) },
+							{ name: "B", credential: makeOAuth({ access: "f10-b", refresh: "r-f10-b", accountId: "B" }) },
+						],
+					},
+				],
+			});
+			const cryptoMod = await import("node:crypto");
+			const origCreateHash = cryptoMod.default.createHash;
+			let hashCalls = 0;
+			cryptoMod.default.createHash = (...args) => {
+				hashCalls += 1;
+				return origCreateHash.apply(cryptoMod.default, args);
+			};
+			syncBuiltinESMExports();
+			try {
+				const mock = makeMock({
+					providers: { openai: defaultProvider("openai", { apiKey: {}, oauth: {} }) },
+					stored: {},
+					activeProvider: "openai",
+				});
+				await startSession(mock);
+				hashCalls = 0;
+				await sendRequest(mock, "openai");
+				await mock.call("turn_end", { type: "turn_end" }, mock.ctx);
+				const afterFirst = hashCalls;
+				await sendRequest(mock, "openai");
+				await mock.call("turn_end", { type: "turn_end" }, mock.ctx);
+				const afterSecond = hashCalls;
+				const rt = mock.controller.getRuntimes().get("openai");
+				if (rt?.keys[0]?.credential) rt.keys[0].credential.access = "f10-a-rotated";
+				await sendRequest(mock, "openai");
+				await mock.call("turn_end", { type: "turn_end" }, mock.ctx);
+				const afterRotate = hashCalls;
+				check(
+					"v025 F10: OAuth requestFingerprint caches unchanged credentials and recomputes on mutation",
+					afterFirst === 1 && afterSecond === 1 && afterRotate === 2,
+					JSON.stringify({ afterFirst, afterSecond, afterRotate }),
+				);
+			} finally {
+				cryptoMod.default.createHash = origCreateHash;
+				syncBuiltinESMExports();
+			}
 		}
 	}
 } finally {
