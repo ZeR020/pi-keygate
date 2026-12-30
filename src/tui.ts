@@ -283,6 +283,8 @@ export interface TuiViewState {
 	triggersProvider: number;
 	settingsSelected: number;
 	settingsProvider: number;
+	/** Active pick-and-drop reorder state inside Pool Detail. */
+	reordering?: { provider: string; entry: string; fromIndex: number; targetIndex: number };
 	editing: { rowId: string; buffer: string } | undefined;
 	dialog: TuiDialog | undefined;
 	status: TuiStatus | undefined;
@@ -303,6 +305,7 @@ export function createViewState(): TuiViewState {
 		triggersProvider: 0,
 		settingsSelected: 0,
 		settingsProvider: 0,
+		reordering: undefined,
 		editing: undefined,
 		dialog: undefined,
 		status: undefined,
@@ -379,7 +382,7 @@ export function buildEntryViews(snapshot: TuiSnapshot, providerId: string, now: 
 					now,
 				}),
 				readOnly: true,
-				hint: login.exhausted !== undefined ? "[r] re-enable" : "Primary source",
+				hint: login.exhausted !== undefined ? undefined : "Primary source",
 			},
 			...rows,
 		];
@@ -1062,8 +1065,8 @@ function textField(width: number, text: string, color?: string, bold = false): F
 }
 
 /** Marker column plus one field per column; nothing shifts when the cursor moves. */
-function fieldRow(fields: readonly Field[], selected: boolean, gap = COLUMN_GAP): Piece[] {
-	const pieces: Piece[] = [{ text: selected ? "▸ " : "  ", color: selected ? "accent" : undefined }];
+function fieldRow(fields: readonly Field[], selected: boolean, gap = COLUMN_GAP, marker = "▸ "): Piece[] {
+	const pieces: Piece[] = [{ text: selected ? marker : "  ", color: selected ? "accent" : undefined }];
 	for (const [index, item] of fields.entries()) {
 		if (index > 0) pieces.push(plain(" ".repeat(gap)));
 		const built = item.build(item.width);
@@ -1165,12 +1168,13 @@ interface NarrowCell {
 
 interface NarrowEntry {
 	selected: boolean;
+	marker?: string;
 	cells: readonly NarrowCell[];
 }
 
 /** One lane-wide row from a fixed column layout; every column start is stable. */
 function narrowRow(widths: readonly number[], entry: NarrowEntry): Piece[] {
-	const pieces: Piece[] = [{ text: entry.selected ? "▸ " : "  ", color: entry.selected ? "accent" : undefined }];
+	const pieces: Piece[] = [{ text: entry.selected ? (entry.marker ?? "▸ ") : "  ", color: entry.selected ? "accent" : undefined }];
 	let first = true;
 	for (const [index, cell] of entry.cells.entries()) {
 		const width = widths[index] ?? 0;
@@ -1619,7 +1623,7 @@ function poolKindLabel(kind: PoolKind | undefined, compact: boolean): string {
 }
 
 function poolCountsPieces(item: DiscoveredProviderItem, available: number): Piece[] {
-	const head = `${item.liveCount} ready`;
+	const head = `${item.liveCount} ok`;
 	const room = available - visibleWidth(head) - 3;
 	return [
 		{ text: fitText(head, available), color: item.liveCount > 0 ? "success" : "warning" },
@@ -1733,7 +1737,7 @@ function poolNarrowCells(item: DiscoveredProviderItem, selected: boolean): Narro
 	return [
 		{ text: name, color: "text", bold: selected, min: 6, sheds: 1 },
 		{ text: poolKindLabel(item.poolKind, true), color: "muted", whole: true, sheds: 4 },
-		{ text: piecesText(counts), pieces: counts, min: visibleWidth(`${item.liveCount} ready`), sheds: 2 },
+		{ text: piecesText(counts), pieces: counts, min: visibleWidth(`${item.liveCount} ok`), sheds: 2 },
 		source === undefined
 			? { text: "", whole: true, sheds: 3 }
 			: { text: `● ${source}`, pieces: [{ text: `● ${source}`, color: "accent" }], min: 6, sheds: 3 },
@@ -1813,46 +1817,38 @@ function poolsHeading(geo: Geometry): Piece[] {
 	);
 }
 
-function poolsContext(
-	snapshot: TuiSnapshot,
-	items: readonly DiscoveredProviderItem[],
-	selected: DiscoveredProviderItem | undefined,
-	geo: Geometry,
-): Context | undefined {
-	if (snapshot.paused) {
-		return { left: [{ text: "! Routing is paused. Run /keygate reload to resume.", color: "warning" }] };
-	}
+function poolsSummaryNote(items: readonly DiscoveredProviderItem[]): RailNote | undefined {
 	const pooled = items.filter((item) => item.hasPool);
 	if (pooled.length === 0) return undefined;
 	const live = pooled.reduce((total, item) => total + item.liveCount, 0);
 	const exhausted = pooled.reduce((total, item) => total + item.exhaustedCount, 0);
-	const loggedIn = items.filter((item) => !item.hasPool).length;
-	const left: Piece[] = [{ text: `${pooled.length} pool${pooled.length === 1 ? "" : "s"}`, color: "text" }];
-	left.push({ text: "   ·   ", color: "dim" }, { text: `${live} ready`, color: live > 0 ? "success" : "warning" });
-	if (exhausted > 0) left.push({ text: "   ·   ", color: "dim" }, { text: `${exhausted} exhausted`, color: "muted" });
-	const activeSource = selected === undefined ? undefined : activeSourceText(selected);
-	const active = activeSource === undefined ? undefined : `● ${activeSource}`;
-	const compact = !geo.cards || geo.compact;
-	const right: Piece[] | undefined =
-		compact && active !== undefined
-			? [{ text: active, color: "accent" }]
-			: loggedIn > 0
-				? [{ text: `${loggedIn} signed in`, color: "dim" }]
-				: undefined;
-	return right === undefined ? { left } : { left, right };
+	const pieces: Piece[] = [
+		{ text: `${pooled.length} pool${pooled.length === 1 ? "" : "s"}`, color: "dim" },
+		{ text: " · ", color: "dim" },
+		{ text: `${live} ok`, color: live > 0 ? "success" : "warning" },
+	];
+	if (exhausted > 0) pieces.push({ text: " · ", color: "dim" }, { text: `${exhausted} exhausted`, color: "muted" });
+	return { text: piecesText(pieces), pieces };
+}
+
+function poolsContext(snapshot: TuiSnapshot): Context | undefined {
+	if (snapshot.paused) {
+		return { left: [{ text: "! Routing is paused. Run /keygate reload to resume.", color: "warning" }] };
+	}
+	return undefined;
 }
 
 function poolsBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): Board {
 	const items = poolsDisplayItems(snapshot);
 	const selectedIndex = clamp(view.selected, 0, Math.max(0, items.length - 1));
 	const selectedItem = items[selectedIndex];
-	const context = poolsContext(snapshot, items, selectedItem, geo);
+	const context = poolsContext(snapshot);
 	if (items.length === 0) {
 		return {
 			context,
 			groups: [
 				{
-					title: "Your first pool",
+					title: "Pools",
 					rows: [],
 					focus: -1,
 					focused: true,
@@ -1861,7 +1857,7 @@ function poolsBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): B
 						[
 							{ text: "Press ", color: "muted" },
 							...keycap("a"),
-							{ text: " to add a provider, or run /login and reopen.", color: "muted" },
+							{ text: " to add a provider, or run /login.", color: "muted" },
 						],
 					],
 				},
@@ -1882,8 +1878,10 @@ function poolsBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): B
 	const loggedIn = items.filter((item) => !item.hasPool);
 	if (pooled.length > 0) {
 		const served = serve(pooled);
+		const summary = poolsSummaryNote(items);
 		groups.push({
-			title: "Your pools",
+			title: "Pools",
+			...(summary === undefined ? {} : { note: summary }),
 			heading: geo.cards ? poolsHeading(geo) : undefined,
 			rows: served.rows,
 			focus: served.focus,
@@ -1894,6 +1892,7 @@ function poolsBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): B
 		const served = serve(loggedIn);
 		groups.push({
 			title: "Configured · no pool yet",
+			note: dimNote(`${loggedIn.length} signed in`),
 			rows: served.rows,
 			focus: served.focus,
 			focused: served.focus >= 0,
@@ -1905,17 +1904,10 @@ function poolsBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): B
 }
 
 function entrySignal(entry: EntryView): { text: string; pieces: Piece[] } {
-	if (entry.readOnly === true) {
-		// pi's /login key speaks in capitals: it must be impossible to mistake for a pool entry.
-		if (entry.state === "exhausted") return { text: "× EXHAUSTED", pieces: [{ text: "× EXHAUSTED", color: "warning" }] };
-		if (entry.state === "cooldown") return { text: "◔ COOLDOWN", pieces: [{ text: "◔ COOLDOWN", color: "warning" }] };
-		if (entry.active) return { text: "● ACTIVE", pieces: [{ text: "● ACTIVE", color: "accent", bold: true }] };
-		return { text: "○ READY", pieces: [{ text: "○ READY", color: "success" }] };
-	}
 	if (entry.state === "exhausted") return { text: "× exhausted", pieces: [{ text: "× exhausted", color: "warning" }] };
 	if (entry.state === "cooldown") return { text: "◔ cooldown", pieces: [{ text: "◔ cooldown", color: "warning" }] };
 	if (entry.active) return { text: "● active", pieces: [{ text: "● active", color: "accent", bold: true }] };
-	return { text: "○ ready", pieces: [{ text: "○ ready", color: "success" }] };
+	return { text: "○ ok", pieces: [{ text: "○ ok", color: "success" }] };
 }
 
 /** One status per row: the signal word stays whole, then its qualifier. */
@@ -1978,7 +1970,7 @@ function entryNarrowCells(entry: EntryView, selected: boolean): NarrowCell[] {
 	];
 }
 
-function entryCardRow(entry: EntryView, selected: boolean, geo: Geometry, showFullKeys = false): Row {
+function entryCardRow(entry: EntryView, selected: boolean, geo: Geometry, showFullKeys = false, grabbed = false): Row {
 	const oauth = entry.kind === "oauth";
 	const fields = gridFields("detail", geo.card, geo.compact, oauth, showFullKeys);
 	const keyWidth = fields[1] ?? 8;
@@ -2003,6 +1995,8 @@ function entryCardRow(entry: EntryView, selected: boolean, geo: Geometry, showFu
 				field(fields[2] ?? 24, (available) => entryStatus(entry, available).pieces),
 			],
 			selected,
+			COLUMN_GAP,
+			grabbed ? "↕ " : "▸ ",
 		),
 		...(continuation.length > 0 ? { continuation } : {}),
 	};
@@ -2018,6 +2012,46 @@ function detailHeading(geo: Geometry, oauth: boolean, showFullKeys = false): Pie
 		],
 		false,
 	);
+}
+
+/** Resolve display entries for Pool Detail, applying a live insert/shift preview while reordering. */
+function detailDisplayEntries(
+	entries: readonly EntryView[],
+	view: TuiViewState,
+	providerId: string,
+): {
+	displayEntries: EntryView[];
+	loginOffset: number;
+	poolCount: number;
+	reordering: { provider: string; entry: string; fromIndex: number; targetIndex: number } | undefined;
+	selectedIndex: number;
+} {
+	const loginOffset = entries[0]?.readOnly === true ? 1 : 0;
+	const pool = entries.slice(loginOffset);
+	const active = view.reordering?.provider === providerId ? view.reordering : undefined;
+	if (active !== undefined) {
+		const fromIndex = pool.findIndex((entry) => entry.name === active.entry);
+		if (fromIndex >= 0 && pool.length > 1) {
+			const targetIndex = clamp(active.targetIndex, 0, pool.length - 1);
+			const reordered = [...pool];
+			const [moved] = reordered.splice(fromIndex, 1);
+			reordered.splice(targetIndex, 0, moved!);
+			return {
+				displayEntries: [...entries.slice(0, loginOffset), ...reordered],
+				loginOffset,
+				poolCount: pool.length,
+				reordering: { provider: providerId, entry: active.entry, fromIndex, targetIndex },
+				selectedIndex: loginOffset + targetIndex,
+			};
+		}
+	}
+	return {
+		displayEntries: [...entries],
+		loginOffset,
+		poolCount: pool.length,
+		reordering: undefined,
+		selectedIndex: clamp(view.detailSelected, 0, Math.max(0, entries.length - 1)),
+	};
 }
 
 function detailBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): Board {
@@ -2037,18 +2071,41 @@ function detailBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): 
 	}
 	const pool = poolFor(snapshot, providerId);
 	const entries = buildEntryViews(snapshot, providerId, snapshot.now);
+	const { displayEntries, poolCount, reordering, selectedIndex } = detailDisplayEntries(entries, view, providerId);
 	const kind: PoolKind = pool?.kind ?? snapshot.pools.find((item) => item.providerId === providerId)?.poolKind ?? "keys";
 	const oauth = kind === "oauth";
 	const live = entries.filter((entry) => entry.state === "live").length;
 	const cooldown = entries.filter((entry) => entry.state === "cooldown").length;
 	const exhausted = entries.filter((entry) => entry.exhausted).length;
-	const counts = [`${live} ready`, ...(cooldown > 0 ? [`${cooldown} cooldown`] : []), ...(exhausted > 0 ? [`${exhausted} exhausted`] : [])];
-	const selectedIndex = clamp(view.detailSelected, 0, Math.max(0, entries.length - 1));
+	const counts = [`${live} ok`, ...(cooldown > 0 ? [`${cooldown} cooldown`] : []), ...(exhausted > 0 ? [`${exhausted} exhausted`] : [])];
+	const railNote =
+		reordering !== undefined
+			? {
+					text: `Moving ${cleanText(reordering.entry)} · ${reordering.targetIndex + 1}/${poolCount}`,
+					pieces: [
+						{ text: `Moving ${cleanText(reordering.entry)}`, color: "accent" },
+						{ text: ` · ${reordering.targetIndex + 1}/${poolCount}`, color: "muted" },
+					],
+					keep: true,
+				}
+			: dimNote(counts.join(" · "));
 	const rows = geo.cards
-		? entries.map((entry, index) => entryCardRow(entry, index === selectedIndex, geo, snapshot.config.showFullKeys === true))
+		? displayEntries.map((entry, index) =>
+				entryCardRow(
+					entry,
+					index === selectedIndex,
+					geo,
+					snapshot.config.showFullKeys === true,
+					reordering !== undefined && index === selectedIndex,
+				),
+			)
 		: narrowRows(
 				geo.lane,
-				entries.map((entry, index) => ({ selected: index === selectedIndex, cells: entryNarrowCells(entry, index === selectedIndex) })),
+				displayEntries.map((entry, index) => ({
+					selected: index === selectedIndex,
+					marker: reordering !== undefined && index === selectedIndex ? "↕ " : undefined,
+					cells: entryNarrowCells(entry, index === selectedIndex),
+				})),
 			);
 	const left: Piece[] = [
 		{ text: "Pools", color: "muted" },
@@ -2081,7 +2138,7 @@ function detailBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): 
 						[
 							{ text: "No keys yet. Add one with ", color: "muted" },
 							...keycap("n"),
-							{ text: " or bring in a list with ", color: "muted" },
+							{ text: " or bulk add with ", color: "muted" },
 							...keycap("b"),
 							{ text: ".", color: "muted" },
 						],
@@ -2092,10 +2149,10 @@ function detailBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): 
 		groups: [
 			{
 				title: oauth ? "Accounts" : "Keys",
-				note: dimNote(counts.join(" · ")),
+				note: railNote,
 				heading: geo.cards ? detailHeading(geo, oauth, snapshot.config.showFullKeys === true) : undefined,
 				rows,
-				focus: entries.length === 0 ? -1 : selectedIndex,
+				focus: displayEntries.length === 0 ? -1 : selectedIndex,
 				focused: true,
 				...(empty.length > 0 ? { empty } : {}),
 			},
@@ -2640,8 +2697,8 @@ function singleKeyNameBoard(dialog: Extract<TuiDialog, { kind: "single-key-name"
 		context: { left: breadcrumb("Pools", provider, "Key name") },
 		groups: [
 			{
-				title: `Name the API key for ${provider}`,
-				lead: leadNote("Leave blank to auto-assign key-N · press Enter to continue", geo),
+				title: `Name key for ${provider}`,
+				lead: leadNote("Blank for auto key-N", geo),
 				rows: [row],
 				focus: 0,
 				focused: true,
@@ -2653,21 +2710,17 @@ function singleKeyNameBoard(dialog: Extract<TuiDialog, { kind: "single-key-name"
 function singleKeyBoard(dialog: Extract<TuiDialog, { kind: "single-key" }>, geo: Geometry): Board {
 	const provider = cleanText(dialog.provider);
 	const label = dialog.name ? cleanText(dialog.name) : "";
+	const shown = dialog.buffer === "" ? "" : tailText(cleanText(dialog.buffer), Math.max(1, width(geo) - 1));
 	const row: Row =
-		dialog.buffer.trim() === ""
+		shown === ""
 			? { selected: false, pieces: [CARET, { text: " key", color: "dim" }] }
-			: { selected: false, pieces: [...previewLine(dialog.buffer, true), CARET] };
+			: { selected: false, pieces: [{ text: shown, color: "text" }, CARET] };
 	return {
 		context: { left: breadcrumb("Pools", provider, "Single key") },
 		groups: [
 			{
 				title: `Add an API key to ${provider}`,
-				lead: leadNote(
-					label !== ""
-						? `Label: ${label} · whole line is the key · stays masked`
-						: "Type or paste one key — the whole line is the key. It stays masked.",
-					geo,
-				),
+				...(label !== "" ? { lead: leadNote(`Label: ${label}`, geo) } : {}),
 				rows: [row],
 				focus: 0,
 				focused: true,
@@ -2688,7 +2741,6 @@ function renameEntryBoard(dialog: Extract<TuiDialog, { kind: "rename-entry" }>, 
 		groups: [
 			{
 				title: `Rename "${entry}" in ${provider}`,
-				lead: leadNote("Enter a unique label for this entry · press Enter to save", geo),
 				rows: [row],
 				focus: 0,
 				focused: true,
@@ -2710,7 +2762,7 @@ function confirmBoard(dialog: Extract<TuiDialog, { kind: "confirm-remove" }>, ge
 				focused: true,
 				empty: [
 					[{ text: `Remove "${entry}" from ${provider}?`, color: "text" }],
-					[{ text: fitText("The entry is deleted from pi-keygate.json. You can re-add it later.", width(geo)), color: "muted" }],
+					[{ text: fitText("Deleted from pi-keygate.json.", width(geo)), color: "muted" }],
 				],
 			},
 		],
@@ -2791,7 +2843,7 @@ function tabPieces(tab: TuiTab, active: boolean, wide: boolean): Piece[] {
 	return [{ text, color: active ? "accent" : "muted", bold: active }];
 }
 
-/** Wordmark, three stable tab slots and the tab chips; chips drop before the active tab does. */
+/** Wordmark and three stable tab slots; the right side shows only the active dialog or editor. */
 function renderNav(view: TuiViewState, geo: Geometry, theme: TuiTheme, side: { label: string; editing: boolean } | undefined): string {
 	const wide = geo.cards && geo.lane >= 70;
 	const slots: Piece[] = [];
@@ -2802,17 +2854,12 @@ function renderNav(view: TuiViewState, geo: Geometry, theme: TuiTheme, side: { l
 	const wordmark: Piece[] = [{ text: "keygate", color: "accent", bold: true }, plain(wide ? "    " : "  ")];
 	const left: Piece[] = [...wordmark, ...slots];
 	const right: Piece[] =
-		side === undefined
-			? [...keycap("Tab"), plain(" "), ...keycap("Shift+Tab")]
-			: [{ text: side.editing ? `Editing ${side.label}` : side.label, color: "muted" }];
+		side === undefined ? [] : [{ text: side.editing ? `Editing ${side.label}` : side.label, color: "muted" }];
 	const options: Array<{ left: Piece[]; right: Piece[] }> =
-		side === undefined
+		right.length === 0
 			? [
-					{ left, right },
-					{ left, right: right.slice(0, 3) },
 					{ left, right: [] },
 					{ left: slots, right: [] },
-					{ left: slots, right },
 				]
 			: [
 					{ left, right },
@@ -2820,11 +2867,13 @@ function renderNav(view: TuiViewState, geo: Geometry, theme: TuiTheme, side: { l
 				];
 	let chosen = options[options.length - 1] ?? { left: [], right: [] };
 	for (const option of options) {
-		if (visibleWidth(piecesText(option.left)) + 2 + visibleWidth(piecesText(option.right)) <= geo.lane) {
+		const need = option.right.length === 0 ? visibleWidth(piecesText(option.left)) : visibleWidth(piecesText(option.left)) + 2 + visibleWidth(piecesText(option.right));
+		if (need <= geo.lane) {
 			chosen = option;
 			break;
 		}
 	}
+	if (chosen.right.length === 0) return exact(paint(theme, chosen.left), geo.lane);
 	const gap = Math.max(2, geo.lane - visibleWidth(piecesText(chosen.left)) - visibleWidth(piecesText(chosen.right)));
 	return exact(paint(theme, [...chosen.left, plain(" ".repeat(gap)), ...chosen.right]), geo.lane);
 }
@@ -2926,6 +2975,13 @@ function detailLegend(snapshot: TuiSnapshot, view: TuiViewState): LegendEntry[] 
 	const providerId = view.detailProvider;
 	const pool = providerId === undefined ? undefined : poolFor(snapshot, providerId);
 	const entries = providerId === undefined ? [] : buildEntryViews(snapshot, providerId, snapshot.now);
+	if (providerId !== undefined && detailDisplayEntries(entries, view, providerId).reordering !== undefined) {
+		return [
+			{ keys: "↑↓", label: "Move" },
+			{ keys: "Enter", label: "Place", primary: true },
+			{ keys: "Esc", label: "Cancel" },
+		];
+	}
 	const selected = entries[clamp(view.detailSelected, 0, Math.max(0, entries.length - 1))];
 	const oauth = pool?.kind === "oauth" || (pool === undefined && entries.some((entry) => entry.kind === "oauth"));
 	const poolEntriesCount = entries.filter((entry) => entry.readOnly !== true).length;
@@ -2936,7 +2992,7 @@ function detailLegend(snapshot: TuiSnapshot, view: TuiViewState): LegendEntry[] 
 	if (!oauth) legend.push({ keys: "b", label: "Bulk add" });
 	legend.push({ keys: "Esc", label: "Back" });
 	if (entries.length > 0 && selected?.readOnly !== true) legend.push({ keys: "e", label: "Rename", line: 1 });
-	if (poolEntriesCount > 1 && selected?.readOnly !== true) legend.push({ keys: "K/J", label: "Reorder", line: 1 });
+	if (poolEntriesCount > 1 && selected?.readOnly !== true) legend.push({ keys: "m", label: "Reorder", line: 1 });
 	if (selected?.exhausted === true) legend.push({ keys: "r", label: "Re-enable", line: 1 });
 	if (entries.some((entry) => entry.exhausted)) legend.push({ keys: "R", label: "Re-enable all", line: 1 });
 	if (entries.length > 0 && selected?.readOnly !== true) legend.push({ keys: "d", label: "Remove", line: 1 });
@@ -3267,6 +3323,7 @@ export class KeyGateTuiSession {
 		this.view.tab = "pools";
 		this.view.poolsMode = "detail";
 		this.view.detailProvider = providerId;
+		this.view.reordering = undefined;
 		const entries = buildEntryViews(this.snapshot, providerId, this.snapshot.now);
 		const active = entries.findIndex((entry) => entry.active);
 		this.view.detailSelected = active >= 0 ? active : 0;
@@ -3508,6 +3565,7 @@ export class KeyGateTuiComponent implements Component {
 	private switchTab(direction: 1 | -1): void {
 		const view = this.session.view;
 		view.tab = cycleTab(view.tab, direction);
+		view.reordering = undefined;
 		view.status = undefined;
 		this.requestRender();
 	}
@@ -3570,9 +3628,50 @@ export class KeyGateTuiComponent implements Component {
 				const providerId = view.detailProvider;
 				const pool = providerId ? poolFor(snapshot, providerId) : undefined;
 				const entries = providerId ? buildEntryViews(snapshot, providerId, snapshot.now) : [];
-				const selected = entries[clamp(view.detailSelected, 0, Math.max(0, entries.length - 1))];
 				const target = pool?.name ?? providerId;
+				const activeReorder =
+					providerId && view.reordering?.provider === providerId
+						? detailDisplayEntries(entries, view, providerId).reordering
+						: undefined;
+				if (view.reordering !== undefined && activeReorder === undefined) {
+					view.reordering = undefined;
+				}
+				if (activeReorder !== undefined && providerId && target) {
+					const loginOffset = entries[0]?.readOnly === true ? 1 : 0;
+					const poolCount = entries.length - loginOffset;
+					if (matchesKey(data, "escape")) {
+						view.reordering = undefined;
+						view.detailSelected = loginOffset + activeReorder.fromIndex;
+						this.setStatus("info", "Reorder cancelled.");
+					} else if (matchesKey(data, "up")) {
+						const next = Math.max(0, activeReorder.targetIndex - 1);
+						view.reordering = { ...activeReorder, targetIndex: next };
+						view.detailSelected = loginOffset + next;
+					} else if (matchesKey(data, "down")) {
+						const next = Math.min(poolCount - 1, activeReorder.targetIndex + 1);
+						view.reordering = { ...activeReorder, targetIndex: next };
+						view.detailSelected = loginOffset + next;
+					} else if (matchesKey(data, "home")) {
+						view.reordering = { ...activeReorder, targetIndex: 0 };
+						view.detailSelected = loginOffset;
+					} else if (matchesKey(data, "end")) {
+						const next = Math.max(0, poolCount - 1);
+						view.reordering = { ...activeReorder, targetIndex: next };
+						view.detailSelected = loginOffset + next;
+					} else if (matchesKey(data, "enter") || matchesKey(data, "space")) {
+						view.reordering = undefined;
+						if (activeReorder.targetIndex === activeReorder.fromIndex) {
+							view.detailSelected = loginOffset + activeReorder.fromIndex;
+							this.setStatus("info", "Order unchanged.");
+						} else {
+							this.run(() => this.moveEntry(target, activeReorder.entry, activeReorder.targetIndex, loginOffset, poolCount));
+						}
+					}
+					return;
+				}
+				const selected = entries[clamp(view.detailSelected, 0, Math.max(0, entries.length - 1))];
 				if (matchesKey(data, "escape")) {
+					view.reordering = undefined;
 					view.poolsMode = "list";
 					return;
 				}
@@ -3608,7 +3707,7 @@ export class KeyGateTuiComponent implements Component {
 					} else {
 						this.openDialog({ kind: "rename-entry", provider: target, entry: selected.name, buffer: selected.name });
 					}
-				} else if (matchesKey(data, "shift+up") || matchesKey(data, "shift+k")) {
+				} else if (matchesKey(data, "m")) {
 					if (!selected) this.setStatus("info", "No entry selected.");
 					else if (selected.readOnly === true) {
 						this.setStatus("info", "auth.json is managed by pi and cannot be reordered.");
@@ -3616,19 +3715,11 @@ export class KeyGateTuiComponent implements Component {
 						const loginOffset = entries[0]?.readOnly === true ? 1 : 0;
 						const poolEntriesCount = entries.length - loginOffset;
 						const poolIndex = clamp(view.detailSelected, 0, Math.max(0, entries.length - 1)) - loginOffset;
-						if (poolIndex <= 0) this.setStatus("info", `${selected.name} is already first.`);
-						else this.run(() => this.moveEntry(target, selected.name, poolIndex - 1, loginOffset, poolEntriesCount));
-					}
-				} else if (matchesKey(data, "shift+down") || matchesKey(data, "shift+j")) {
-					if (!selected) this.setStatus("info", "No entry selected.");
-					else if (selected.readOnly === true) {
-						this.setStatus("info", "auth.json is managed by pi and cannot be reordered.");
-					} else {
-						const loginOffset = entries[0]?.readOnly === true ? 1 : 0;
-						const poolEntriesCount = entries.length - loginOffset;
-						const poolIndex = clamp(view.detailSelected, 0, Math.max(0, entries.length - 1)) - loginOffset;
-						if (poolIndex >= poolEntriesCount - 1) this.setStatus("info", `${selected.name} is already last.`);
-						else this.run(() => this.moveEntry(target, selected.name, poolIndex + 1, loginOffset, poolEntriesCount));
+						if (poolEntriesCount <= 1) this.setStatus("info", "Add another entry to reorder.");
+						else {
+							view.reordering = { provider: providerId, entry: selected.name, fromIndex: poolIndex, targetIndex: poolIndex };
+							view.status = undefined;
+						}
 					}
 				} else if (matchesKey(data, "r")) {
 					if (!selected) this.setStatus("info", "No entry selected.");

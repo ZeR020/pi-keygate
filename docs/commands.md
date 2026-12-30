@@ -27,10 +27,12 @@ when interactive (`ctx.mode === "tui"` and UI available) and falls back to help 
 Bare `/keygate` opens the polished 3-tab TUI with `Tab` / `Shift+Tab` switching:
 
 - **Pools** — list only existing pools plus providers logged in via `/login`; `[a] Add provider`
-  opens a searchable picker (or custom id). Selecting a pool shows masked entries with badges
-  (`active`, `pinned`, `live`, `cooldown`, `exhausted (reason)`), and supports switch/pin, add single
-  key / capture OAuth login, **bulk add keys** (multi-line paste box or `.txt` file import), re-enable
-  exhausted keys, and remove with confirmation.
+  opens a searchable picker (or custom id). The pool summary (`N pools · X ok · Y exhausted`) sits on
+  the **Pools** card border. Selecting a pool shows masked entries with consistent lowercase badges
+  (`active`, `pinned`, `ok`, `cooldown`, `exhausted · <reason>`), and supports switch/pin, add single
+  key / capture OAuth login, **bulk add keys** (multi-line paste box or `.txt` file import), rename
+  (`[e]`), pick-and-drop reorder (`[m]` → `↑`/`↓` → `Enter`/`Space`, `Esc` cancels; `auth.json` stays
+  pinned first), re-enable exhausted keys (`[r]` / `[R]`), and remove with confirmation (`[d]`).
   The **Active** column names the source in effect and masks its key — `● auth.json ••••last4` for
   pi's stored `auth.json` key, `● pool: key-1 ••••last4` for a pool entry — and a pool with
   `useStoredLoginFirst` also lists a read-only `auth.json` row. At 80–88 columns the source and
@@ -66,12 +68,11 @@ unless `showFullKeys` is enabled (local TUI/status only); every other output sta
   key and cuts a key with an internal `=` into a label and the wrong value, so it never
   silently stores half a secret.
 
-Single-key entry — the TUI's "Add a single key" card and `/keygate add <provider> [name]` — is
-always whole-line (raw): whatever you type or paste is the key. Both ask through a masked prompt
-that shows nothing of the key while you type (a fixed row of bullets), so a key never appears on
-screen, in scrollback or in a recording. Its last four characters (`••••last4`) are shown only
-after it is stored — in the pool list and `/keygate status`. `/keygate quota` displays entry names
-and readings, never keys.
+Single-key entry is always whole-line (raw): whatever you type or paste is the key. Inside the
+TUI's "Add a single key" dialog, the typed key is visible so you can verify what you are entering
+while notifications, errors, traces, and stored entries remain masked (`••••last4`). The CLI
+`/keygate add <provider> [name]` command continues to use a masked prompt (`MaskedKeyInput`).
+`/keygate quota` displays entry names and readings, never keys.
 
 ## Commands reference
 

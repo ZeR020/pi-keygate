@@ -584,7 +584,9 @@ try {
 			detail.includes("••••1111") &&
 				detail.includes("active") &&
 				detail.includes("pinned") &&
-				detail.includes("ready") &&
+				detail.includes("○ ok") &&
+				detail.includes("2 ok · 1 cooldown · 1 exhausted") &&
+				!detail.includes("ready") &&
 				!detail.includes("○ live") &&
 				!detail.includes("API keys") &&
 				detail.includes("Strategy: failover") &&
@@ -1489,7 +1491,7 @@ try {
 		let cardProblems = 0;
 		let secretLeaks = 0;
 		let frames = 0;
-		for (const shape of Object.values(dialogs)) {
+		for (const [kind, shape] of Object.entries(dialogs)) {
 			for (const theme of [plainTheme, ansiTheme]) {
 				for (const width of [60, 80, 84, 88, 100]) {
 					for (const height of [12, 23, 40]) {
@@ -1507,7 +1509,8 @@ try {
 							if (close !== "│" && close !== "╮" && close !== "╯") railProblems += 1;
 							if (cell(line, 1 + pad) === "╭") tops += 1;
 							if (cell(line, 1 + pad) === "╰") bottoms += 1;
-							if (leaked(line)) secretLeaks += 1;
+							// single-key intentionally shows the typed key while adding; all other dialogs stay masked.
+							if (kind !== "single-key" && leaked(line)) secretLeaks += 1;
 						}
 						if (tops !== 1 || bottoms !== 1) cardProblems += 1;
 					}
@@ -1524,7 +1527,7 @@ try {
 			cardProblems === 0 && heightProblems === 0,
 			`${cardProblems} card problems, ${heightProblems} height problems`,
 		);
-		check("no dialog frame shows a raw key, even one pasted inside a comment", secretLeaks === 0, `${secretLeaks} leaking lines`);
+		check("no masked dialog frame shows a raw key, even one pasted inside a comment", secretLeaks === 0, `${secretLeaks} leaking lines`);
 
 		const footers = Object.fromEntries(
 			Object.entries(dialogs).map(([kind, shape]) => [kind, stripTerminalSequences(frame(shape).at(-2) ?? "")]),
@@ -1538,17 +1541,15 @@ try {
 		const singleFrame = text(frame(dialogs["single-key"]));
 		const menuFrame = text(frame(dialogs["import-mode"]));
 		check(
-			"pasted lines preview as a fixed mask with no key characters, while comments stay readable",
+			"pasted lines preview as a fixed mask with no key characters, while comments stay readable; single-key shows typed input minimally",
 			pasteFrame.includes("••••••••") &&
 				pasteFrame.includes("team-b=••••••••") &&
 				pasteFrame.includes("# comment") &&
 				!pasteFrame.includes("short") &&
-				singleFrame.includes("••••••••") &&
-				!singleFrame.includes("team-c") &&
+				singleFrame.includes(`team-c=${KEY_THREE}`) &&
+				!singleFrame.includes("It stays masked.") &&
 				!leaked(pasteFrame) &&
-				!leaked(singleFrame) &&
-				!maskShows(pasteFrame, true) &&
-				!maskShows(singleFrame),
+				!maskShows(pasteFrame, true),
 			pasteFrame,
 		);
 		check(
@@ -1664,10 +1665,7 @@ try {
 				component.handleInput(ch);
 				seen.push(liveFrame(live));
 			}
-			// Checked on every frame of the sequence: a rolling "last four" preview hid
-			// nothing per frame, yet a recording of all frames rebuilt the whole key.
-			const exposed = leaked(text(seen)) || seen.some((frame) => maskShows(frame));
-			const masked = !exposed && liveFrame(live).includes("••••••••");
+			const typingShown = liveFrame(live).includes(KEY_FOUR);
 			component.handleInput("\u001b");
 			const cancelled = live.view.dialog === undefined && ctl.calls.addKeysBulk.length === 0 && live.view.status?.text === "No key added.";
 			component.handleInput("n");
@@ -1678,22 +1676,21 @@ try {
 			component.handleInput(pasted("solo=sk-single-0009\nignored-second-line"));
 			component.handleInput("\r");
 			await component.flush();
-			// Stored: the runtime now knows the key, and only now may its last four show.
+			// Stored: the runtime now knows the key, and it displays masked as ••••0009.
 			ctl.runtimes.get("fireworks").keys.push(keyState("key-5", "solo=sk-single-0009"));
 			live.refresh(createCtx());
 			const stored = liveFrame(live);
 			check(
-				"the single-key card shows no key character while typing, and its last four only once added",
-				!exposed &&
-					masked &&
+				"the single-key card shows the typed key while adding, stores it whole, and masks it once stored",
+				typingShown &&
 					cancelled &&
 					empty &&
 					JSON.stringify(ctl.calls.addKeysBulk) ===
 						JSON.stringify([["fireworks", [{ name: "key-5", value: "solo=sk-single-0009" }]]]) &&
 					live.view.status?.tone === "success" &&
 					stored.includes("••••0009") &&
-					!seen.some((frame) => frame.includes("0009")),
-				`exposed=${exposed} masked=${masked} cancelled=${cancelled} empty=${empty} ${JSON.stringify(ctl.calls.addKeysBulk)} | ${live.view.status?.text}`,
+					!stored.includes("solo=sk-single-0009"),
+				`typingShown=${typingShown} cancelled=${cancelled} empty=${empty} ${JSON.stringify(ctl.calls.addKeysBulk)} | ${live.view.status?.text}`,
 			);
 		}
 
@@ -1875,8 +1872,8 @@ try {
 			JSON.stringify(bulk),
 		);
 		check(
-			"L3: the single-key card never shows a key prefix as a label or any part of the key",
-			!preview.includes("QUJD") && !preview.includes("ignored") && !preview.includes("UA==") && preview.includes("••••••••") && !maskShows(preview),
+			"L3: the single-key card shows the typed padded key visibly and ignores pasted extra lines",
+			preview.includes(padded) && !preview.includes("ignored") && !preview.includes("It stays masked."),
 			preview,
 		);
 	}
@@ -2012,10 +2009,11 @@ try {
 		session.view.detailSelected = 0;
 		const detail = render(session);
 		check(
-			"login: the /login row reads ACTIVE with its hint and no raw key",
+			"login: the /login row reads active with consistent casing, its hint, and no raw key",
 			detail.includes("auth.json") &&
 				detail.includes("••••9f3a") &&
-				detail.includes("ACTIVE") &&
+				detail.includes("● active") &&
+				!detail.includes("● ACTIVE") &&
 				detail.includes("Primary source") &&
 				!detail.includes("Used first · auth.json") &&
 				!detail.includes(LOGIN_KEY),
@@ -2046,8 +2044,12 @@ try {
 			mounted.refresh(ctx);
 			const benched = render(mounted, 140);
 			check(
-				`login: EXHAUSTED shows ${reason} on the login row and offers re-enable`,
-				benched.includes(`EXHAUSTED · ${reason}`) && !benched.includes("Benched") && benched.includes("Re-enable"),
+				`login: exhausted shows ${reason} consistently with no inline [r] re-enable and footer offers Re-enable`,
+				benched.includes(`× exhausted · ${reason}`) &&
+					!benched.includes("EXHAUSTED") &&
+					!benched.includes("[r] re-enable") &&
+					!benched.includes("Benched") &&
+					benched.includes("[r] Re-enable"),
 				benched,
 			);
 		}
@@ -2220,7 +2222,7 @@ try {
 			oauthFrame,
 		);
 
-		// Masked input stays fixed even with showFullKeys ON.
+		// Single-key add input shows the typed key while adding (status/notifications remain secret-free).
 		const inputController = createController();
 		inputController.config.showFullKeys = true;
 		const inputSession = new KeyGateTuiSession(inputController);
@@ -2231,11 +2233,8 @@ try {
 		typed(inputComponent, TYPED_SECRET);
 		const typingFrame = text(inputComponent.render(100));
 		check(
-			"showFullKeys true: masked key entry keeps EDITING_MASK and reveals nothing typed",
-			typingFrame.includes(EDITING_MASK) &&
-				!typingFrame.includes(TYPED_SECRET) &&
-				!typingFrame.includes("9999") &&
-				!maskShows(typingFrame),
+			"single-key add input shows the typed key visibly without verbose mask copy",
+			typingFrame.includes(TYPED_SECRET) && !typingFrame.includes("It stays masked.") && !typingFrame.includes(EDITING_MASK),
 			typingFrame,
 		);
 	}
@@ -2553,10 +2552,14 @@ try {
 		session.refresh(createCtx());
 		const list = text(renderTui(session.snapshot, session.view, { width: 100, height: 40, theme: plainTheme }));
 		check(
-			"L3: providers without a pool are grouped as having a credential, not as /login",
+			"L3: providers without a pool are grouped as having a credential, not as /login, with summary on the card rail and no Tab hints",
 			list.includes("Configured · no pool yet") &&
-				list.includes("3 ready · 1 exhausted") &&
+				list.includes("3 ok · 1 exhausted") &&
+				list.includes("╭─ Pools") &&
+				!list.includes("ready") &&
 				!list.includes("3 live") &&
+				!list.includes("[Tab]") &&
+				!list.includes("[Shift+Tab]") &&
 				!list.includes("Logged in · no pool yet"),
 			list,
 		);
@@ -2753,13 +2756,13 @@ try {
 		component.handleInput("\r");
 		await component.flush();
 		check(
-			"v024: promptKeyName ON prompts for optional label while keeping key entry masked",
+			"v024: promptKeyName ON prompts for optional label and shows typed key in single-key dialog",
 			nameOpen &&
-				nameFrame.includes("Name the API key") &&
+				nameFrame.includes("Name key for") &&
 				keyOpen &&
 				keyFrame.includes("Label: prod") &&
-				!keyFrame.includes("sk-prod-9999") &&
-				keyFrame.includes("••••••••") &&
+				!keyFrame.includes("stays masked") &&
+				keyFrame.includes("sk-prod-9999") &&
 				JSON.stringify(local.calls.addKeysBulk.at(-1)?.[1]) === JSON.stringify([{ name: "prod", value: "sk-prod-9999" }]),
 			JSON.stringify({ nameOpen, keyOpen, added: local.calls.addKeysBulk.at(-1), status: session.view.status }),
 		);
@@ -2781,35 +2784,94 @@ try {
 			JSON.stringify({ renameOpen, calls: local.calls.renameEntry, status: session.view.status }),
 		);
 
-		// Reorder via K / J and Shift+Up / Shift+Down (cursor tracks moved entry)
+		// Pick-and-drop reorder via [m] + arrow keys + Enter/Space (Esc cancels)
 		const runtime = local.runtimes.get("fireworks");
 		runtime.storedLogin = keyState("__stored_login__", "opaque-v024-login", { lastStatus: "untried" });
 		session.refresh(createCtx());
 		const withLogin = buildEntryViews(session.snapshot, "fireworks", session.snapshot.now);
 		session.view.detailSelected = withLogin.findIndex((e) => e.name === "key-2"); // pool index 1 (detail index 2)
-		component.handleInput("K"); // move up to pool index 0 (ahead of primary, still after auth.json)
+		component.handleInput("m"); // grab key-2
+		const grabbedFrame = render(session, 100, 40);
+		component.handleInput("\u001b[A"); // Up to pool index 0 (ahead of primary, still after auth.json)
+		component.handleInput("\u001b[A"); // Up again clamps at pool index 0 — never crosses auth.json
+		const previewFrame = render(session, 100, 40);
+		component.handleInput("\r"); // Place
 		await component.flush();
-		const afterK = local.config.providers[0].keys.map((k) => k.name);
-		const cursorAfterK = session.view.detailSelected;
-		component.handleInput("\u001b[1;2B"); // Shift+Down back to pool index 1
+		const afterDrop = local.config.providers[0].keys.map((k) => k.name);
+		const cursorAfterDrop = session.view.detailSelected;
+		// Cancel with Esc leaves order unchanged
+		component.handleInput("m");
+		component.handleInput("\u001b[B"); // Down preview
+		component.handleInput("\u001b"); // Cancel
 		await component.flush();
-		const afterShiftDown = local.config.providers[0].keys.map((k) => k.name);
+		const afterCancel = local.config.providers[0].keys.map((k) => k.name);
+		const cursorAfterCancel = session.view.detailSelected;
+		// Place with Space
+		component.handleInput("m");
+		component.handleInput("\u001b[B"); // Down to pool index 1
+		component.handleInput(" "); // Space places
+		await component.flush();
+		const afterSpace = local.config.providers[0].keys.map((k) => k.name);
 		check(
-			"v024: K and Shift+Down reorder pool keys after auth.json and keep cursor on moved key",
-			afterK[0] === "key-2" &&
-				afterK[1] === "primary" &&
-				cursorAfterK === 1 &&
-				afterShiftDown[0] === "primary" &&
-				afterShiftDown[1] === "key-2" &&
+			"v025: pick-and-drop reorder ([m] + ↑↓ + Enter/Space, Esc cancels) keeps auth.json pinned first",
+			grabbedFrame.includes("↕") &&
+				grabbedFrame.includes("Moving key-2") &&
+				grabbedFrame.includes("[Enter] Place") &&
+				previewFrame.includes("1/") &&
+				afterDrop[0] === "key-2" &&
+				afterDrop[1] === "primary" &&
+				cursorAfterDrop === 1 &&
+				afterCancel[0] === "key-2" &&
+				cursorAfterCancel === 1 &&
+				afterSpace[0] === "primary" &&
+				afterSpace[1] === "key-2" &&
 				session.view.detailSelected === 2,
-			JSON.stringify({ afterK, cursorAfterK, afterShiftDown, detailSelected: session.view.detailSelected }),
+			JSON.stringify({
+				hasArrow: grabbedFrame.includes("↕"),
+				hasMoving: grabbedFrame.includes("Moving key-2"),
+				hasPlace: grabbedFrame.includes("[Enter] Place"),
+				hasPreview: previewFrame.includes("1/"),
+				afterDrop,
+				cursorAfterDrop,
+				afterCancel,
+				cursorAfterCancel,
+				afterSpace,
+				detailSelected: session.view.detailSelected,
+			}),
 		);
+
+		// Insert/shift semantics across a 20-key list: #20 placed at #5 shifts #5 → #6
+		{
+			const bigCtl = createController();
+			const bigKeys = Array.from({ length: 20 }, (_, i) => ({ name: `k-${i + 1}`, value: `sk-big-${String(i + 1).padStart(4, "0")}` }));
+			bigCtl.config.providers[0].keys = bigKeys.map((k) => ({ ...k }));
+			bigCtl.runtimes.get("fireworks").keys = bigKeys.map((k) => keyState(k.name, k.value));
+			const bigSession = new KeyGateTuiSession(bigCtl);
+			const { component: bigComp } = mount(bigSession, createCtx());
+			bigComp.handleInput("\r"); // open fireworks
+			bigSession.view.detailSelected = 19; // k-20 (#20)
+			bigComp.handleInput("m");
+			for (let i = 0; i < 15; i += 1) bigComp.handleInput("\u001b[A"); // move to index 4 (#5)
+			bigComp.handleInput("\r");
+			await bigComp.flush();
+			const names = bigCtl.config.providers[0].keys.map((k) => k.name);
+			const expected = [
+				"k-1", "k-2", "k-3", "k-4", "k-20",
+				"k-5", "k-6", "k-7", "k-8", "k-9", "k-10", "k-11", "k-12", "k-13", "k-14",
+				"k-15", "k-16", "k-17", "k-18", "k-19",
+			];
+			check(
+				"v025: pick-and-drop uses insert/shift semantics (#20 → #5 shifts #5 → #6)",
+				JSON.stringify(names) === JSON.stringify(expected) && bigSession.view.detailSelected === 4,
+				JSON.stringify({ names, detailSelected: bigSession.view.detailSelected }),
+			);
+		}
 
 		// auth.json refuses rename and reorder
 		session.view.detailSelected = 0;
 		component.handleInput("e");
 		const renameLoginMsg = session.view.status?.text ?? "";
-		component.handleInput("K");
+		component.handleInput("m");
 		const reorderLoginMsg = session.view.status?.text ?? "";
 		check(
 			"v024: auth.json row refuses rename and reorder",
@@ -2823,8 +2885,8 @@ try {
 		session.view.detailSelected = 1;
 		const detailRendered = render(session, 100, 40);
 		check(
-			"v024: detail legend shows [e] Rename and [K/J] Reorder",
-			detailRendered.includes("[e] Rename") && detailRendered.includes("[K/J] Reorder"),
+			"v025: detail legend shows [e] Rename and [m] Reorder",
+			detailRendered.includes("[e] Rename") && detailRendered.includes("[m] Reorder"),
 			detailRendered,
 		);
 	}
