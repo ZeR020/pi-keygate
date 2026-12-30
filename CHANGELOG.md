@@ -5,6 +5,29 @@ Notable changes to **pi-keygate**.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.4] — 2026-12-30
+
+### Added
+
+- **Key naming & renaming:** press `[e]` in Pool Detail to rename pool entries (atomic locked
+  `0600` writes, migrating active/exhausted state while keeping `auth.json` read-only).
+- **Opt-in `promptKeyName` setting (default `false`):** keeps `[n]` single-key entry fast by
+  default, or prompts for an optional label before masked key entry when enabled.
+- **Key reordering:** press `[K]` / `[J]` (or `Shift+↑` / `Shift+↓`) in Pool Detail to reorder
+  keys and control failover order after `auth.json`.
+- **Opt-in `startupNotice` setting (default `false`):** hides the startup summary message unless
+  enabled (with proper singular/plural wording when turned on).
+
+### Changed
+
+- **Cleaner Pool Detail & status wording:** replaced `Used first · auth.json` with
+  `Primary source`, replaced `API keys · failover` with `Strategy: failover`, and renamed `live`
+  / `LIVE` to `ready` / `READY` to clearly distinguish standby entries from `ACTIVE`.
+- **Formal Settings & TUI copy:** renamed `Use auth.json first` to `Prioritize auth.json` and
+  tightened Settings, Triggers, Strategy (preserving prompt-cache warnings), and bulk-import
+  naming hints (`label=key` with automatic `key-N` fallback) so labels align cleanly without
+  truncation.
+
 ## [0.2.3] — 2026-12-29
 
 ### Performance
