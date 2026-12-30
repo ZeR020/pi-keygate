@@ -228,6 +228,38 @@ export function clearExhausted(
 	);
 }
 
+/** Rename an entry in persisted runtime state (active pointer and exhaustion record). */
+export function renameStateEntry(
+	providerId: string,
+	oldName: string,
+	newName: string,
+	file?: string,
+): SaveResult {
+	if (!oldName || !newName || oldName === newName) return { ok: true };
+	return mutateState<SaveResult>(
+		file,
+		(state) => {
+			const provider = state.providers[providerId];
+			if (!provider) return { changed: false, result: { ok: true } };
+			let changed = false;
+			if (provider.active === oldName) {
+				provider.active = newName;
+				changed = true;
+			}
+			if (provider.exhausted && Object.hasOwn(provider.exhausted, oldName)) {
+				const record = provider.exhausted[oldName]!;
+				delete provider.exhausted[oldName];
+				provider.exhausted[newName] = record;
+				changed = true;
+			}
+			if (changed) storeProvider(state, providerId, provider);
+			return { changed, result: { ok: true } };
+		},
+		{ ok: true },
+		(error) => ({ ok: false, error }),
+	);
+}
+
 /** Clear every active pointer while preserving persistent exhaustion records. */
 export function clearAllActive(file?: string): SaveResult {
 	return mutateState<SaveResult>(

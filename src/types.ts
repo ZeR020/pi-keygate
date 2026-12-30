@@ -145,6 +145,10 @@ export interface KeyGateConfig {
 	useStoredLoginFirst?: boolean;
 	/** Reveal full API keys in the local TUI and /keygate status. Defaults to false (masked). */
 	showFullKeys?: boolean;
+	/** Show the startup activation summary notification when keygate activates. Defaults to false. */
+	startupNotice?: boolean;
+	/** Prompt for an optional key label when adding a single API key in the TUI. Defaults to false. */
+	promptKeyName?: boolean;
 	warnings?: string[];
 }
 

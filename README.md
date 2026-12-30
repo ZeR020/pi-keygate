@@ -42,7 +42,7 @@ pi install /path/to/pi-keygate
 - **Configurable failover triggers** — control whether quota exhaustion, rate limits (`429`), auth errors (`401`/`403`), and OAuth refresh failures rotate credentials, globally or per provider.
 - **Persistent exhaustion tracking** — exhausted API keys are recorded in `~/.pi/agent/pi-keygate-state.json` so they stay skipped across restarts until you re-enable or replace them.
 - **Provider adapters** — includes specific error handling for `river`, `neuralwatt`, `fireworks`, `openai-codex`, `openai`, `deepseek`, `anthropic`, `openrouter`, `google`, and `xai`, along with a conservative fallback and custom regex triggers for other providers.
-- **Tabbed TUI (`/keygate`)** — manage pools, triggers, and settings in three tabs (`Pools`, `Triggers`, `Settings`), including bulk key paste and `.txt` file import.
+- **Tabbed TUI (`/keygate`)** — manage pools, triggers, and settings in three tabs (`Pools`, `Triggers`, `Settings`), including renaming (`e`), reordering (`K`/`J` or `Shift+↑`/`Shift+↓`), single-key naming (`promptKeyName`, off by default), bulk key paste (`label=key` or bare keys), and `.txt` file import.
 - **Rotation strategies** — `failover` (default), `round-robin`, `stalest-first`, `random`, and `quota-first`.
 - **Credential handling** — keys are masked in the UI and notifications (`••••last4`), state and config files are written atomically with mode `0600`, and corrupt JSON files are never overwritten. The global `showFullKeys` setting (OFF by default) can reveal full API keys in the local TUI and `/keygate status` only; traces, notifications, errors, and masked key entry stay masked.
 

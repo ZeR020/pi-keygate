@@ -56,6 +56,8 @@ Top-level fields:
 | `leases` | `true` | Global default for cross-process entry leases. |
 | `useStoredLoginFirst` | `true` | Global default for `keys` pools: spend pi's stored `auth.json` API key before the pool's own keys — see [`auth.json` first](#authjson-first). |
 | `showFullKeys` | `false` | Reveal full API keys in the local TUI (Pools row and Provider Detail) and `/keygate status`. Long keys wrap onto continuation lines in the TUI instead of truncating; never affects trace logs, notifications, errors, or masked key entry. |
+| `startupNotice` | `false` | Display the `keygate: active (...)` startup summary notification when keygate activates. |
+| `promptKeyName` | `false` | Prompt for an optional label before entering a key when adding a single API key in the TUI (`[n]`). Leave blank to auto-assign `key-N`. |
 | `notifications` | `"all"` | `"all"`, `"quiet"`, or `"silent"` — see [commands.md](commands.md#notifications). |
 
 ## `auth.json` first

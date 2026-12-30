@@ -25,6 +25,7 @@ const {
 	markExhausted,
 	clearExhausted,
 	clearAllActive,
+	renameStateEntry,
 	keyFingerprint,
 } = await import("../src/state.ts");
 
@@ -722,6 +723,31 @@ try {
 				JSON.stringify({ loadedStrict, savedStrict }),
 			);
 		}
+	}
+
+	// -----------------------------------------------------------------------
+	// v0.2.4: renameStateEntry preserves active pointer and exhaustion records
+	// -----------------------------------------------------------------------
+	{
+		const renameFile = join(baseDir, "rename-state.json");
+		saveActive("fireworks", "key-1", renameFile);
+		markExhausted("fireworks", "key-1", { at: 100, reason: "402 credits depleted", status: 402, pool: "keys" }, renameFile);
+		markExhausted("fireworks", "key-2", { at: 200, reason: "402 balance empty", status: 402, pool: "keys" }, renameFile);
+		const renamed = renameStateEntry("fireworks", "key-1", "prod", renameFile);
+		const after = loadState(renameFile).state.providers.fireworks;
+		check(
+			"renameStateEntry updates active pointer and moves exhaustion record without touching sibling entries",
+			renamed.ok === true &&
+				after?.active === "prod" &&
+				after?.exhausted?.prod?.reason === "402 credits depleted" &&
+				after?.exhausted?.["key-1"] === undefined &&
+				after?.exhausted?.["key-2"]?.reason === "402 balance empty",
+			JSON.stringify(after),
+		);
+		const noop = renameStateEntry("fireworks", "prod", "prod", renameFile);
+		check("renameStateEntry with identical name is a no-op", noop.ok === true);
+		const missing = renameStateEntry("nope", "a", "b", renameFile);
+		check("renameStateEntry on missing provider is a no-op", missing.ok === true);
 	}
 } finally {
 	restoreEnv();

@@ -20,6 +20,7 @@ import {
 	loadBulkKeysFromFile,
 	parseBulkKeys,
 	STRATEGIES,
+	uniquePoolEntryName,
 	updateConfigFile,
 	type BulkKeyParseResult,
 } from "./config.ts";
@@ -39,7 +40,7 @@ import type {
 import { STORED_LOGIN_ALIASES, STORED_LOGIN_LABEL, STORED_LOGIN_NAME } from "./types.ts";
 
 /** Row hint for a pool key whose name is one the controller also reads as pi's `/login` key. */
-const POOL_KEY_NAMED_LIKE_LOGIN = "pool key named like auth.json";
+const POOL_KEY_NAMED_LIKE_LOGIN = "Shares reserved auth.json name";
 
 // ---------------------------------------------------------------------------
 // Tabs, triggers and other fixed vocabularies
@@ -61,28 +62,28 @@ const TRIGGER_LABELS: Record<TriggerKey, string> = {
 	refreshFailed: "OAuth refresh failed",
 };
 const TRIGGER_HINTS: Record<TriggerKey, string> = {
-	quota: "Out of credits",
+	quota: "Balance or quota depleted",
 	rateLimit: "Too many requests",
-	authError: "Invalid or revoked access",
-	refreshFailed: "Login cannot refresh",
+	authError: "Invalid or revoked key",
+	refreshFailed: "Token renewal rejected",
 };
 
 const NOTIFICATION_LEVELS = ["all", "quiet", "silent"] as const;
 const NOTIFICATION_HINTS: Record<NotificationLevel, string> = {
-	all: "Every rotation",
+	all: "All rotations",
 	quiet: "Failures only",
 	// Pool exhaustion is never gated (`notifyExhausted`), so silent is not "None".
-	silent: "Exhaustion errors shown",
+	silent: "Exhaustion only",
 };
 
 const STRATEGY_ORDER = ["failover", "round-robin", "stalest-first", "random", "quota-first"] as const;
 const STRATEGY_HINTS: Record<string, string> = {
-	failover: "Stays; keeps prompt cache",
-	"round-robin": "Advances each turn; may reset prompt cache",
+	failover: "Sticky; keeps prompt cache",
+	"round-robin": "Cycles; resets prompt cache",
 	// `pickStalest` orders by the earliest `credential.expires`, not by last use.
-	"stalest-first": "Soonest expiry; may reset prompt cache",
-	random: "Random key; may reset prompt cache",
-	"quota-first": "Soonest reset, fuller; resets prompt cache",
+	"stalest-first": "Expiry; resets prompt cache",
+	random: "Random; resets prompt cache",
+	"quota-first": "Quota; resets prompt cache",
 };
 
 export type AuthKind = "api_key" | "oauth" | "dual" | "none";
@@ -263,7 +264,9 @@ export type TuiDialog =
 	| { kind: "bulk-paste"; provider: string; buffer: string; back?: TuiDialog }
 	| { kind: "bulk-raw"; provider: string; buffer: string; back?: TuiDialog }
 	| { kind: "import-file"; provider: string; buffer: string; back?: TuiDialog }
-	| { kind: "single-key"; provider: string; buffer: string; back?: TuiDialog }
+	| { kind: "single-key-name"; provider: string; buffer: string; back?: TuiDialog }
+	| { kind: "single-key"; provider: string; buffer: string; name?: string; back?: TuiDialog }
+	| { kind: "rename-entry"; provider: string; entry: string; buffer: string }
 	| { kind: "confirm-remove"; provider: string; entry: string };
 
 export interface TuiViewState {
@@ -376,7 +379,7 @@ export function buildEntryViews(snapshot: TuiSnapshot, providerId: string, now: 
 					now,
 				}),
 				readOnly: true,
-				hint: login.exhausted !== undefined ? "[r] re-enable" : "Used first · auth.json",
+				hint: login.exhausted !== undefined ? "[r] re-enable" : "Primary source",
 			},
 			...rows,
 		];
@@ -552,6 +555,8 @@ export type SettingsAction =
 	| { type: "toggle-global-login-first" }
 	| { type: "cycle-provider-login-first" }
 	| { type: "toggle-global-show-full-keys" }
+	| { type: "toggle-global-startup-notice" }
+	| { type: "toggle-global-prompt-key-name" }
 	| { type: "none"; reason: string };
 
 export type ValueTone = "success" | "muted" | "dim" | "text";
@@ -594,7 +599,7 @@ function settingsRowsFor(snapshot: TuiSnapshot, pool: ProviderConfig | undefined
 			section: "global",
 			id: "maxRetries",
 			label: "Max retries",
-			hint: "Retries per request",
+			hint: "Failover attempts per turn",
 			value: String(config.maxRetries),
 			tone: "text",
 			action: { type: "number", id: "maxRetries", unit: "count", min: 0, max: Number.MAX_SAFE_INTEGER },
@@ -603,7 +608,7 @@ function settingsRowsFor(snapshot: TuiSnapshot, pool: ProviderConfig | undefined
 			section: "global",
 			id: "cooldownMs",
 			label: "Cooldown",
-			hint: "Bench a failed key",
+			hint: "Pause duration after error",
 			value: seconds(config.cooldownMs),
 			tone: "text",
 			action: { type: "number", id: "cooldownMs", unit: "seconds", min: 0, max: SETTING_SECONDS_MAX },
@@ -612,7 +617,7 @@ function settingsRowsFor(snapshot: TuiSnapshot, pool: ProviderConfig | undefined
 			section: "global",
 			id: "overloadedCooldownMs",
 			label: "Overload cooldown",
-			hint: "Provider-wide backoff",
+			hint: "Backoff on 529 responses",
 			value: seconds(config.overloadedCooldownMs),
 			tone: "text",
 			action: { type: "number", id: "overloadedCooldownMs", unit: "seconds", min: 0, max: SETTING_SECONDS_MAX },
@@ -633,7 +638,7 @@ function settingsRowsFor(snapshot: TuiSnapshot, pool: ProviderConfig | undefined
 		section: "global",
 		id: "leases",
 		label: "Multi-window leases",
-		hint: "Isolate keys across windows",
+		hint: "Isolate keys per window",
 		value: config.leases ? "ON" : "OFF",
 		tone: config.leases ? "success" : "muted",
 		action: { type: "toggle-global-leases" },
@@ -642,8 +647,8 @@ function settingsRowsFor(snapshot: TuiSnapshot, pool: ProviderConfig | undefined
 	rows.push({
 		section: "global",
 		id: "useStoredLoginFirst",
-		label: "Use auth.json first",
-		hint: "Spend auth.json before pool",
+		label: "Prioritize auth.json",
+		hint: "Use auth.json before pool",
 		value: loginFirst ? "ON" : "OFF",
 		tone: loginFirst ? "success" : "muted",
 		action: { type: "toggle-global-login-first" },
@@ -653,10 +658,30 @@ function settingsRowsFor(snapshot: TuiSnapshot, pool: ProviderConfig | undefined
 		section: "global",
 		id: "showFullKeys",
 		label: "Show full keys",
-		hint: "Reveal keys in TUI & status",
+		hint: "Display unmasked in TUI",
 		value: showFullKeys ? "ON" : "OFF",
 		tone: showFullKeys ? "success" : "muted",
 		action: { type: "toggle-global-show-full-keys" },
+	});
+	const startupNotice = config.startupNotice === true;
+	rows.push({
+		section: "global",
+		id: "startupNotice",
+		label: "Startup notice",
+		hint: "Show summary on startup",
+		value: startupNotice ? "ON" : "OFF",
+		tone: startupNotice ? "success" : "muted",
+		action: { type: "toggle-global-startup-notice" },
+	});
+	const promptKeyName = config.promptKeyName === true;
+	rows.push({
+		section: "global",
+		id: "promptKeyName",
+		label: "Prompt for key name",
+		hint: "Ask for label on add key",
+		value: promptKeyName ? "ON" : "OFF",
+		tone: promptKeyName ? "success" : "muted",
+		action: { type: "toggle-global-prompt-key-name" },
 	});
 
 	if (!pool) return rows;
@@ -676,7 +701,7 @@ function settingsRowsFor(snapshot: TuiSnapshot, pool: ProviderConfig | undefined
 		section: "provider",
 		id: "leases",
 		label: "Leases",
-		hint: "Isolate keys across windows",
+		hint: "Isolate keys per window",
 		value: leases === undefined ? formatTriggerOverride(config.leases, undefined) : leases ? "ON" : "OFF",
 		tone: leases === undefined ? "dim" : leases ? "success" : "muted",
 		action: { type: "cycle-provider-leases" },
@@ -689,7 +714,7 @@ function settingsRowsFor(snapshot: TuiSnapshot, pool: ProviderConfig | undefined
 			section: "provider",
 			id: "takeoverOAuth",
 			label: "Takeover OAuth",
-			hint: "Keys override saved OAuth",
+			hint: "Override saved OAuth",
 			value: takeover ? "ON" : "OFF",
 			tone: takeover ? "success" : "muted",
 			action: { type: "toggle-takeover-oauth" },
@@ -701,8 +726,8 @@ function settingsRowsFor(snapshot: TuiSnapshot, pool: ProviderConfig | undefined
 		rows.push({
 			section: "provider",
 			id: "useStoredLoginFirst",
-			label: "Use auth.json first",
-			hint: "Spend auth.json before pool",
+			label: "Prioritize auth.json",
+			hint: "Use auth.json before pool",
 			value: loginOverride === undefined ? formatTriggerOverride(loginFirst, undefined) : loginOverride ? "ON" : "OFF",
 			tone: loginOverride === undefined ? "dim" : loginOverride ? "success" : "muted",
 			action: { type: "cycle-provider-login-first" },
@@ -713,7 +738,7 @@ function settingsRowsFor(snapshot: TuiSnapshot, pool: ProviderConfig | undefined
 		section: "provider",
 		id: "quotaFooter",
 		label: "Quota footer",
-		hint: quota ? "Show usage bar below" : "Add quota block to enable",
+		hint: quota ? "Show usage bar in footer" : "Requires quota config",
 		value: !quota ? "—" : quota.footer === true ? "ON" : "OFF",
 		tone: !quota ? "dim" : quota.footer === true ? "success" : "muted",
 		action: quota ? { type: "toggle-quota-footer" } : { type: "none", reason: `${pool.name} has no quota block in pi-keygate.json.` },
@@ -1086,7 +1111,7 @@ function gridFields(grid: Grid, card: number, compact: boolean, oauth = false, s
 	if (grid === "pools") {
 		return compact
 			? fitFields(sum(3), [13, 5, 28], [])
-			: fitFields(sum(4), [17, 9, 20, 22], [{ index: 0, max: 5 }, { index: 2, max: 9999 }, { index: 3, max: 9999 }]);
+			: fitFields(sum(4), [15, 9, 22, 22], [{ index: 0, max: 4 }, { index: 2, max: 9999 }, { index: 3, max: 9999 }]);
 	}
 	if (grid === "detail") {
 		if (compact) {
@@ -1594,7 +1619,7 @@ function poolKindLabel(kind: PoolKind | undefined, compact: boolean): string {
 }
 
 function poolCountsPieces(item: DiscoveredProviderItem, available: number): Piece[] {
-	const head = `${item.liveCount} live`;
+	const head = `${item.liveCount} ready`;
 	const room = available - visibleWidth(head) - 3;
 	return [
 		{ text: fitText(head, available), color: item.liveCount > 0 ? "success" : "warning" },
@@ -1708,7 +1733,7 @@ function poolNarrowCells(item: DiscoveredProviderItem, selected: boolean): Narro
 	return [
 		{ text: name, color: "text", bold: selected, min: 6, sheds: 1 },
 		{ text: poolKindLabel(item.poolKind, true), color: "muted", whole: true, sheds: 4 },
-		{ text: piecesText(counts), pieces: counts, min: visibleWidth(`${item.liveCount} live`), sheds: 2 },
+		{ text: piecesText(counts), pieces: counts, min: visibleWidth(`${item.liveCount} ready`), sheds: 2 },
 		source === undefined
 			? { text: "", whole: true, sheds: 3 }
 			: { text: `● ${source}`, pieces: [{ text: `● ${source}`, color: "accent" }], min: 6, sheds: 3 },
@@ -1803,7 +1828,7 @@ function poolsContext(
 	const exhausted = pooled.reduce((total, item) => total + item.exhaustedCount, 0);
 	const loggedIn = items.filter((item) => !item.hasPool).length;
 	const left: Piece[] = [{ text: `${pooled.length} pool${pooled.length === 1 ? "" : "s"}`, color: "text" }];
-	left.push({ text: "   ·   ", color: "dim" }, { text: `${live} live`, color: live > 0 ? "success" : "warning" });
+	left.push({ text: "   ·   ", color: "dim" }, { text: `${live} ready`, color: live > 0 ? "success" : "warning" });
 	if (exhausted > 0) left.push({ text: "   ·   ", color: "dim" }, { text: `${exhausted} exhausted`, color: "muted" });
 	const activeSource = selected === undefined ? undefined : activeSourceText(selected);
 	const active = activeSource === undefined ? undefined : `● ${activeSource}`;
@@ -1868,7 +1893,7 @@ function poolsBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): B
 	if (loggedIn.length > 0) {
 		const served = serve(loggedIn);
 		groups.push({
-			title: "Credential configured · no pool yet",
+			title: "Configured · no pool yet",
 			rows: served.rows,
 			focus: served.focus,
 			focused: served.focus >= 0,
@@ -1885,12 +1910,12 @@ function entrySignal(entry: EntryView): { text: string; pieces: Piece[] } {
 		if (entry.state === "exhausted") return { text: "× EXHAUSTED", pieces: [{ text: "× EXHAUSTED", color: "warning" }] };
 		if (entry.state === "cooldown") return { text: "◔ COOLDOWN", pieces: [{ text: "◔ COOLDOWN", color: "warning" }] };
 		if (entry.active) return { text: "● ACTIVE", pieces: [{ text: "● ACTIVE", color: "accent", bold: true }] };
-		return { text: "○ LIVE", pieces: [{ text: "○ LIVE", color: "success" }] };
+		return { text: "○ READY", pieces: [{ text: "○ READY", color: "success" }] };
 	}
 	if (entry.state === "exhausted") return { text: "× exhausted", pieces: [{ text: "× exhausted", color: "warning" }] };
 	if (entry.state === "cooldown") return { text: "◔ cooldown", pieces: [{ text: "◔ cooldown", color: "warning" }] };
 	if (entry.active) return { text: "● active", pieces: [{ text: "● active", color: "accent", bold: true }] };
-	return { text: "○ live", pieces: [{ text: "○ live", color: "success" }] };
+	return { text: "○ ready", pieces: [{ text: "○ ready", color: "success" }] };
 }
 
 /** One status per row: the signal word stays whole, then its qualifier. */
@@ -2017,7 +2042,7 @@ function detailBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): 
 	const live = entries.filter((entry) => entry.state === "live").length;
 	const cooldown = entries.filter((entry) => entry.state === "cooldown").length;
 	const exhausted = entries.filter((entry) => entry.exhausted).length;
-	const counts = [`${live} live`, ...(cooldown > 0 ? [`${cooldown} cooldown`] : []), ...(exhausted > 0 ? [`${exhausted} exhausted`] : [])];
+	const counts = [`${live} ready`, ...(cooldown > 0 ? [`${cooldown} cooldown`] : []), ...(exhausted > 0 ? [`${exhausted} exhausted`] : [])];
 	const selectedIndex = clamp(view.detailSelected, 0, Math.max(0, entries.length - 1));
 	const rows = geo.cards
 		? entries.map((entry, index) => entryCardRow(entry, index === selectedIndex, geo, snapshot.config.showFullKeys === true))
@@ -2031,8 +2056,7 @@ function detailBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): 
 		{ text: cleanText(providerId), color: "text", bold: true },
 	];
 	const right: Piece[] = [
-		{ text: poolKindLabel(kind, false), color: "muted" },
-		{ text: "   ·   ", color: "dim" },
+		{ text: "Strategy: ", color: "dim" },
 		{ text: cleanText(pool?.strategy ?? "failover"), color: "muted" },
 	];
 	if (pool?.quota !== undefined) {
@@ -2423,10 +2447,10 @@ const OPTION_SINGLE = "Add a single key";
 const OPTION_RAW = "Raw keys (no labels)";
 
 const IMPORT_OPTIONS: readonly { mode: ImportMode; label: string; hint: string; short: string }[] = [
-	{ mode: "paste", label: OPTION_PASTE, hint: "One key per line, or label=key", short: "One key per line" },
-	{ mode: "file", label: OPTION_FILE, hint: "Read keys from a .txt file", short: "Read a .txt file" },
+	{ mode: "paste", label: OPTION_PASTE, hint: "Use label=key to name, or bare key", short: "label=key or bare key" },
+	{ mode: "file", label: OPTION_FILE, hint: "Read key or label=key lines", short: "Read a .txt file" },
 	{ mode: "single", label: OPTION_SINGLE, hint: "Type or paste one whole key", short: "Type one key" },
-	{ mode: "raw", label: OPTION_RAW, hint: "Whole lines are keys — '=' kept", short: "Whole lines are keys" },
+	{ mode: "raw", label: OPTION_RAW, hint: "Auto-named key-N; keeps '=' intact", short: "Whole lines; keeps '='" },
 ];
 
 /** Ways to bring keys in; an existing pool leaves out the single-key card. */
@@ -2439,7 +2463,9 @@ const DIALOG_LABELS: Record<TuiDialog["kind"], string> = {
 	"bulk-paste": "Paste keys",
 	"bulk-raw": "Raw keys",
 	"import-file": "Import file",
+	"single-key-name": "Key name",
 	"single-key": "Single key",
+	"rename-entry": "Rename entry",
 	"confirm-remove": "Remove entry",
 };
 
@@ -2572,8 +2598,8 @@ function pasteBoard(
 				...(note === undefined ? {} : { note }),
 				lead: leadNote(
 					rawMode
-						? "One whole key per line · nothing is split · no comments"
-						: "One key per line · label=key names a key · # starts a comment",
+						? "One whole key per line · auto-named key-N · '=' kept"
+						: "label=key names a key · bare key → key-N · # comment",
 					geo,
 				),
 				rows,
@@ -2595,7 +2621,27 @@ function fileBoard(dialog: Extract<TuiDialog, { kind: "import-file" }>, geo: Geo
 		groups: [
 			{
 				title: `Import API keys into ${provider}`,
-				lead: leadNote("One key or label=key per line · # lines are comments", geo),
+				lead: leadNote("label=key names a key · bare key → key-N · # comment", geo),
+				rows: [row],
+				focus: 0,
+				focused: true,
+			},
+		],
+	};
+}
+
+function singleKeyNameBoard(dialog: Extract<TuiDialog, { kind: "single-key-name" }>, geo: Geometry): Board {
+	const provider = cleanText(dialog.provider);
+	const row: Row =
+		dialog.buffer === ""
+			? { selected: false, pieces: [CARET, { text: " Optional label (e.g. primary)", color: "dim" }] }
+			: { selected: false, pieces: [{ text: tailText(cleanText(dialog.buffer), Math.max(1, width(geo) - 1)), color: "text" }, CARET] };
+	return {
+		context: { left: breadcrumb("Pools", provider, "Key name") },
+		groups: [
+			{
+				title: `Name the API key for ${provider}`,
+				lead: leadNote("Leave blank to auto-assign key-N · press Enter to continue", geo),
 				rows: [row],
 				focus: 0,
 				focused: true,
@@ -2606,6 +2652,7 @@ function fileBoard(dialog: Extract<TuiDialog, { kind: "import-file" }>, geo: Geo
 
 function singleKeyBoard(dialog: Extract<TuiDialog, { kind: "single-key" }>, geo: Geometry): Board {
 	const provider = cleanText(dialog.provider);
+	const label = dialog.name ? cleanText(dialog.name) : "";
 	const row: Row =
 		dialog.buffer.trim() === ""
 			? { selected: false, pieces: [CARET, { text: " key", color: "dim" }] }
@@ -2615,7 +2662,33 @@ function singleKeyBoard(dialog: Extract<TuiDialog, { kind: "single-key" }>, geo:
 		groups: [
 			{
 				title: `Add an API key to ${provider}`,
-				lead: leadNote("Type or paste one key — the whole line is the key. It stays masked.", geo),
+				lead: leadNote(
+					label !== ""
+						? `Label: ${label} · whole line is the key · stays masked`
+						: "Type or paste one key — the whole line is the key. It stays masked.",
+					geo,
+				),
+				rows: [row],
+				focus: 0,
+				focused: true,
+			},
+		],
+	};
+}
+
+function renameEntryBoard(dialog: Extract<TuiDialog, { kind: "rename-entry" }>, geo: Geometry): Board {
+	const provider = cleanText(dialog.provider);
+	const entry = cleanText(dialog.entry);
+	const row: Row =
+		dialog.buffer === ""
+			? { selected: false, pieces: [CARET, { text: " New name", color: "dim" }] }
+			: { selected: false, pieces: [{ text: tailText(cleanText(dialog.buffer), Math.max(1, width(geo) - 1)), color: "text" }, CARET] };
+	return {
+		context: { left: breadcrumb("Pools", provider, "Rename") },
+		groups: [
+			{
+				title: `Rename "${entry}" in ${provider}`,
+				lead: leadNote("Enter a unique label for this entry · press Enter to save", geo),
 				rows: [row],
 				focus: 0,
 				focused: true,
@@ -2653,8 +2726,12 @@ function dialogBoard(dialog: TuiDialog, snapshot: TuiSnapshot, geo: Geometry): B
 			return pasteBoard(snapshot, dialog, geo);
 		case "import-file":
 			return fileBoard(dialog, geo);
+		case "single-key-name":
+			return singleKeyNameBoard(dialog, geo);
 		case "single-key":
 			return singleKeyBoard(dialog, geo);
+		case "rename-entry":
+			return renameEntryBoard(dialog, geo);
 		default:
 			return confirmBoard(dialog, geo);
 	}
@@ -2681,9 +2758,19 @@ function dialogLegend(dialog: TuiDialog): LegendEntry[] {
 				{ keys: "Enter", label: "Import", primary: true },
 				{ keys: "Esc", label: "Cancel" },
 			];
+		case "single-key-name":
+			return [
+				{ keys: "Enter", label: "Next", primary: true },
+				{ keys: "Esc", label: "Cancel" },
+			];
 		case "single-key":
 			return [
 				{ keys: "Enter", label: "Add", primary: true },
+				{ keys: "Esc", label: "Cancel" },
+			];
+		case "rename-entry":
+			return [
+				{ keys: "Enter", label: "Save", primary: true },
 				{ keys: "Esc", label: "Cancel" },
 			];
 		default:
@@ -2841,12 +2928,15 @@ function detailLegend(snapshot: TuiSnapshot, view: TuiViewState): LegendEntry[] 
 	const entries = providerId === undefined ? [] : buildEntryViews(snapshot, providerId, snapshot.now);
 	const selected = entries[clamp(view.detailSelected, 0, Math.max(0, entries.length - 1))];
 	const oauth = pool?.kind === "oauth" || (pool === undefined && entries.some((entry) => entry.kind === "oauth"));
+	const poolEntriesCount = entries.filter((entry) => entry.readOnly !== true).length;
 	const legend: LegendEntry[] = [];
 	if (entries.length > 0) legend.push({ keys: "↑↓", label: "Move" });
 	if (entries.length > 0 && selected?.readOnly !== true) legend.push({ keys: "Enter", label: "Switch / pin", primary: true });
 	legend.push(oauth ? { keys: "n", label: "Capture login" } : { keys: "n", label: "Add key" });
 	if (!oauth) legend.push({ keys: "b", label: "Bulk add" });
 	legend.push({ keys: "Esc", label: "Back" });
+	if (entries.length > 0 && selected?.readOnly !== true) legend.push({ keys: "e", label: "Rename", line: 1 });
+	if (poolEntriesCount > 1 && selected?.readOnly !== true) legend.push({ keys: "K/J", label: "Reorder", line: 1 });
 	if (selected?.exhausted === true) legend.push({ keys: "r", label: "Re-enable", line: 1 });
 	if (entries.some((entry) => entry.exhausted)) legend.push({ keys: "R", label: "Re-enable all", line: 1 });
 	if (entries.length > 0 && selected?.readOnly !== true) legend.push({ keys: "d", label: "Remove", line: 1 });
@@ -3098,6 +3188,8 @@ export type TuiController = Pick<
 	| "addKeysBulk"
 	| "captureOAuthAccount"
 	| "removeEntry"
+	| "renameEntry"
+	| "moveEntry"
 >;
 
 function detectAuthKind(ctx: ExtensionContext, providerId: string): AuthKind {
@@ -3201,7 +3293,13 @@ export class KeyGateTuiSession {
 	}
 
 	/** Save what an import card collected; true when the pool gained keys. */
-	async importKeys(ctx: ExtensionContext, provider: string, mode: ImportMode, input: string): Promise<boolean> {
+	async importKeys(
+		ctx: ExtensionContext,
+		provider: string,
+		mode: ImportMode,
+		input: string,
+		label?: string,
+	): Promise<boolean> {
 		const pool = this.controller.findPool(ctx, provider)?.pool;
 		if (pool && pool.kind !== "keys") {
 			this.view.status = {
@@ -3244,6 +3342,14 @@ export class KeyGateTuiSession {
 					: formatBulkSummary(parsedCounts);
 			this.view.status = { tone: "warning", text };
 			return false;
+		}
+		const trimmedLabel = mode === "single" && typeof label === "string" ? label.trim() : "";
+		if (trimmedLabel !== "" && parsed.added[0] !== undefined) {
+			const named = uniquePoolEntryName(
+				trimmedLabel,
+				existing.map((entry) => entry.name),
+			);
+			parsed.added[0] = { name: named.name, value: parsed.added[0].value };
 		}
 		const result = await this.controller.addKeysBulk(ctx, provider, parsed.added);
 		if (!result.ok) {
@@ -3482,14 +3588,48 @@ export class KeyGateTuiComponent implements Component {
 				else if (matchesKey(data, "enter") || matchesKey(data, "space")) {
 					if (!selected) this.setStatus("info", "No entries yet — press n to add one.");
 					else if (selected.readOnly === true) {
-						this.setStatus("info", "auth.json is already used first — it cannot be pinned. Turn off Use auth.json first in Settings to use a pool key first.");
+						this.setStatus("info", "auth.json is prioritized by Prioritize auth.json in Settings and cannot be pinned.");
 					} else this.run(() => this.pinEntry(target, selected.name));
 				} else if (matchesKey(data, "n")) {
-					if (!pool || pool.kind === "keys") this.openDialog({ kind: "single-key", provider: target, buffer: "" });
-					else this.run(() => this.captureOAuth(target));
+					if (!pool || pool.kind === "keys") {
+						if (snapshot.config.promptKeyName === true) {
+							this.openDialog({ kind: "single-key-name", provider: target, buffer: "" });
+						} else {
+							this.openDialog({ kind: "single-key", provider: target, buffer: "" });
+						}
+					} else this.run(() => this.captureOAuth(target));
 				} else if (matchesKey(data, "b")) {
 					if (!pool || pool.kind === "keys") this.openDialog({ kind: "import-mode", provider: target, creating: false, selected: 0 });
 					else this.setStatus("warning", "Bulk add is for API-key pools — press n to capture an OAuth login.");
+				} else if (matchesKey(data, "e")) {
+					if (!selected) this.setStatus("info", "No entry selected.");
+					else if (selected.readOnly === true) {
+						this.setStatus("info", "auth.json is managed by pi and cannot be renamed.");
+					} else {
+						this.openDialog({ kind: "rename-entry", provider: target, entry: selected.name, buffer: selected.name });
+					}
+				} else if (matchesKey(data, "shift+up") || matchesKey(data, "shift+k")) {
+					if (!selected) this.setStatus("info", "No entry selected.");
+					else if (selected.readOnly === true) {
+						this.setStatus("info", "auth.json is managed by pi and cannot be reordered.");
+					} else {
+						const loginOffset = entries[0]?.readOnly === true ? 1 : 0;
+						const poolEntriesCount = entries.length - loginOffset;
+						const poolIndex = clamp(view.detailSelected, 0, Math.max(0, entries.length - 1)) - loginOffset;
+						if (poolIndex <= 0) this.setStatus("info", `${selected.name} is already first.`);
+						else this.run(() => this.moveEntry(target, selected.name, poolIndex - 1, loginOffset, poolEntriesCount));
+					}
+				} else if (matchesKey(data, "shift+down") || matchesKey(data, "shift+j")) {
+					if (!selected) this.setStatus("info", "No entry selected.");
+					else if (selected.readOnly === true) {
+						this.setStatus("info", "auth.json is managed by pi and cannot be reordered.");
+					} else {
+						const loginOffset = entries[0]?.readOnly === true ? 1 : 0;
+						const poolEntriesCount = entries.length - loginOffset;
+						const poolIndex = clamp(view.detailSelected, 0, Math.max(0, entries.length - 1)) - loginOffset;
+						if (poolIndex >= poolEntriesCount - 1) this.setStatus("info", `${selected.name} is already last.`);
+						else this.run(() => this.moveEntry(target, selected.name, poolIndex + 1, loginOffset, poolEntriesCount));
+					}
 				} else if (matchesKey(data, "r")) {
 					if (!selected) this.setStatus("info", "No entry selected.");
 					else if (!selected.exhausted) this.setStatus("info", `${selected.name} is not exhausted.`);
@@ -3497,7 +3637,7 @@ export class KeyGateTuiComponent implements Component {
 						// The controller reads this name as pi's /login key, not as the pool key it is.
 						this.setStatus(
 							"warning",
-							`"${selected.name}" is a pool key named like auth.json — re-enabling it by name would re-enable pi's auth.json key instead. Press R to re-enable every exhausted entry in this pool, this one included.`,
+							`"${selected.name}" shares a reserved auth.json name — re-enabling by name targets pi's auth.json key. Press R to re-enable all exhausted entries in this pool.`,
 						);
 					} else this.run(() => this.enableExhausted(target, selected.name));
 				} else if (matchesKey(data, "shift+r")) {
@@ -3506,7 +3646,7 @@ export class KeyGateTuiComponent implements Component {
 				} else if (matchesKey(data, "d")) {
 					if (!selected) this.setStatus("info", "No entry selected.");
 					else if (selected.readOnly === true) {
-						this.setStatus("info", "auth.json cannot be removed — it is pi's stored auth file. Run /logout to remove it.");
+						this.setStatus("info", "auth.json is managed by pi and cannot be removed here. Run /logout to clear it.");
 					} else this.openDialog({ kind: "confirm-remove", provider: target, entry: selected.name });
 				}
 				return;
@@ -3606,6 +3746,41 @@ export class KeyGateTuiComponent implements Component {
 		this.setStatus("success", name ? `Re-enabled ${name}.` : `Re-enabled ${result.cleared} exhausted entries.`);
 	}
 
+	private async renameEntry(provider: string, oldName: string, newName: string): Promise<void> {
+		const trimmed = newName.trim();
+		if (trimmed === "") {
+			this.setStatus("warning", "Entry name cannot be empty.");
+			return;
+		}
+		if (trimmed === oldName) {
+			this.setStatus("info", "Name unchanged.");
+			return;
+		}
+		const result = await this.session.controller.renameEntry(this.ctx, provider, oldName, trimmed);
+		if (!result.ok) {
+			this.setStatus("error", result.error ?? "Could not rename entry.");
+			return;
+		}
+		this.setStatus("success", `Renamed ${oldName} → ${result.name ?? trimmed}.`);
+	}
+
+	private async moveEntry(
+		provider: string,
+		entryName: string,
+		toIndex: number,
+		loginOffset: number,
+		totalCount: number,
+	): Promise<void> {
+		const result = await this.session.controller.moveEntry(this.ctx, provider, entryName, toIndex);
+		if (!result.ok) {
+			this.setStatus("error", result.error ?? "Could not reorder entry.");
+			return;
+		}
+		const nextIndex = result.index ?? toIndex;
+		this.session.view.detailSelected = loginOffset + nextIndex;
+		this.setStatus("success", `Moved ${entryName} to position ${nextIndex + 1} of ${totalCount}.`);
+	}
+
 	// -- Dialogs --------------------------------------------------------------
 
 	private openDialog(dialog: TuiDialog): void {
@@ -3697,6 +3872,10 @@ export class KeyGateTuiComponent implements Component {
 		else if (matchesKey(data, "enter") || matchesKey(data, "space")) {
 			const mode = modes[clamp(dialog.selected, 0, Math.max(0, modes.length - 1))];
 			if (mode === undefined) return;
+			if (mode === "single" && this.session.snapshot.config.promptKeyName === true) {
+				this.openDialog({ kind: "single-key-name", provider: dialog.provider, buffer: "", back: { ...dialog } });
+				return;
+			}
 			const kind =
 				mode === "paste" ? "bulk-paste" : mode === "raw" ? "bulk-raw" : mode === "file" ? "import-file" : "single-key";
 			this.openDialog({ kind, provider: dialog.provider, buffer: "", back: { ...dialog } });
@@ -3712,20 +3891,42 @@ export class KeyGateTuiComponent implements Component {
 		view.dialog = undefined;
 		if (dialog.kind === "import-mode") {
 			this.setStatus("info", dialog.creating ? "No keys added — pool not created." : "Bulk add cancelled — nothing changed.");
-		} else if (dialog.kind === "single-key") {
+		} else if (dialog.kind === "single-key" || dialog.kind === "single-key-name") {
 			this.setStatus("info", "No key added.");
+		} else if (dialog.kind === "rename-entry") {
+			this.setStatus("info", "Rename cancelled.");
 		} else if (dialog.kind === "confirm-remove") {
 			this.setStatus("info", "Nothing removed.");
 		}
 	}
 
-	private submitDialog(dialog: Extract<TuiDialog, { kind: "bulk-paste" | "bulk-raw" | "import-file" | "single-key" }>): void {
+	private submitDialog(
+		dialog: Extract<TuiDialog, { kind: "bulk-paste" | "bulk-raw" | "import-file" | "single-key-name" | "single-key" | "rename-entry" }>,
+	): void {
+		if (dialog.kind === "single-key-name") {
+			const label = dialog.buffer.trim();
+			this.openDialog({
+				kind: "single-key",
+				provider: dialog.provider,
+				buffer: "",
+				...(label !== "" ? { name: label } : {}),
+				back: { ...dialog },
+			});
+			return;
+		}
+		if (dialog.kind === "rename-entry") {
+			const { provider, entry, buffer } = dialog;
+			this.session.view.dialog = undefined;
+			this.run(() => this.renameEntry(provider, entry, buffer));
+			return;
+		}
 		const mode: ImportMode =
 			dialog.kind === "bulk-paste" ? "paste" : dialog.kind === "bulk-raw" ? "raw" : dialog.kind === "import-file" ? "file" : "single";
 		const { provider, buffer } = dialog;
+		const label = dialog.kind === "single-key" ? dialog.name : undefined;
 		this.session.view.dialog = undefined;
 		this.run(async () => {
-			if (await this.session.importKeys(this.ctx, provider, mode, buffer)) {
+			if (await this.session.importKeys(this.ctx, provider, mode, buffer, label)) {
 				// Open the provider pi resolved, not the pool's configured spelling of its name.
 				this.session.openDetail(this.session.controller.findPool(this.ctx, provider)?.providerId ?? provider);
 			}
@@ -3940,7 +4141,7 @@ export class KeyGateTuiComponent implements Component {
 				const next = !(config.useStoredLoginFirst ?? true);
 				const result = await controller.setGlobalSetting(this.ctx, { useStoredLoginFirst: next });
 				if (!result.ok) fail(result.error, "Could not save the setting.");
-				else saved(`Use auth.json first → ${next ? "ON" : "OFF"}.`);
+				else saved(`Prioritize auth.json → ${next ? "ON" : "OFF"}.`);
 				return;
 			}
 			case "cycle-provider-login-first": {
@@ -3948,7 +4149,7 @@ export class KeyGateTuiComponent implements Component {
 				const next = cycleTriggerOverride(pool?.useStoredLoginFirst);
 				const result = await controller.setProviderSetting(this.ctx, providerName, { useStoredLoginFirst: next });
 				if (!result.ok) fail(result.error, "Could not save the setting.");
-				else saved(`${providerName} Use auth.json first → ${next === undefined ? "Inherit" : next ? "ON" : "OFF"}.`);
+				else saved(`${providerName} Prioritize auth.json → ${next === undefined ? "Inherit" : next ? "ON" : "OFF"}.`);
 				return;
 			}
 			case "toggle-global-show-full-keys": {
@@ -3956,6 +4157,20 @@ export class KeyGateTuiComponent implements Component {
 				const result = await controller.setGlobalSetting(this.ctx, { showFullKeys: next });
 				if (!result.ok) fail(result.error, "Could not save the setting.");
 				else saved(`Show full keys → ${next ? "ON" : "OFF"}.`);
+				return;
+			}
+			case "toggle-global-startup-notice": {
+				const next = !(config.startupNotice === true);
+				const result = await controller.setGlobalSetting(this.ctx, { startupNotice: next });
+				if (!result.ok) fail(result.error, "Could not save the setting.");
+				else saved(`Startup notice → ${next ? "ON" : "OFF"}.`);
+				return;
+			}
+			case "toggle-global-prompt-key-name": {
+				const next = !(config.promptKeyName === true);
+				const result = await controller.setGlobalSetting(this.ctx, { promptKeyName: next });
+				if (!result.ok) fail(result.error, "Could not save the setting.");
+				else saved(`Prompt for key name → ${next ? "ON" : "OFF"}.`);
 				return;
 			}
 			case "none": {
