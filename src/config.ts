@@ -472,6 +472,8 @@ const SETTING_KEYS = [
 	"leases",
 	"useStoredLoginFirst",
 	"showFullKeys",
+	"startupNotice",
+	"promptKeyName",
 ] as const;
 type SettingKey = (typeof SETTING_KEYS)[number];
 
@@ -493,7 +495,13 @@ export function writeBackSettings(
 			const value = safePatch[key];
 			if (key === "notifications") {
 				if (value === "all" || value === "quiet" || value === "silent") parsed[key] = value;
-			} else if (key === "leases" || key === "useStoredLoginFirst" || key === "showFullKeys") {
+			} else if (
+				key === "leases" ||
+				key === "useStoredLoginFirst" ||
+				key === "showFullKeys" ||
+				key === "startupNotice" ||
+				key === "promptKeyName"
+			) {
 				if (typeof value === "boolean") parsed[key] = value;
 			} else if (isValidSettingNumber(value)) {
 				parsed[key] = value;
@@ -679,6 +687,111 @@ export function writeBackPoolEntry(
 	return { updated };
 }
 
+/** Rename one pool entry in place, preserving its position and value/credential. */
+export function renamePoolEntry(
+	providerName: string,
+	oldName: string,
+	newName: string,
+	opts?: { createIfMissing?: boolean },
+): { updated: number; name: string } | { error: string } {
+	const trimmed = typeof newName === "string" ? newName.trim() : "";
+	if (!trimmed) return { error: "entry name cannot be empty" };
+	if (trimmed === STORED_LOGIN_NAME) {
+		return { error: `"${STORED_LOGIN_NAME}" is reserved for pi's auth.json key` };
+	}
+	let updated = 0;
+	let failure: string | undefined;
+	const result = updateConfigFile((parsed) => {
+		const provider = findProvider(parsed, providerName);
+		if (!provider) {
+			failure = `pool "${providerName}" not found in config`;
+			return false;
+		}
+		const keys = Array.isArray(provider.keys)
+			? (provider.keys as Array<Record<string, unknown>>)
+			: undefined;
+		const accounts = Array.isArray(provider.accounts)
+			? (provider.accounts as Array<Record<string, unknown>>)
+			: undefined;
+		const list = keys ?? accounts;
+		if (!list) {
+			failure = `pool "${providerName}" has no entries`;
+			return false;
+		}
+		const index = list.findIndex((item) => isRecord(item) && item.name === oldName);
+		if (index < 0) {
+			failure = `no entry "${oldName}" in "${providerName}"`;
+			return false;
+		}
+		const item = list[index]!;
+		if (item.name === trimmed) return false;
+		const wantedLower = trimmed.toLowerCase();
+		const conflict = list.some(
+			(candidate, candidateIndex) =>
+				candidateIndex !== index &&
+				isRecord(candidate) &&
+				typeof candidate.name === "string" &&
+				candidate.name.toLowerCase() === wantedLower,
+		);
+		if (conflict) {
+			failure = `an entry named "${trimmed}" already exists in "${providerName}"`;
+			return false;
+		}
+		item.name = trimmed;
+		updated = 1;
+		return true;
+	}, opts);
+	if (failure) return { error: failure };
+	if ("error" in result) return result;
+	return { updated, name: trimmed };
+}
+
+/** Reorder one pool entry to `toIndex` (0-based, clamped to pool bounds). */
+export function movePoolEntry(
+	providerName: string,
+	entryName: string,
+	toIndex: number,
+	opts?: { createIfMissing?: boolean },
+): { updated: number; index: number } | { error: string } {
+	if (!Number.isFinite(toIndex)) return { error: "target position must be a finite number" };
+	let updated = 0;
+	let finalIndex = -1;
+	let failure: string | undefined;
+	const result = updateConfigFile((parsed) => {
+		const provider = findProvider(parsed, providerName);
+		if (!provider) {
+			failure = `pool "${providerName}" not found in config`;
+			return false;
+		}
+		const keys = Array.isArray(provider.keys)
+			? (provider.keys as Array<Record<string, unknown>>)
+			: undefined;
+		const accounts = Array.isArray(provider.accounts)
+			? (provider.accounts as Array<Record<string, unknown>>)
+			: undefined;
+		const list = keys ?? accounts;
+		if (!list) {
+			failure = `pool "${providerName}" has no entries`;
+			return false;
+		}
+		const fromIndex = list.findIndex((item) => isRecord(item) && item.name === entryName);
+		if (fromIndex < 0) {
+			failure = `no entry "${entryName}" in "${providerName}"`;
+			return false;
+		}
+		const targetIndex = Math.max(0, Math.min(list.length - 1, Math.floor(toIndex)));
+		finalIndex = targetIndex;
+		if (targetIndex === fromIndex) return false;
+		const [item] = list.splice(fromIndex, 1);
+		list.splice(targetIndex, 0, item!);
+		updated = 1;
+		return true;
+	}, opts);
+	if (failure) return { error: failure };
+	if ("error" in result) return result;
+	return { updated, index: finalIndex };
+}
+
 /** Escape literal `$` so loading never reads a stored/imported key as an environment reference. */
 function escapeEnvLiteral(value: string): string {
 	return value.replace(/\$/g, () => "$$");
@@ -757,6 +870,8 @@ export function defaultConfig(): KeyGateConfig {
 		notifications: "all" satisfies NotificationLevel,
 		useStoredLoginFirst: true,
 		showFullKeys: false,
+		startupNotice: false,
+		promptKeyName: false,
 	};
 }
 
@@ -1845,6 +1960,22 @@ function normalize(input: unknown, configDir?: string): KeyGateConfig {
 			warnings.push(`"showFullKeys" must be true or false — using false.`);
 		}
 	}
+	let startupNotice = false;
+	if (source.startupNotice !== undefined) {
+		if (typeof source.startupNotice === "boolean") {
+			startupNotice = source.startupNotice;
+		} else {
+			warnings.push(`"startupNotice" must be true or false — using false.`);
+		}
+	}
+	let promptKeyName = false;
+	if (source.promptKeyName !== undefined) {
+		if (typeof source.promptKeyName === "boolean") {
+			promptKeyName = source.promptKeyName;
+		} else {
+			warnings.push(`"promptKeyName" must be true or false — using false.`);
+		}
+	}
 
 	return {
 		providers,
@@ -1854,6 +1985,8 @@ function normalize(input: unknown, configDir?: string): KeyGateConfig {
 		notifications,
 		useStoredLoginFirst,
 		showFullKeys,
+		startupNotice,
+		promptKeyName,
 		warnings,
 	};
 }

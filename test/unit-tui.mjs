@@ -199,6 +199,8 @@ function createController() {
 		addKeysBulk: [],
 		captureOAuthAccount: [],
 		removeEntry: [],
+		renameEntry: [],
+		moveEntry: [],
 		pinEntry: [],
 		enableExhausted: [],
 		reloadAll: 0,
@@ -293,6 +295,41 @@ function createController() {
 			const pool = poolByName(provider);
 			if (pool?.keys) pool.keys = pool.keys.filter((entry) => entry.name !== name);
 			return { ok: true, name, updated: 1 };
+		},
+		renameEntry: async (_ctx, provider, oldName, newName) => {
+			calls.renameEntry.push([provider, oldName, newName]);
+			const pool = poolByName(provider);
+			const list = pool?.kind === "oauth" ? pool.accounts : pool?.keys;
+			const entry = list?.find((item) => item.name === oldName);
+			if (!entry) return { ok: false, error: `no entry "${oldName}" in ${provider}.` };
+			entry.name = newName;
+			const rt = runtimes.get(provider);
+			const rtEntry = rt?.keys.find((item) => item.name === oldName);
+			if (rtEntry) rtEntry.name = newName;
+			if (rt?.installed?.name === oldName) rt.installed = { ...rt.installed, name: newName };
+			return { ok: true, name: newName, previousName: oldName, updated: 1 };
+		},
+		moveEntry: async (_ctx, provider, name, toIndex) => {
+			calls.moveEntry.push([provider, name, toIndex]);
+			const pool = poolByName(provider);
+			const list = pool?.kind === "oauth" ? pool.accounts : pool?.keys;
+			if (!list) return { ok: false, error: `no pool named "${provider}".` };
+			const fromIndex = list.findIndex((item) => item.name === name);
+			if (fromIndex < 0) return { ok: false, error: `no entry "${name}" in ${provider}.` };
+			const targetIndex = Math.max(0, Math.min(list.length - 1, Math.floor(toIndex)));
+			if (targetIndex !== fromIndex) {
+				const [item] = list.splice(fromIndex, 1);
+				list.splice(targetIndex, 0, item);
+			}
+			const rt = runtimes.get(provider);
+			if (rt) {
+				const rtFrom = rt.keys.findIndex((item) => item.name === name);
+				if (rtFrom >= 0 && rtFrom !== targetIndex) {
+					const [item] = rt.keys.splice(rtFrom, 1);
+					rt.keys.splice(targetIndex, 0, item);
+				}
+			}
+			return { ok: true, name, index: targetIndex, updated: targetIndex === fromIndex ? 0 : 1 };
 		},
 	};
 }
@@ -547,11 +584,15 @@ try {
 			detail.includes("••••1111") &&
 				detail.includes("active") &&
 				detail.includes("pinned") &&
-				detail.includes("live") &&
+				detail.includes("ready") &&
+				!detail.includes("○ live") &&
+				!detail.includes("API keys") &&
+				detail.includes("Strategy: failover") &&
 				detail.includes("cooldown") &&
 				detail.includes("exhausted") &&
 				detail.includes("402 credits depleted") &&
 				!leaked(detail),
+			detail,
 		);
 
 		const shapes = [
@@ -761,7 +802,7 @@ try {
 			"#12 provider leases row shows inherited global value and updates when global changes",
 			inheritRow?.value === "Inherit (ON)" &&
 				inheritRow?.tone === "dim" &&
-				inheritRow?.hint === "Isolate keys across windows" &&
+				inheritRow?.hint === "Isolate keys per window" &&
 				offRow?.value === "Inherit (OFF)",
 			JSON.stringify({ inheritRow, offRow }),
 		);
@@ -800,20 +841,22 @@ try {
 		// An accounts pool (1) has no Takeover OAuth row: the setting only exists for keys pools.
 		const settingsHints = (quota, pool) =>
 			[
-				["Max retries", "Retries per request"],
-				["Cooldown", "Bench a failed key"],
-				["Overload cooldown", "Provider-wide backoff"],
-				["Notifications", "Every rotation"],
-				["Multi-window leases", "Isolate keys across windows"],
-				["Use auth.json first", "Spend auth.json before pool"],
-				["Show full keys", "Reveal keys in TUI & status"],
-				["Strategy", "Stays; keeps prompt cache"],
-				["Leases", "Isolate keys across windows"],
+				["Max retries", "Failover attempts per turn"],
+				["Cooldown", "Pause duration after error"],
+				["Overload cooldown", "Backoff on 529 responses"],
+				["Notifications", "All rotations"],
+				["Multi-window leases", "Isolate keys per window"],
+				["Prioritize auth.json", "Use auth.json before pool"],
+				["Show full keys", "Display unmasked in TUI"],
+				["Startup notice", "Show summary on startup"],
+				["Prompt for key name", "Ask for label on add key"],
+				["Strategy", "Sticky; keeps prompt cache"],
+				["Leases", "Isolate keys per window"],
 				...(pool === 1
 					? []
 					: [
-							["Takeover OAuth", "Keys override saved OAuth"],
-							["Use auth.json first", "Spend auth.json before pool"],
+							["Takeover OAuth", "Override saved OAuth"],
+							["Prioritize auth.json", "Use auth.json before pool"],
 						]),
 				["Quota footer", quota],
 			];
@@ -822,8 +865,8 @@ try {
 		const pairs = (rows) => JSON.stringify(rows.map((row) => [row.label, row.hint]));
 
 		for (const [pool, quota] of [
-			[0, "Add quota block to enable"],
-			[1, "Show usage bar below"],
+			[0, "Requires quota config"],
+			[1, "Show usage bar in footer"],
 		]) {
 			const view = settingsView({ settingsProvider: pool });
 			const rows = columns(view, 100);
@@ -836,7 +879,7 @@ try {
 				const grid = columns(view, width);
 				check(
 					`settings pool ${pool}: label, description and value share one untruncated column grid at ${width} cols`,
-					grid.length === (pool === 1 ? 10 : 12) &&
+					grid.length === (pool === 1 ? 12 : 14) &&
 						pairs(grid) === JSON.stringify(settingsHints(quota, pool)) &&
 						grid.every((row) => row.hintColumn === grid[0].hintColumn && row.valueEnd === grid[0].valueEnd),
 					JSON.stringify(grid.map((row) => [row.hintColumn, row.valueEnd])),
@@ -849,25 +892,25 @@ try {
 			"triggers: global defaults and per-provider overrides both carry their description",
 			pairs(triggerRowsSeen) ===
 				JSON.stringify([
-					["Credit / quota exhausted", "Out of credits"],
+					["Credit / quota exhausted", "Balance or quota depleted"],
 					["Rate limit (429)", "Too many requests"],
-					["Auth error (401 / 403)", "Invalid or revoked access"],
-					["OAuth refresh failed", "Login cannot refresh"],
-					["Credit / quota exhausted", "Out of credits"],
+					["Auth error (401 / 403)", "Invalid or revoked key"],
+					["OAuth refresh failed", "Token renewal rejected"],
+					["Credit / quota exhausted", "Balance or quota depleted"],
 					["Rate limit (429)", "Too many requests"],
-					["Auth error (401 / 403)", "Invalid or revoked access"],
-					["OAuth refresh failed", "Login cannot refresh"],
+					["Auth error (401 / 403)", "Invalid or revoked key"],
+					["OAuth refresh failed", "Token renewal rejected"],
 				]),
 			pairs(triggerRowsSeen),
 		);
 
-		const overrideSettings = columns(settingsView({ settingsSelected: 8 }), 100).find((row) => row.label === "Leases");
+		const overrideSettings = columns(settingsView({ settingsSelected: 10 }), 100).find((row) => row.label === "Leases");
 		const overrideTrigger = columns(triggersView({ triggersSelected: 4 }), 100)[4];
 		check(
 			"a selected override row keeps its description instead of a pool name",
-			overrideSettings?.hint === "Isolate keys across windows" &&
+			overrideSettings?.hint === "Isolate keys per window" &&
 				overrideSettings.value === "[ON]" &&
-				overrideTrigger?.hint === "Out of credits",
+				overrideTrigger?.hint === "Balance or quota depleted",
 			JSON.stringify({ overrideSettings, overrideTrigger }),
 		);
 	}
@@ -1073,7 +1116,7 @@ try {
 			JSON.stringify(local.calls.setNotifications),
 		);
 
-		for (let i = 0; i < 4; i += 1) component.handleInput("\u001b[B");
+		for (let i = 0; i < 6; i += 1) component.handleInput("\u001b[B");
 		component.handleInput("\r");
 		await component.flush();
 		check(
@@ -1082,7 +1125,7 @@ try {
 			JSON.stringify(local.calls.setProviderSetting),
 		);
 
-		for (let i = 0; i < 5; i += 1) component.handleInput("\u001b[A");
+		for (let i = 0; i < 7; i += 1) component.handleInput("\u001b[A");
 		component.handleInput("\r");
 		component.handleInput("7");
 		component.handleInput("\r");
@@ -1167,7 +1210,7 @@ try {
 		JSON.stringify(local.calls.setGlobalSetting),
 	);
 
-	for (let i = 0; i < 3; i += 1) component.handleInput("\u001b[B"); // provider strategy
+	for (let i = 0; i < 5; i += 1) component.handleInput("\u001b[B"); // provider strategy
 	component.handleInput("\r");
 	component.handleInput("\r");
 	await component.flush();
@@ -1195,7 +1238,7 @@ try {
 		JSON.stringify(local.calls.setProviderSetting.slice(2)),
 	);
 
-	// Row 9 under fireworks is "Takeover OAuth"; openai has no such row, so the same row 9 is
+	// Row 11 under fireworks is "Takeover OAuth"; openai has no such row, so the same row 11 is
 	// its quota footer.
 	component.handleInput("\u001b[C");
 	component.handleInput("\r");
@@ -1244,7 +1287,7 @@ try {
 			const session = new KeyGateTuiSession(local);
 			const { component } = mount(session, createCtx());
 			component.handleInput("\u001b[Z");
-			for (let i = 0; i < 8; i += 1) component.handleInput("\u001b[B");
+			for (let i = 0; i < 10; i += 1) component.handleInput("\u001b[B");
 			component.handleInput("\r");
 			await component.flush();
 			component.handleInput("\r");
@@ -1959,7 +2002,7 @@ try {
 		const cooling = buildEntryViews(session.snapshot, "fireworks", session.snapshot.now)[0];
 		check(
 			"login: a cooling /login row does not promise a re-enable key that would do nothing",
-			cooling?.state === "cooldown" && cooling.hint === "Used first · auth.json" && !String(cooling.hint).includes("[r]"),
+			cooling?.state === "cooldown" && cooling.hint === "Primary source" && !String(cooling.hint).includes("[r]"),
 			JSON.stringify({ state: cooling?.state, hint: cooling?.hint }),
 		);
 		runtime.storedLogin.overloadedUntil = 0;
@@ -1973,7 +2016,8 @@ try {
 			detail.includes("auth.json") &&
 				detail.includes("••••9f3a") &&
 				detail.includes("ACTIVE") &&
-				detail.includes("Used first · auth.json") &&
+				detail.includes("Primary source") &&
+				!detail.includes("Used first · auth.json") &&
 				!detail.includes(LOGIN_KEY),
 			detail,
 		);
@@ -2022,10 +2066,10 @@ try {
 		const oauthRows = settingsRows(mounted.snapshot, { ...mounted.view, tab: "settings", settingsProvider: 1 });
 		check(
 			"login: Settings offers Use /login first globally (ON by default) and per keys pool only",
-			globalRow?.label === "Use auth.json first" &&
-				globalRow.hint === "Spend auth.json before pool" &&
+			globalRow?.label === "Prioritize auth.json" &&
+				globalRow.hint === "Use auth.json before pool" &&
 				globalRow.value === "ON" &&
-				poolRow?.label === "Use auth.json first" &&
+				poolRow?.label === "Prioritize auth.json" &&
 				poolRow.value === "Inherit (ON)" &&
 				!oauthRows.some((row) => row.section === "provider" && row.id === "useStoredLoginFirst"),
 			JSON.stringify({ globalRow, poolRow, oauth: oauthRows.map((row) => `${row.section}.${row.id}`) }),
@@ -2044,7 +2088,7 @@ try {
 			JSON.stringify(settingsController.calls.setGlobalSetting) === JSON.stringify([{ useStoredLoginFirst: false }]),
 			JSON.stringify(settingsController.calls.setGlobalSetting),
 		);
-		for (let i = 0; i < 5; i += 1) settingsComponent.handleInput("\u001b[B");
+		for (let i = 0; i < 7; i += 1) settingsComponent.handleInput("\u001b[B");
 		for (let i = 0; i < 3; i += 1) {
 			settingsComponent.handleInput("\r");
 			await settingsComponent.flush();
@@ -2075,7 +2119,7 @@ try {
 		check(
 			"showFullKeys: Settings exposes a global Show full keys toggle, OFF by default",
 			offRow?.label === "Show full keys" &&
-				offRow.hint === "Reveal keys in TUI & status" &&
+				offRow.hint === "Display unmasked in TUI" &&
 				offRow.value === "OFF" &&
 				offRow.tone === "muted" &&
 				offRow.action.type === "toggle-global-show-full-keys",
@@ -2387,9 +2431,9 @@ try {
 		check(
 			"M8: r on a pool key named like pi's /login never re-enables pi's login key",
 			row >= 0 &&
-				frame.includes("named like auth.json") &&
+				frame.includes("Shares reserved auth.json name") &&
 				local.calls.enableExhausted.length === 0 &&
-				/named like auth\.json/.test(session.view.status?.text ?? ""),
+				/reserved auth\.json name/.test(session.view.status?.text ?? ""),
 			`${JSON.stringify(local.calls.enableExhausted)} | ${session.view.status?.text}\n${frame}`,
 		);
 	}
@@ -2456,7 +2500,7 @@ try {
 		);
 		check(
 			"the quota-first hint states the real order and warns about prompt caches",
-			quotaFirst?.hint === "Soonest reset, fuller; resets prompt cache",
+			quotaFirst?.hint === "Quota; resets prompt cache",
 			JSON.stringify(quotaFirst),
 		);
 	}
@@ -2472,12 +2516,12 @@ try {
 		const hintFor = (pool, id) => rowsFor(pool).find((row) => row.id === id)?.hint;
 		check(
 			"S6: stalest-first names the earliest OAuth token expiry and warns about prompt caches",
-			hintFor(1, "strategy") === "Soonest expiry; may reset prompt cache",
+			hintFor(1, "strategy") === "Expiry; resets prompt cache",
 			hintFor(1, "strategy"),
 		);
 		check(
 			"S6: silent notifications still show exhaustion errors, so the hint is not `None`",
-			hintFor(0, "notifications") === "Exhaustion errors shown",
+			hintFor(0, "notifications") === "Exhaustion only",
 			hintFor(0, "notifications"),
 		);
 
@@ -2485,7 +2529,7 @@ try {
 		session.refresh(createCtx());
 		check(
 			"S6: round-robin names the turn boundary it advances at and warns about prompt caches",
-			hintFor(1, "strategy") === "Advances each turn; may reset prompt cache",
+			hintFor(1, "strategy") === "Cycles; resets prompt cache",
 			hintFor(1, "strategy"),
 		);
 		const roundRobinFrame = text(
@@ -2497,7 +2541,7 @@ try {
 		);
 		check(
 			"S6: the longest new hint fits the description column untruncated at 100 columns",
-			roundRobinFrame.includes("Advances each turn; may reset prompt cache"),
+			roundRobinFrame.includes("Cycles; resets prompt cache"),
 			roundRobinFrame,
 		);
 	}
@@ -2510,7 +2554,10 @@ try {
 		const list = text(renderTui(session.snapshot, session.view, { width: 100, height: 40, theme: plainTheme }));
 		check(
 			"L3: providers without a pool are grouped as having a credential, not as /login",
-			list.includes("Credential configured · no pool yet") && !list.includes("Logged in · no pool yet"),
+			list.includes("Configured · no pool yet") &&
+				list.includes("3 ready · 1 exhausted") &&
+				!list.includes("3 live") &&
+				!list.includes("Logged in · no pool yet"),
 			list,
 		);
 	}
@@ -2646,11 +2693,11 @@ try {
 	{
 		// H2/Perf: rotating strategy hints carry the prompt-cache warning; failover keeps the cache.
 		const expected = {
-			failover: "Stays; keeps prompt cache",
-			"round-robin": "Advances each turn; may reset prompt cache",
-			"stalest-first": "Soonest expiry; may reset prompt cache",
-			random: "Random key; may reset prompt cache",
-			"quota-first": "Soonest reset, fuller; resets prompt cache",
+			failover: "Sticky; keeps prompt cache",
+			"round-robin": "Cycles; resets prompt cache",
+			"stalest-first": "Expiry; resets prompt cache",
+			random: "Random; resets prompt cache",
+			"quota-first": "Quota; resets prompt cache",
 		};
 		const local = createController();
 		const session = new KeyGateTuiSession(local);
@@ -2668,6 +2715,117 @@ try {
 				["round-robin", "random", "stalest-first", "quota-first"].every((strategy) => hintFor(strategy)?.includes("prompt cache")) &&
 				hintFor("failover")?.includes("prompt cache"),
 			JSON.stringify(wrong),
+		);
+	}
+
+	// ------------------------------------------------------------------------
+	// v0.2.4 QoL: promptKeyName, rename-entry, reorder (K/J and Shift+Up/Down)
+	// ------------------------------------------------------------------------
+	{
+		const local = createController();
+		const session = new KeyGateTuiSession(local);
+		const { component } = mount(session, createCtx());
+		session.refresh(createCtx());
+		const globalRows = settingsRows(session.snapshot, { ...session.view, tab: "settings", settingsProvider: 0 });
+		const startupRow = globalRows.find((r) => r.id === "startupNotice");
+		const promptRow = globalRows.find((r) => r.id === "promptKeyName");
+		check(
+			"v024: Settings exposes Startup notice and Prompt for key name toggles, both OFF by default",
+			startupRow?.label === "Startup notice" &&
+				startupRow.value === "OFF" &&
+				promptRow?.label === "Prompt for key name" &&
+				promptRow.value === "OFF",
+			JSON.stringify({ startupRow, promptRow }),
+		);
+
+		// promptKeyName ON -> [n] opens single-key-name first, then single-key carrying label.
+		local.config.promptKeyName = true;
+		session.refresh(createCtx());
+		component.handleInput("\r"); // open fireworks detail
+		component.handleInput("n");
+		const nameOpen = session.view.dialog?.kind === "single-key-name";
+		typed(component, "prod");
+		const nameFrame = render(session);
+		component.handleInput("\r");
+		const keyOpen = session.view.dialog?.kind === "single-key" && session.view.dialog.name === "prod";
+		typed(component, "sk-prod-9999");
+		const keyFrame = render(session);
+		component.handleInput("\r");
+		await component.flush();
+		check(
+			"v024: promptKeyName ON prompts for optional label while keeping key entry masked",
+			nameOpen &&
+				nameFrame.includes("Name the API key") &&
+				keyOpen &&
+				keyFrame.includes("Label: prod") &&
+				!keyFrame.includes("sk-prod-9999") &&
+				keyFrame.includes("••••••••") &&
+				JSON.stringify(local.calls.addKeysBulk.at(-1)?.[1]) === JSON.stringify([{ name: "prod", value: "sk-prod-9999" }]),
+			JSON.stringify({ nameOpen, keyOpen, added: local.calls.addKeysBulk.at(-1), status: session.view.status }),
+		);
+
+		// Rename entry via [e]
+		const entriesBefore = buildEntryViews(session.snapshot, "fireworks", session.snapshot.now);
+		session.view.detailSelected = entriesBefore.findIndex((e) => e.name === "key-1");
+		component.handleInput("e");
+		const renameOpen = session.view.dialog?.kind === "rename-entry" && session.view.dialog.entry === "key-1";
+		for (let i = 0; i < 5; i += 1) component.handleInput("\x7f"); // backspace "key-1"
+		typed(component, "primary");
+		component.handleInput("\r");
+		await component.flush();
+		check(
+			"v024: [e] opens rename dialog pre-filled and renames the selected entry",
+			renameOpen &&
+				JSON.stringify(local.calls.renameEntry) === JSON.stringify([["fireworks", "key-1", "primary"]]) &&
+				session.view.status?.text === "Renamed key-1 → primary.",
+			JSON.stringify({ renameOpen, calls: local.calls.renameEntry, status: session.view.status }),
+		);
+
+		// Reorder via K / J and Shift+Up / Shift+Down (cursor tracks moved entry)
+		const runtime = local.runtimes.get("fireworks");
+		runtime.storedLogin = keyState("__stored_login__", "opaque-v024-login", { lastStatus: "untried" });
+		session.refresh(createCtx());
+		const withLogin = buildEntryViews(session.snapshot, "fireworks", session.snapshot.now);
+		session.view.detailSelected = withLogin.findIndex((e) => e.name === "key-2"); // pool index 1 (detail index 2)
+		component.handleInput("K"); // move up to pool index 0 (ahead of primary, still after auth.json)
+		await component.flush();
+		const afterK = local.config.providers[0].keys.map((k) => k.name);
+		const cursorAfterK = session.view.detailSelected;
+		component.handleInput("\u001b[1;2B"); // Shift+Down back to pool index 1
+		await component.flush();
+		const afterShiftDown = local.config.providers[0].keys.map((k) => k.name);
+		check(
+			"v024: K and Shift+Down reorder pool keys after auth.json and keep cursor on moved key",
+			afterK[0] === "key-2" &&
+				afterK[1] === "primary" &&
+				cursorAfterK === 1 &&
+				afterShiftDown[0] === "primary" &&
+				afterShiftDown[1] === "key-2" &&
+				session.view.detailSelected === 2,
+			JSON.stringify({ afterK, cursorAfterK, afterShiftDown, detailSelected: session.view.detailSelected }),
+		);
+
+		// auth.json refuses rename and reorder
+		session.view.detailSelected = 0;
+		component.handleInput("e");
+		const renameLoginMsg = session.view.status?.text ?? "";
+		component.handleInput("K");
+		const reorderLoginMsg = session.view.status?.text ?? "";
+		check(
+			"v024: auth.json row refuses rename and reorder",
+			session.view.dialog === undefined &&
+				/cannot be renamed/.test(renameLoginMsg) &&
+				/cannot be reordered/.test(reorderLoginMsg),
+			JSON.stringify({ renameLoginMsg, reorderLoginMsg }),
+		);
+
+		// Detail legend shows Rename and Reorder
+		session.view.detailSelected = 1;
+		const detailRendered = render(session, 100, 40);
+		check(
+			"v024: detail legend shows [e] Rename and [K/J] Reorder",
+			detailRendered.includes("[e] Rename") && detailRendered.includes("[K/J] Reorder"),
+			detailRendered,
 		);
 	}
 } finally {

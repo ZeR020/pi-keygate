@@ -56,6 +56,16 @@
       "type": "boolean",
       "default": false,
       "description": "Reveal full API keys in the local TUI (Pools row and Provider Detail) and /keygate status. Raw keys are never shown, printed, or notified unless showFullKeys is enabled (local TUI/status only); trace logs, notifications, errors, and masked key entry are never affected."
+    },
+    "startupNotice": {
+      "type": "boolean",
+      "default": false,
+      "description": "Display a startup notification summarizing active providers, keys, and accounts when keygate activates."
+    },
+    "promptKeyName": {
+      "type": "boolean",
+      "default": false,
+      "description": "Prompt for an optional label before entering a key when adding a single API key in the TUI. Leave blank to auto-assign key-N."
     }
   },
   "required": [

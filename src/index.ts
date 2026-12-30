@@ -16,7 +16,9 @@ import {
 	leaseDir,
 	loadConfig,
 	isValidSettingNumber,
+	movePoolEntry,
 	normalizeStrategy,
+	renamePoolEntry,
 	resolveTriggers,
 	resolveStoredLoginFirst,
 	uniquePoolEntryName,
@@ -101,6 +103,7 @@ import {
 	clearExhausted,
 	loadState,
 	markExhausted,
+	renameStateEntry,
 	saveActive,
 	keyFingerprint,
 } from "./state.ts";
@@ -432,6 +435,18 @@ export interface RemoveEntryResult extends ActionResult {
 	updated?: number;
 }
 
+export interface RenameEntryResult extends ActionResult {
+	name?: string;
+	previousName?: string;
+	updated?: number;
+}
+
+export interface MoveEntryResult extends ActionResult {
+	name?: string;
+	index?: number;
+	updated?: number;
+}
+
 export interface ResetResult extends ActionResult {
 	providers: number;
 }
@@ -472,6 +487,18 @@ export interface KeyGateController {
 		name?: string,
 	): Promise<CaptureOAuthResult>;
 	removeEntry(ctx: ExtensionContext, provider: string, name: string): Promise<RemoveEntryResult>;
+	renameEntry(
+		ctx: ExtensionContext,
+		provider: string,
+		oldName: string,
+		newName: string,
+	): Promise<RenameEntryResult>;
+	moveEntry(
+		ctx: ExtensionContext,
+		provider: string,
+		name: string,
+		toIndex: number,
+	): Promise<MoveEntryResult>;
 	refreshQuota(ctx: ExtensionContext, opts?: { force?: boolean; all?: boolean; provider?: string }): Promise<void>;
 	seedQuotaFromCache(): Promise<boolean>;
 	quotaErrorFor(providerId: string, entryName: string): string | undefined;
@@ -2424,21 +2451,22 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		if (newlyBootstrapped > 0 || accounted > 0) announceActivation(ctx);
 	}
 
-	/** Tell the user once per session that keygate is routing. */
+	/** Tell the user once per session that keygate is routing (opt-in via `startupNotice`). */
 	function announceActivation(ctx: ExtensionContext): void {
-		if (!config || activationNotified) return;
+		if (!config || !config.startupNotice || activationNotified) return;
 		activationNotified = true;
+		const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`;
 		const totalKeys = config.providers.reduce((sum, pool) => sum + (pool.keys?.length ?? 0), 0);
 		const totalAccounts = config.providers.reduce(
 			(sum, pool) => sum + (pool.accounts?.length ?? 0),
 			0,
 		);
 		const parts: string[] = [];
-		if (totalKeys > 0) parts.push(`${totalKeys} key(s)`);
-		if (totalAccounts > 0) parts.push(`${totalAccounts} account(s)`);
+		if (totalKeys > 0) parts.push(plural(totalKeys, "key"));
+		if (totalAccounts > 0) parts.push(plural(totalAccounts, "account"));
 		notify(
 			ctx.ui,
-			`🔑 keygate: active (${config.providers.length} provider(s), ${parts.join(", ")})`,
+			`🔑 keygate: active (${plural(config.providers.length, "provider")}${parts.length > 0 ? `, ${parts.join(", ")}` : ""})`,
 			"info",
 		);
 	}
@@ -3348,7 +3376,7 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			if (rt.kind === "keys" && isStoredLoginLabel(label)) {
 				return {
 					ok: false,
-					error: `pi's auth.json key for ${rt.providerId} cannot be pinned — it is already first while "useStoredLoginFirst" is on. Turn that off in the Settings tab (/keygate) to use a pool key first.`,
+					error: `pi's auth.json key for ${rt.providerId} cannot be pinned — it is already prioritized while "Prioritize auth.json" (useStoredLoginFirst) is enabled. Disable it in Settings (/keygate) to prioritize a pool key.`,
 				};
 			}
 			const names = rt.keys.map((key) => key.name);
@@ -3695,6 +3723,12 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			if (typeof patch.showFullKeys === "boolean") {
 				config.showFullKeys = patch.showFullKeys;
 			}
+			if (typeof patch.startupNotice === "boolean") {
+				config.startupNotice = patch.startupNotice;
+			}
+			if (typeof patch.promptKeyName === "boolean") {
+				config.promptKeyName = patch.promptKeyName;
+			}
 		}
 		return { ok: true, updated: result.updated };
 	}
@@ -4026,6 +4060,79 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		return { ok: true, name: matched.entry.name, updated: removed.updated };
 	}
 
+	async function renameEntry(
+		ctx: ExtensionContext,
+		provider: string,
+		oldName: string,
+		newName: string,
+	): Promise<RenameEntryResult> {
+		ensurePrepared(ctx);
+		const found = findPoolConfig(ctx, provider);
+		if (!found) return { ok: false, error: `no pool named "${provider}".` };
+		const entries: ReadonlyArray<{ name: string }> =
+			found.pool.kind === "oauth" ? found.pool.accounts ?? [] : found.pool.keys ?? [];
+		const matched = matchEntryStrict(entries, oldName);
+		if (!matched.entry) {
+			return {
+				ok: false,
+				error: matched.ambiguous
+					? `"${oldName}" is ambiguous (${matched.names.join(", ")}).`
+					: `no entry "${oldName}" in ${found.pool.name}.`,
+			};
+		}
+		const trimmed = typeof newName === "string" ? newName.trim() : "";
+		if (!trimmed) return { ok: false, error: "Entry name cannot be empty." };
+		if (trimmed === STORED_LOGIN_NAME) {
+			return { ok: false, error: `"${STORED_LOGIN_NAME}" is reserved for pi's auth.json key.` };
+		}
+		const renamed = renamePoolEntry(found.pool.name, matched.entry.name, trimmed);
+		if ("error" in renamed) return { ok: false, error: renamed.error };
+		if (renamed.updated > 0) {
+			const stateResult = renameStateEntry(found.providerId, matched.entry.name, renamed.name);
+			if (!stateResult.ok) notifyStateError(stateResult.error);
+			const providerState = state.providers[found.providerId];
+			if (providerState) {
+				if (providerState.active === matched.entry.name) providerState.active = renamed.name;
+				if (providerState.exhausted && Object.hasOwn(providerState.exhausted, matched.entry.name)) {
+					providerState.exhausted[renamed.name] = providerState.exhausted[matched.entry.name]!;
+					delete providerState.exhausted[matched.entry.name];
+				}
+			}
+			await reloadAll(ctx);
+			trace(`rename ${found.pool.name} ${matched.entry.name} -> ${renamed.name}`);
+		}
+		return { ok: true, name: renamed.name, previousName: matched.entry.name, updated: renamed.updated };
+	}
+
+	async function moveEntry(
+		ctx: ExtensionContext,
+		provider: string,
+		name: string,
+		toIndex: number,
+	): Promise<MoveEntryResult> {
+		ensurePrepared(ctx);
+		const found = findPoolConfig(ctx, provider);
+		if (!found) return { ok: false, error: `no pool named "${provider}".` };
+		const entries: ReadonlyArray<{ name: string }> =
+			found.pool.kind === "oauth" ? found.pool.accounts ?? [] : found.pool.keys ?? [];
+		const matched = matchEntryStrict(entries, name);
+		if (!matched.entry) {
+			return {
+				ok: false,
+				error: matched.ambiguous
+					? `"${name}" is ambiguous (${matched.names.join(", ")}).`
+					: `no entry "${name}" in ${found.pool.name}.`,
+			};
+		}
+		const moved = movePoolEntry(found.pool.name, matched.entry.name, toIndex);
+		if ("error" in moved) return { ok: false, error: moved.error };
+		if (moved.updated > 0) {
+			await reloadAll(ctx);
+			trace(`move ${found.pool.name} ${matched.entry.name} -> index ${moved.index}`);
+		}
+		return { ok: true, name: matched.entry.name, index: moved.index, updated: moved.updated };
+	}
+
 	function discoverProviders(ctx: ExtensionContext): DiscoveredProviderInfo[] {
 		ensurePrepared(ctx);
 		syncExhaustion();
@@ -4145,6 +4252,8 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 		addKeysBulk,
 		captureOAuthAccount,
 		removeEntry,
+		renameEntry,
+		moveEntry,
 		refreshQuota,
 		seedQuotaFromCache: () => seedQuotaFromCache(),
 		quotaErrorFor(providerId, entryName) {

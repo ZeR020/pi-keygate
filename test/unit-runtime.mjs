@@ -5497,6 +5497,108 @@ try {
 				JSON.stringify({ reads: mock.storeCalls.reads - readsBefore, storedLogin: runtime?.storedLogin, sets: mock.setCalls.length - setsBefore, notifications: mock.notifications }),
 			);
 		}
+		// v0.2.4: startupNotice is OFF by default and emits clean pluralized text when enabled.
+		{
+			scenario("v024-startup-quiet", {
+				providers: [{ name: "fireworks", keys: [{ name: "A", value: "opaque-v024-a" }] }],
+			});
+			const quietMock = makeMock({
+				providers: { fireworks: defaultProvider("fireworks") },
+				activeProvider: "fireworks",
+			});
+			await startSession(quietMock);
+			const quietNotices = quietMock.notifications.filter((n) => n.message.includes("keygate: active"));
+			check(
+				"v024: startup activation notice is hidden by default",
+				quietNotices.length === 0,
+				JSON.stringify(quietNotices),
+			);
+
+			scenario("v024-startup-on", {
+				startupNotice: true,
+				providers: [
+					{
+						name: "fireworks",
+						keys: [
+							{ name: "A", value: "opaque-v024-a" },
+							{ name: "B", value: "opaque-v024-b" },
+						],
+					},
+				],
+			});
+			const loudMock = makeMock({
+				providers: { fireworks: defaultProvider("fireworks") },
+				activeProvider: "fireworks",
+			});
+			await startSession(loudMock);
+			const loudNotices = loudMock.notifications.filter((n) => n.message.includes("keygate: active"));
+			check(
+				"v024: startup activation notice displays properly pluralized summary when enabled",
+				loudNotices.length === 1 && loudNotices[0].message.includes("1 provider, 2 keys"),
+				JSON.stringify(loudNotices),
+			);
+		}
+
+		// v0.2.4: renameEntry updates config + state; moveEntry reorders config + runtime.
+		{
+			const files = scenario(
+				"v024-rename-move",
+				{
+					leases: false,
+					useStoredLoginFirst: false,
+					providers: [
+						{
+							name: "fireworks",
+							keys: [
+								{ name: "key-1", value: "opaque-r-1" },
+								{ name: "key-2", value: "opaque-r-2" },
+								{ name: "key-3", value: "opaque-r-3" },
+							],
+						},
+					],
+				},
+				{
+					state: {
+						version: 1,
+						providers: {
+							fireworks: {
+								active: "key-1",
+								exhausted: { "key-2": { at: 1, reason: "402 credits depleted", status: 402, pool: "keys" } },
+							},
+						},
+					},
+				},
+			);
+			const mock = makeMock({
+				providers: { fireworks: defaultProvider("fireworks") },
+				activeProvider: "fireworks",
+			});
+			await startSession(mock);
+			const renamed = await mock.controller.renameEntry(mock.ctx, "fireworks", "key-2", "backup");
+			const stateAfter = readState(files.stateFile).providers.fireworks;
+			const namesAfterRename = readConfig(files.configFile).providers[0].keys.map((k) => k.name);
+			check(
+				"v024: renameEntry renames entry in config, migrates exhaustion state, and reloads runtime",
+				renamed.ok === true &&
+					renamed.name === "backup" &&
+					JSON.stringify(namesAfterRename) === JSON.stringify(["key-1", "backup", "key-3"]) &&
+					stateAfter?.exhausted?.backup?.reason === "402 credits depleted" &&
+					stateAfter?.exhausted?.["key-2"] === undefined &&
+					mock.controller.getRuntimes().get("fireworks")?.keys.map((k) => k.name).join(",") === "key-1,backup,key-3",
+				JSON.stringify({ renamed, namesAfterRename, stateAfter }),
+			);
+
+			const moved = await mock.controller.moveEntry(mock.ctx, "fireworks", "key-3", 0);
+			const namesAfterMove = readConfig(files.configFile).providers[0].keys.map((k) => k.name);
+			check(
+				"v024: moveEntry reorders entries in config and reloads runtime order",
+				moved.ok === true &&
+					moved.index === 0 &&
+					JSON.stringify(namesAfterMove) === JSON.stringify(["key-3", "key-1", "backup"]) &&
+					mock.controller.getRuntimes().get("fireworks")?.keys.map((k) => k.name).join(",") === "key-3,key-1,backup",
+				JSON.stringify({ moved, namesAfterMove }),
+			);
+		}
 	}
 } finally {
 	restoreEnv();

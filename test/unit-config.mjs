@@ -1755,6 +1755,120 @@ try {
 			`${l7Elapsed}ms for ${l7Parsed.added.length}`,
 		);
 	}
+
+	// ---------------------------------------------------------------------------
+	// v0.2.4: startupNotice, promptKeyName, renamePoolEntry, movePoolEntry
+	// ---------------------------------------------------------------------------
+	{
+		const configMod = await import("../src/config.ts");
+		const file = join(root, "v024-settings.json");
+		const write = (cfg) => {
+			writeFileSync(file, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+			process.env.PI_KEYGATE_CONFIG = file;
+		};
+		const schema = JSON.parse(readFileSync(new URL("../schema.json", import.meta.url), "utf8"));
+
+		for (const setting of ["startupNotice", "promptKeyName"]) {
+			check(
+				`${setting}: defaultConfig sets it OFF`,
+				configMod.defaultConfig()[setting] === false,
+				JSON.stringify(configMod.defaultConfig()),
+			);
+			write({ providers: [] });
+			check(`${setting}: absent in file loads as OFF`, loadConfig()[setting] === false);
+			write({ [setting]: true, providers: [] });
+			check(`${setting}: true loads as true`, loadConfig()[setting] === true);
+			write({ [setting]: "yes", providers: [] });
+			const bad = loadConfig();
+			check(
+				`${setting}: non-boolean falls back to OFF with warning`,
+				bad[setting] === false && (bad.warnings ?? []).some((w) => w.includes(`"${setting}"`)),
+				JSON.stringify({ val: bad[setting], warnings: bad.warnings }),
+			);
+			write({ providers: [] });
+			const onRes = writeBackSettings({ [setting]: true });
+			const onDisk = JSON.parse(readFileSync(file, "utf8"));
+			const offRes = writeBackSettings({ [setting]: false });
+			const offDisk = JSON.parse(readFileSync(file, "utf8"));
+			const badRes = writeBackSettings({ [setting]: "invalid" });
+			const badDisk = JSON.parse(readFileSync(file, "utf8"));
+			check(
+				`${setting}: writeBackSettings persists booleans only`,
+				onRes.updated === 1 &&
+					onDisk[setting] === true &&
+					offRes.updated === 1 &&
+					offDisk[setting] === false &&
+					badRes.updated === 0 &&
+					badDisk[setting] === false,
+				JSON.stringify({ onRes, offRes, badRes, onDisk, offDisk, badDisk }),
+			);
+			check(
+				`${setting}: schema documents boolean defaulting to false`,
+				schema.properties[setting]?.type === "boolean" && schema.properties[setting]?.default === false,
+				JSON.stringify(schema.properties[setting]),
+			);
+		}
+
+		// renamePoolEntry
+		write({
+			providers: [
+				{
+					name: "fireworks",
+					keys: [
+						{ name: "key-1", value: "sk-one-1111" },
+						{ name: "key-2", value: "sk-two-2222" },
+						{ name: "key-3", value: "sk-thr-3333" },
+					],
+				},
+			],
+		});
+		const renamed = configMod.renamePoolEntry("fireworks", "key-2", "prod");
+		const afterRename = JSON.parse(readFileSync(file, "utf8")).providers[0].keys;
+		check(
+			"renamePoolEntry renames in place and preserves order and value",
+			renamed.updated === 1 &&
+				renamed.name === "prod" &&
+				JSON.stringify(afterRename.map((k) => [k.name, k.value])) ===
+					JSON.stringify([
+						["key-1", "sk-one-1111"],
+						["prod", "sk-two-2222"],
+						["key-3", "sk-thr-3333"],
+					]),
+			JSON.stringify({ renamed, afterRename }),
+		);
+		const dupRename = configMod.renamePoolEntry("fireworks", "key-3", "PROD");
+		check(
+			"renamePoolEntry refuses case-insensitive collision",
+			"error" in dupRename && /already exists/.test(dupRename.error),
+			JSON.stringify(dupRename),
+		);
+		const emptyRename = configMod.renamePoolEntry("fireworks", "key-3", "   ");
+		check("renamePoolEntry refuses empty name", "error" in emptyRename, JSON.stringify(emptyRename));
+		const reservedRename = configMod.renamePoolEntry("fireworks", "key-3", "__stored_login__");
+		check("renamePoolEntry refuses reserved auth.json name", "error" in reservedRename, JSON.stringify(reservedRename));
+
+		// movePoolEntry
+		const movedUp = configMod.movePoolEntry("fireworks", "key-3", 0);
+		const afterUp = JSON.parse(readFileSync(file, "utf8")).providers[0].keys.map((k) => k.name);
+		check(
+			"movePoolEntry moves key-3 to index 0 ahead of key-1",
+			movedUp.updated === 1 &&
+				movedUp.index === 0 &&
+				JSON.stringify(afterUp) === JSON.stringify(["key-3", "key-1", "prod"]),
+			JSON.stringify({ movedUp, afterUp }),
+		);
+		const movedClamped = configMod.movePoolEntry("fireworks", "key-3", 99);
+		const afterClamped = JSON.parse(readFileSync(file, "utf8")).providers[0].keys.map((k) => k.name);
+		check(
+			"movePoolEntry clamps target index to pool bounds",
+			movedClamped.updated === 1 &&
+				movedClamped.index === 2 &&
+				JSON.stringify(afterClamped) === JSON.stringify(["key-1", "prod", "key-3"]),
+			JSON.stringify({ movedClamped, afterClamped }),
+		);
+		const moveNoop = configMod.movePoolEntry("fireworks", "key-1", 0);
+		check("movePoolEntry is a no-op when already at target index", moveNoop.updated === 0 && moveNoop.index === 0);
+	}
 } finally {
 	if (previousConfig === undefined) delete process.env.PI_KEYGATE_CONFIG;
 	else process.env.PI_KEYGATE_CONFIG = previousConfig;
