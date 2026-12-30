@@ -27,12 +27,15 @@ when interactive (`ctx.mode === "tui"` and UI available) and falls back to help 
 Bare `/keygate` opens the polished 3-tab TUI with `Tab` / `Shift+Tab` switching:
 
 - **Pools** — list only existing pools plus providers logged in via `/login`; `[a] Add provider`
-  opens a searchable picker (or custom id). The pool summary (`N pools · X ok · Y exhausted`) sits on
-  the **Pools** card border. Selecting a pool shows masked entries with consistent lowercase badges
-  (`active`, `pinned`, `ok`, `cooldown`, `exhausted · <reason>`), and supports switch/pin, add single
-  key / capture OAuth login, **bulk add keys** (multi-line paste box or `.txt` file import), rename
-  (`[e]`), pick-and-drop reorder (`[m]` → `↑`/`↓` → `Enter`/`Space`, `Esc` cancels; `auth.json` stays
-  pinned first), re-enable exhausted keys (`[r]` / `[R]`), and remove with confirmation (`[d]`).
+  opens a searchable picker (or custom id). The pool summary (`X idle · Y exhausted`, omitting zero
+  counts; `rate limited` and `cooldown` appear only when present) sits on the **Pools** card
+  border. Selecting a pool shows masked entries with consistent lowercase badges (`active`, `pinned`,
+  `idle`, `rate limited · <time>`, `cooldown · <reason> · <time>`, `exhausted · <reason>`), and
+  supports switch/pin, add single key / capture OAuth login, **bulk add keys** (multi-line paste box
+  or `.txt` file import), rename (`[e]`), pick-and-drop reorder (`[m]` → `↑`/`↓` → `Enter`/`Space`,
+  `Esc` cancels; `auth.json` stays pinned first), re-enable exhausted keys (`[r]` / `[R]`), and
+  remove with confirmation (`[d]`). OAuth accounts whose access token is past expiry show
+  `auto-refresh` when a refresh token is present (`expired` only when no refresh token is stored).
   The **Active** column names the source in effect and masks its key — `● auth.json ••••last4` for
   pi's stored `auth.json` key, `● pool: key-1 ••••last4` for a pool entry — and a pool with
   `useStoredLoginFirst` also lists a read-only `auth.json` row. At 80–88 columns the source and
@@ -205,7 +208,9 @@ cline (oauth, active: work, installed: yes, source: stored)
 
 Counters, cooldowns and `active` are per-session: `active` is what keygate has installed right
 now, and `(none)` means nothing is. `exhausted` carries over via `pi-keygate-state.json`, and so does
-the entry a new session resumes from. For `accounts` pools, expiry is shown but secrets/tokens never are.
+the entry a new session resumes from. For `accounts` pools, expiry is shown (`auto-refresh` when an
+access token is past expiry and a refresh token is present; `expired` only without a refresh token),
+and secrets/tokens never are.
 
 For a `keys` pool the `source` is written in words: `pool (pi-keygate.json)` while a pool key is
 installed, `auth.json` while pi's stored `auth.json` key is in effect (with a masked `auth.json` row),

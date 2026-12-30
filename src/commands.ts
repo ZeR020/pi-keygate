@@ -794,11 +794,14 @@ async function handleStatus(
 				identity = `  ${displayKey(key.value)}`;
 			} else {
 				const expires = key.credential?.expires;
-				if (typeof expires === "number") {
+				if (typeof expires === "number" && Number.isFinite(expires)) {
 					const ms = expires - now;
+					const hasRefresh =
+						typeof key.credential?.refresh === "string" &&
+						key.credential.refresh.trim().length > 0;
 					identity =
 						ms <= 0
-							? "  expires=expired"
+							? `  expires=${hasRefresh ? "auto-refresh" : "expired"}`
 							: `  expires=in ${Math.max(1, Math.round(ms / 60_000))}m`;
 				} else {
 					identity = "  expires=unknown";

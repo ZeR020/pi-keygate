@@ -54,6 +54,30 @@ function availableAt(state: KeyState): number {
 	return Math.max(state.cooldownUntil, state.overloadedUntil, state.quotaExhaustedUntil ?? 0);
 }
 
+export type BenchKind = "rate-limited" | "overloaded" | "quota" | "cooldown";
+
+/** Classify the active temporary bench on a non-exhausted entry (longest deadline wins). */
+export function classifyBench(
+	state: Pick<
+		KeyState,
+		"exhausted" | "cooldownUntil" | "overloadedUntil" | "quotaExhaustedUntil" | "lastStatus"
+	>,
+	now: number,
+): { kind: BenchKind; until: number } | undefined {
+	if (state.exhausted !== undefined) return undefined;
+	const cooldownUntil = state.cooldownUntil || 0;
+	const overloadedUntil = state.overloadedUntil || 0;
+	const quotaUntil = state.quotaExhaustedUntil || 0;
+	const until = Math.max(cooldownUntil, overloadedUntil, quotaUntil);
+	if (until <= now) return undefined;
+	if (cooldownUntil === until && state.lastStatus === "rate-limited") {
+		return { kind: "rate-limited", until };
+	}
+	if (overloadedUntil === until) return { kind: "overloaded", until };
+	if (quotaUntil === until) return { kind: "quota", until };
+	return { kind: "cooldown", until };
+}
+
 
 /** Mark a key as bad for `cooldownMs`. */
 export function markBad(

@@ -27,6 +27,7 @@ import {
 import type { DiscoveredProviderInfo, KeyGateController, ProviderRuntime } from "./index.ts";
 import { maskKey } from "./notification.ts";
 import { formatRemaining, sanitizeErrorText } from "./quota.ts";
+import { classifyBench, type BenchKind } from "./rotation.ts";
 import type {
 	ApiKey,
 	KeyGateConfig,
@@ -137,6 +138,8 @@ export interface DiscoveredProviderItem {
 	loggedIn: boolean;
 	liveCount: number;
 	exhaustedCount: number;
+	rateLimitedCount?: number;
+	cooldownCount?: number;
 	activeName?: string;
 	/** Which source is in effect: pi's stored `/login` key or a pool entry. */
 	activeSource?: "login" | "pool";
@@ -169,6 +172,8 @@ export interface EntryView {
 	/** OAuth accounts: expiry wording. Never a token. */
 	expiry: string;
 	state: EntryState;
+	/** Active temporary bench classification when `state === "cooldown"`. */
+	benchKind?: BenchKind;
 	/** Exhausted reason or remaining cooldown. */
 	reason: string;
 	active: boolean;
@@ -191,7 +196,10 @@ function expiryLabel(credential: OAuthCredential | undefined, now: number): stri
 	if (!credential) return "no credential";
 	const expires = credential.expires;
 	if (typeof expires !== "number" || !Number.isFinite(expires)) return "";
-	return expires > now ? `expires in ${formatRemaining(expires - now)}` : "expired";
+	if (expires > now) return `expires in ${formatRemaining(expires - now)}`;
+	return typeof credential.refresh === "string" && credential.refresh.trim().length > 0
+		? "auto-refresh"
+		: "expired";
 }
 
 interface EntryInput {
@@ -201,6 +209,7 @@ interface EntryInput {
 	credential: OAuthCredential | undefined;
 	exhausted: { at: number; reason: string; status?: number } | undefined;
 	benchUntil: number;
+	benchKind?: BenchKind;
 	active: boolean;
 	pinned: boolean;
 	now: number;
@@ -213,12 +222,17 @@ interface EntryInput {
 function toEntryView(input: EntryInput): EntryView {
 	let state: EntryState = "live";
 	let reason = "";
+	let benchKind: BenchKind | undefined;
 	if (input.exhausted !== undefined) {
 		state = "exhausted";
 		reason = sanitizeReason(input.exhausted.reason);
 	} else if (input.benchUntil > input.now) {
 		state = "cooldown";
-		reason = formatRemaining(input.benchUntil - input.now);
+		benchKind = input.benchKind;
+		const remaining = formatRemaining(input.benchUntil - input.now);
+		if (benchKind === "overloaded") reason = `overloaded · ${remaining}`;
+		else if (benchKind === "quota") reason = `quota · ${remaining}`;
+		else reason = remaining;
 	}
 	return {
 		name: input.name,
@@ -231,6 +245,7 @@ function toEntryView(input: EntryInput): EntryView {
 				: "",
 		expiry: input.kind === "oauth" ? expiryLabel(input.credential, input.now) : "",
 		state,
+		...(benchKind === undefined ? {} : { benchKind }),
 		reason,
 		active: input.active,
 		pinned: input.pinned,
@@ -348,25 +363,27 @@ export function buildEntryViews(snapshot: TuiSnapshot, providerId: string, now: 
 
 	if (runtime) {
 		const onLogin = runtime.installed?.name === STORED_LOGIN_NAME;
-		const rows = (runtime.keys ?? []).map((entry) =>
-			toEntryView({
+		const rows = (runtime.keys ?? []).map((entry) => {
+			const bench = classifyBench(entry, now);
+			return toEntryView({
 				name: entry.name,
 				kind: runtime.kind,
 				value: entry.value ?? "",
 				credential: entry.credential,
 				exhausted: entry.exhausted,
-				benchUntil: Math.max(entry.cooldownUntil || 0, entry.overloadedUntil || 0, entry.quotaExhaustedUntil || 0),
+				benchUntil: bench?.until ?? 0,
+				benchKind: bench?.kind,
 				active: !onLogin && runtime.installed?.name === entry.name,
 				pinned: !onLogin && runtime.pinned === true && runtime.installed?.name === entry.name,
 				hint: STORED_LOGIN_ALIASES.includes(entry.name) ? POOL_KEY_NAMED_LIKE_LOGIN : undefined,
 				showFullKeys,
 				now,
-			}),
-		);
+			});
+		});
 		// pi's own /login key is not a pool entry: it is listed first, read-only.
 		const login = runtime.kind === "keys" ? runtime.storedLogin : undefined;
 		if (login === undefined) return rows;
-		const loginBenchUntil = Math.max(login.cooldownUntil || 0, login.overloadedUntil || 0, login.quotaExhaustedUntil || 0);
+		const loginBench = classifyBench(login, now);
 		return [
 			{
 				...toEntryView({
@@ -375,7 +392,8 @@ export function buildEntryViews(snapshot: TuiSnapshot, providerId: string, now: 
 					value: login.value ?? "",
 					credential: undefined,
 					exhausted: login.exhausted,
-					benchUntil: loginBenchUntil,
+					benchUntil: loginBench?.until ?? 0,
+					benchKind: loginBench?.kind,
 					active: runtime.installed?.name === STORED_LOGIN_NAME,
 					pinned: false,
 					showFullKeys,
@@ -1622,15 +1640,72 @@ function poolKindLabel(kind: PoolKind | undefined, compact: boolean): string {
 	return compact ? "keys" : "API keys";
 }
 
+interface CountPart {
+	text: string;
+	color: string;
+}
+
+function entryCountParts(counts: {
+	idle: number;
+	rateLimited: number;
+	cooldown: number;
+	exhausted: number;
+}): CountPart[] {
+	const parts: CountPart[] = [];
+	if (counts.idle > 0) parts.push({ text: `${counts.idle} idle`, color: "success" });
+	if (counts.rateLimited > 0) parts.push({ text: `${counts.rateLimited} rate limited`, color: "warning" });
+	if (counts.cooldown > 0) parts.push({ text: `${counts.cooldown} cooldown`, color: "warning" });
+	if (counts.exhausted > 0) parts.push({ text: `${counts.exhausted} exhausted`, color: "muted" });
+	return parts;
+}
+
+function joinCountPieces(parts: readonly CountPart[]): Piece[] {
+	const pieces: Piece[] = [];
+	for (const [index, part] of parts.entries()) {
+		if (index > 0) pieces.push({ text: " · ", color: "dim" });
+		pieces.push({ text: part.text, color: part.color });
+	}
+	return pieces;
+}
+
+function itemCountParts(item: DiscoveredProviderItem): CountPart[] {
+	return entryCountParts({
+		idle: item.liveCount,
+		rateLimited: item.rateLimitedCount ?? 0,
+		cooldown: item.cooldownCount ?? 0,
+		exhausted: item.exhaustedCount,
+	});
+}
+
+function splitCountParts(parts: readonly CountPart[], available: number): { shown: CountPart[]; overflow: CountPart[] } {
+	if (parts.length === 0) return { shown: [], overflow: [] };
+	const shown: CountPart[] = [parts[0]!];
+	let used = visibleWidth(parts[0]!.text);
+	let index = 1;
+	while (index < parts.length) {
+		const next = parts[index]!;
+		const needed = 3 + visibleWidth(next.text);
+		if (used + needed > available) break;
+		shown.push(next);
+		used += needed;
+		index += 1;
+	}
+	return { shown, overflow: parts.slice(index) };
+}
+
 function poolCountsPieces(item: DiscoveredProviderItem, available: number): Piece[] {
-	const head = `${item.liveCount} ok`;
-	const room = available - visibleWidth(head) - 3;
-	return [
-		{ text: fitText(head, available), color: item.liveCount > 0 ? "success" : "warning" },
-		...(item.exhaustedCount > 0 && room >= 2
-			? [{ text: " · ", color: "dim" }, { text: fitText(`${item.exhaustedCount} exhausted`, room), color: "muted" }]
-			: []),
-	];
+	const parts = itemCountParts(item);
+	if (parts.length === 0) return [{ text: fitText("0 idle", available), color: "warning" }];
+	const { shown } = splitCountParts(parts, available);
+	const fitted = shown.map((part, index) =>
+		index === 0 ? { ...part, text: fitText(part.text, available) } : part,
+	);
+	return joinCountPieces(fitted);
+}
+
+function poolCountsOverflowPieces(item: DiscoveredProviderItem, available: number): Piece[] {
+	const { overflow } = splitCountParts(itemCountParts(item), available);
+	return joinCountPieces(overflow);
 }
 
 /** The source in effect as a short label: `auth.json` or `pool: <entry>`. */
@@ -1705,21 +1780,26 @@ function activeKeyContinuation(
 	return wrappedKeyPieces(cleanText(mask), cardWidth - 4);
 }
 
-/** Compact cards show the whole active unit on a secondary line when it cannot share Availability. */
+/** Compact cards show overflow availability counts and/or the active unit on secondary line(s). */
 function compactKeyContinuation(
 	item: DiscoveredProviderItem,
 	available: number,
 	cardWidth: number,
 ): readonly (readonly Piece[])[] {
+	const lines: (readonly Piece[])[] = [];
+	const overflow = poolCountsOverflowPieces(item, available);
+	if (overflow.length > 0) {
+		lines.push([plain("    "), ...overflow]);
+	}
 	const source = activeSourceText(item);
-	if (source === undefined) return [];
+	if (source === undefined) return lines;
 	const counts = poolCountsPieces(item, available);
 	const mask = item.activeMasked;
 	const mark = `● ${source}`;
 	const unitWidth = visibleWidth(mark) + (mask === undefined ? 0 : 1 + visibleWidth(mask));
-	if (visibleWidth(piecesText(counts)) + 3 + unitWidth <= available) return [];
+	if (overflow.length === 0 && visibleWidth(piecesText(counts)) + 3 + unitWidth <= available) return lines;
 	const text = cleanText(mask === undefined ? mark : `${mark} ${mask}`);
-	return wrappedKeyPieces(text, cardWidth - 4);
+	return [...lines, ...wrappedKeyPieces(text, cardWidth - 4)];
 }
 
 /** Narrow columns in the card grid's reading order: name, kind, availability, active source, masked key. */
@@ -1737,7 +1817,7 @@ function poolNarrowCells(item: DiscoveredProviderItem, selected: boolean): Narro
 	return [
 		{ text: name, color: "text", bold: selected, min: 6, sheds: 1 },
 		{ text: poolKindLabel(item.poolKind, true), color: "muted", whole: true, sheds: 4 },
-		{ text: piecesText(counts), pieces: counts, min: visibleWidth(`${item.liveCount} ok`), sheds: 2 },
+		{ text: piecesText(counts), pieces: counts, min: visibleWidth(piecesText(counts.slice(0, 1))), sheds: 2 },
 		source === undefined
 			? { text: "", whole: true, sheds: 3 }
 			: { text: `● ${source}`, pieces: [{ text: `● ${source}`, color: "accent" }], min: 6, sheds: 3 },
@@ -1777,15 +1857,20 @@ function poolCardRow(item: DiscoveredProviderItem, selected: boolean, geo: Geome
 		};
 	}
 
+	const availabilityWidth = fields[2] ?? 20;
 	const activeWidth = fields[3] ?? 22;
-	const continuation = activeKeyContinuation(item, activeWidth, geo.card);
+	const countsOverflow = poolCountsOverflowPieces(item, availabilityWidth);
+	const continuation: (readonly Piece[])[] = [
+		...(countsOverflow.length > 0 ? [[plain("    "), ...countsOverflow]] : []),
+		...activeKeyContinuation(item, activeWidth, geo.card),
+	];
 	return {
 		selected,
 		pieces: fieldRow(
 			[
 				textField(fields[0] ?? 17, name, "text", selected),
 				textField(fields[1] ?? 9, poolKindLabel(item.poolKind, false), "muted"),
-				field(fields[2] ?? 20, (available) => poolCountsPieces(item, available)),
+				field(availabilityWidth, (available) => poolCountsPieces(item, available)),
 				field(activeWidth, (available) => activePieces(item, available)),
 			],
 			selected,
@@ -1820,14 +1905,14 @@ function poolsHeading(geo: Geometry): Piece[] {
 function poolsSummaryNote(items: readonly DiscoveredProviderItem[]): RailNote | undefined {
 	const pooled = items.filter((item) => item.hasPool);
 	if (pooled.length === 0) return undefined;
-	const live = pooled.reduce((total, item) => total + item.liveCount, 0);
-	const exhausted = pooled.reduce((total, item) => total + item.exhaustedCount, 0);
-	const pieces: Piece[] = [
-		{ text: `${pooled.length} pool${pooled.length === 1 ? "" : "s"}`, color: "dim" },
-		{ text: " · ", color: "dim" },
-		{ text: `${live} ok`, color: live > 0 ? "success" : "warning" },
-	];
-	if (exhausted > 0) pieces.push({ text: " · ", color: "dim" }, { text: `${exhausted} exhausted`, color: "muted" });
+	const parts = entryCountParts({
+		idle: pooled.reduce((total, item) => total + item.liveCount, 0),
+		rateLimited: pooled.reduce((total, item) => total + (item.rateLimitedCount ?? 0), 0),
+		cooldown: pooled.reduce((total, item) => total + (item.cooldownCount ?? 0), 0),
+		exhausted: pooled.reduce((total, item) => total + item.exhaustedCount, 0),
+	});
+	if (parts.length === 0) return undefined;
+	const pieces = joinCountPieces(parts);
 	return { text: piecesText(pieces), pieces };
 }
 
@@ -1905,9 +1990,12 @@ function poolsBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): B
 
 function entrySignal(entry: EntryView): { text: string; pieces: Piece[] } {
 	if (entry.state === "exhausted") return { text: "× exhausted", pieces: [{ text: "× exhausted", color: "warning" }] };
-	if (entry.state === "cooldown") return { text: "◔ cooldown", pieces: [{ text: "◔ cooldown", color: "warning" }] };
+	if (entry.state === "cooldown") {
+		const label = entry.benchKind === "rate-limited" ? "◔ rate limited" : "◔ cooldown";
+		return { text: label, pieces: [{ text: label, color: "warning" }] };
+	}
 	if (entry.active) return { text: "● active", pieces: [{ text: "● active", color: "accent", bold: true }] };
-	return { text: "○ ok", pieces: [{ text: "○ ok", color: "success" }] };
+	return { text: "○ idle", pieces: [{ text: "○ idle", color: "success" }] };
 }
 
 /** One status per row: the signal word stays whole, then its qualifier. */
@@ -1915,7 +2003,7 @@ function entryStatus(entry: EntryView, width: number): { text: string; pieces: P
 	const signal = entrySignal(entry);
 	if (entry.readOnly === true) {
 		// pi's /login key: the status word, then what it is doing and how to change that.
-		const reason = entry.state === "exhausted" ? entry.reason : "";
+		const reason = entry.state === "exhausted" || entry.state === "cooldown" ? entry.reason : "";
 		const hint = cleanText([reason, entry.hint].filter(Boolean).join(" · "));
 		const room = width - visibleWidth(signal.text) - 3;
 		if (hint === "" || room < 2) return signal;
@@ -2075,9 +2163,11 @@ function detailBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): 
 	const kind: PoolKind = pool?.kind ?? snapshot.pools.find((item) => item.providerId === providerId)?.poolKind ?? "keys";
 	const oauth = kind === "oauth";
 	const live = entries.filter((entry) => entry.state === "live").length;
-	const cooldown = entries.filter((entry) => entry.state === "cooldown").length;
+	const rateLimited = entries.filter((entry) => entry.state === "cooldown" && entry.benchKind === "rate-limited").length;
+	const cooldown = entries.filter((entry) => entry.state === "cooldown" && entry.benchKind !== "rate-limited").length;
 	const exhausted = entries.filter((entry) => entry.exhausted).length;
-	const counts = [`${live} ok`, ...(cooldown > 0 ? [`${cooldown} cooldown`] : []), ...(exhausted > 0 ? [`${exhausted} exhausted`] : [])];
+	const countParts = entryCountParts({ idle: live, rateLimited, cooldown, exhausted });
+	const countPieces = joinCountPieces(countParts);
 	const railNote =
 		reordering !== undefined
 			? {
@@ -2088,7 +2178,9 @@ function detailBoard(snapshot: TuiSnapshot, view: TuiViewState, geo: Geometry): 
 					],
 					keep: true,
 				}
-			: dimNote(counts.join(" · "));
+			: countParts.length > 0
+				? { text: piecesText(countPieces), pieces: countPieces }
+				: undefined;
 	const rows = geo.cards
 		? displayEntries.map((entry, index) =>
 				entryCardRow(

@@ -584,13 +584,15 @@ try {
 			detail.includes("••••1111") &&
 				detail.includes("active") &&
 				detail.includes("pinned") &&
-				detail.includes("○ ok") &&
-				detail.includes("2 ok · 1 cooldown · 1 exhausted") &&
+				detail.includes("○ idle") &&
+				!detail.includes("○ ok") &&
+				detail.includes("2 idle · 1 rate limited · 1 exhausted") &&
+				!detail.includes("cooldown") &&
 				!detail.includes("ready") &&
 				!detail.includes("○ live") &&
 				!detail.includes("API keys") &&
 				detail.includes("Strategy: failover") &&
-				detail.includes("cooldown") &&
+				/◔ rate limited · \d+[smh]/.test(detail) &&
 				detail.includes("exhausted") &&
 				detail.includes("402 credits depleted") &&
 				!leaked(detail),
@@ -2554,7 +2556,12 @@ try {
 		check(
 			"L3: providers without a pool are grouped as having a credential, not as /login, with summary on the card rail and no Tab hints",
 			list.includes("Configured · no pool yet") &&
-				list.includes("3 ok · 1 exhausted") &&
+				list.includes("4 idle · 1 exhausted") &&
+				list.includes("3 idle · 1 exhausted") &&
+				!list.includes("2 pools ·") &&
+				!list.includes("ok ·") &&
+				!list.includes("rate limited") &&
+				!list.includes("cooldown") &&
 				list.includes("╭─ Pools") &&
 				!list.includes("ready") &&
 				!list.includes("3 live") &&
@@ -2888,6 +2895,149 @@ try {
 			"v025: detail legend shows [e] Rename and [m] Reorder",
 			detailRendered.includes("[e] Rename") && detailRendered.includes("[m] Reorder"),
 			detailRendered,
+		);
+	}
+
+	// ------------------------------------------------------------------------
+	// v025 follow-up: idle label, OAuth auto-refresh, rail summary, rate-limited/cooldown
+	// ------------------------------------------------------------------------
+	{
+		const local = createController();
+		const session = new KeyGateTuiSession(local);
+		session.refresh(createCtx());
+
+		// OAuth expiry: past expires + refresh -> auto-refresh; past expires without refresh -> expired
+		const oauthRt = {
+			providerId: "openai",
+			configName: "openai",
+			kind: "oauth",
+			pinned: false,
+			currentIndex: 0,
+			resumeIndex: 0,
+			installed: { name: "with-refresh", owned: true },
+			keys: [
+				keyState("with-refresh", "", {
+					credential: { type: "oauth", access: "a1", refresh: "r1", expires: NOW - 60_000 },
+				}),
+				keyState("empty-refresh", "", {
+					credential: { type: "oauth", access: "a2", refresh: "   ", expires: NOW - 60_000 },
+				}),
+				keyState("future-token", "", {
+					credential: { type: "oauth", access: "a3", refresh: "r3", expires: NOW + 3_600_000 },
+				}),
+			],
+		};
+		const oauthSnap = { ...session.snapshot, runtimes: new Map([["openai", oauthRt]]) };
+		const oauthViews = buildEntryViews(oauthSnap, "openai", NOW);
+		check(
+			"v025 follow-up: OAuth expiryLabel shows auto-refresh when refresh token exists and expired otherwise",
+			oauthViews[0]?.expiry === "auto-refresh" &&
+				oauthViews[1]?.expiry === "expired" &&
+				oauthViews[2]?.expiry.startsWith("expires in "),
+			JSON.stringify(oauthViews.map((v) => [v.name, v.expiry])),
+		);
+		const oauthDetail = text(
+			renderTui(oauthSnap, { ...session.view, poolsMode: "detail", detailProvider: "openai" }, { width: 100, height: 40, theme: plainTheme }),
+		);
+		check(
+			"v025 follow-up: OAuth detail renders auto-refresh, expired, and omits zero cooldown/exhausted counts",
+			oauthDetail.includes("auto-refresh") &&
+				oauthDetail.includes("expired") &&
+				oauthDetail.includes("3 idle") &&
+				!oauthDetail.includes("0 exhausted") &&
+				!oauthDetail.includes("rate limited") &&
+				!oauthDetail.includes("cooldown"),
+			oauthDetail,
+		);
+
+		// Pools rail omits N pools · prefix and omits zero counts cleanly
+		const onlyExhausted = {
+			...session.snapshot,
+			pools: [
+				{
+					providerId: "fireworks",
+					hasPool: true,
+					poolKind: "keys",
+					authKind: "api_key",
+					loggedIn: true,
+					liveCount: 0,
+					exhaustedCount: 2,
+				},
+			],
+		};
+		const exhaustedFrame = text(renderTui(onlyExhausted, session.view, { width: 100, height: 40, theme: plainTheme }));
+		const exhaustedRail = exhaustedFrame.split("\n").find((line) => line.includes("╭─ Pools")) ?? "";
+		check(
+			"v025 follow-up: Pools rail drops N pools · and omits 0 idle",
+			exhaustedRail.includes("2 exhausted") &&
+				!exhaustedRail.includes("0 idle") &&
+				!exhaustedRail.includes("1 pool") &&
+				!exhaustedRail.includes("rate limited") &&
+				!exhaustedRail.includes("cooldown"),
+			exhaustedRail,
+		);
+
+		// Pools overview surfaces rate limited and cooldown only when non-zero, wrapping overflow at 80 cols
+		const busyPools = {
+			...session.snapshot,
+			pools: [
+				{
+					providerId: "fireworks",
+					hasPool: true,
+					poolKind: "keys",
+					authKind: "api_key",
+					loggedIn: true,
+					liveCount: 1,
+					rateLimitedCount: 1,
+					cooldownCount: 1,
+					exhaustedCount: 1,
+					activeName: "key-2",
+					activeSource: "pool",
+					activeMasked: "••••2222",
+				},
+			],
+		};
+		const busyFrame80 = text(renderTui(busyPools, session.view, { width: 80, height: 40, theme: plainTheme }));
+		const busyRail80 = busyFrame80.split("\n").find((line) => line.includes("╭─ Pools")) ?? "";
+		check(
+			"v025 follow-up: Pools overview shows rate limited and cooldown on rail and row without clipping at 80 cols",
+			busyRail80.includes("1 idle · 1 rate limited · 1 cooldown · 1 exhausted") &&
+				busyFrame80.includes("1 idle") &&
+				busyFrame80.includes("1 rate limited") &&
+				busyFrame80.includes("1 cooldown") &&
+				busyFrame80.includes("1 exhausted") &&
+				busyFrame80.includes("● pool: key-2 ••••2222"),
+			busyFrame80,
+		);
+
+		// Pool Detail distinguishes rate limited, overloaded cooldown, and quota cooldown
+		const benchRt = {
+			providerId: "fireworks",
+			configName: "fireworks",
+			kind: "keys",
+			pinned: false,
+			currentIndex: 0,
+			resumeIndex: 0,
+			installed: { name: "k-ok", owned: true },
+			keys: [
+				keyState("k-ok", KEY_ONE),
+				keyState("k-429", KEY_TWO, { lastStatus: "rate-limited", cooldownUntil: NOW + 120_000 }),
+				keyState("k-529", KEY_THREE, { overloadedUntil: NOW + 60_000 }),
+				keyState("k-quota", KEY_FOUR, { quotaExhaustedUntil: NOW + 3_600_000 }),
+			],
+		};
+		const benchSnap = { ...session.snapshot, now: NOW, runtimes: new Map([["fireworks", benchRt]]) };
+		const benchDetail = text(
+			renderTui(benchSnap, { ...session.view, poolsMode: "detail", detailProvider: "fireworks" }, { width: 100, height: 40, theme: plainTheme }),
+		);
+		check(
+			"v025 follow-up: Pool Detail distinguishes rate limited, overloaded, and quota cooldowns",
+			benchDetail.includes("1 idle · 1 rate limited · 2 cooldown") &&
+				benchDetail.includes("◔ rate limited · 2m") &&
+				benchDetail.includes("◔ cooldown · overloaded · 1m") &&
+				benchDetail.includes("◔ cooldown · quota · 1h") &&
+				!benchDetail.includes("0 exhausted"),
+			benchDetail,
 		);
 	}
 } finally {

@@ -87,6 +87,7 @@ import {
 	sanitizeErrorText,
 } from "./quota.ts";
 import {
+	classifyBench,
 	initAccountStates,
 	initKeyStates,
 	isAvailable,
@@ -373,6 +374,8 @@ export interface DiscoveredProviderInfo {
 	loggedIn: boolean;
 	liveCount: number;
 	exhaustedCount: number;
+	rateLimitedCount?: number;
+	cooldownCount?: number;
 	activeName?: string;
 	/** Which source is in effect: pi's stored `/login` key or a pool entry. */
 	activeSource?: "login" | "pool";
@@ -4187,6 +4190,15 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 			const liveCount = rt
 				? rt.keys.filter((key) => isAvailable(key, now)).length + (loginCanServe(rt, now) ? 1 : 0)
 				: Math.max(0, entriesCount - stateExhausted);
+			const allEntries = rt ? [...rt.keys, ...(login ? [login] : [])] : [];
+			let rateLimitedCount = 0;
+			let cooldownCount = 0;
+			for (const entry of allEntries) {
+				const bench = classifyBench(entry, now);
+				if (bench === undefined) continue;
+				if (bench.kind === "rate-limited") rateLimitedCount += 1;
+				else cooldownCount += 1;
+			}
 			const activeEntry = rt?.installed === undefined ? undefined : entryNamed(rt, rt.installed.name);
 			const activeName =
 				activeEntry !== undefined ? (activeEntry === login ? STORED_LOGIN_SHORT : activeEntry.name) : undefined;
@@ -4198,6 +4210,8 @@ export function createKeyGateController(pi: ExtensionAPI): KeyGateController {
 				liveCount,
 				exhaustedCount,
 			};
+			if (rateLimitedCount > 0) item.rateLimitedCount = rateLimitedCount;
+			if (cooldownCount > 0) item.cooldownCount = cooldownCount;
 			if (pool) {
 				item.poolName = pool.name;
 				item.poolKind = pool.kind;
