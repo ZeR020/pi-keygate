@@ -10,7 +10,7 @@
 // it freezes Pi's OAuth refresh.
 
 import { execSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { statSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { OAuthCredential } from "./types.ts";
@@ -87,7 +87,7 @@ export type StoredApiKey =
 
 /** Raw stored API-key config values resolve like pi's own store (env/template/command-backed). */
 const COMMAND_RESULT_TTL_MS = 5_000;
-type CommandResultEntry = { value: string; expiresAt: number };
+type CommandResultEntry = { value: string; expiresAt: number; sourceStamp?: string };
 const commandResultCache = new Map<string, CommandResultEntry>();
 /** Drop cached `!command` resolutions (e.g. after reloads or significant state changes). */
 export function clearCommandResultCache(): void {
@@ -96,11 +96,23 @@ export function clearCommandResultCache(): void {
 function resolveEnvConfigValue(name: string, env?: Record<string, string>): string | undefined {
 	return env?.[name] || process.env[name] || undefined;
 }
-function resolveApiKeyConfig(config: string, env?: Record<string, string>): string | undefined {
+function resolveApiKeyConfig(
+	config: string,
+	env?: Record<string, string>,
+	sourceStamp?: string,
+): string | undefined {
 	if (config.startsWith("!")) {
 		const cached = commandResultCache.get(config);
-		if (cached && cached.expiresAt > Date.now()) return cached.value;
-		if (cached) commandResultCache.delete(config);
+		if (cached) {
+			if (sourceStamp !== undefined && cached.sourceStamp !== undefined) {
+				if (cached.sourceStamp === sourceStamp) return cached.value;
+				commandResultCache.delete(config);
+			} else if (cached.expiresAt > Date.now()) {
+				return cached.value;
+			} else {
+				commandResultCache.delete(config);
+			}
+		}
 		let result: string | undefined;
 		try {
 			const output = execSync(config.slice(1), {
@@ -114,7 +126,11 @@ function resolveApiKeyConfig(config: string, env?: Record<string, string>): stri
 			result = undefined;
 		}
 		if (result !== undefined) {
-			commandResultCache.set(config, { value: result, expiresAt: Date.now() + COMMAND_RESULT_TTL_MS });
+			commandResultCache.set(config, {
+				value: result,
+				expiresAt: Date.now() + COMMAND_RESULT_TTL_MS,
+				sourceStamp,
+			});
 		}
 		return result;
 	}
@@ -186,7 +202,7 @@ function inspectStoredLogin(current: unknown): StoredLoginCredential {
 	return { kind: "api-key", key: candidate.key };
 }
 
-function inspectRawStoredLogin(current: unknown): StoredLoginCredential {
+function inspectRawStoredLogin(current: unknown, sourceStamp?: string): StoredLoginCredential {
 	if (current === undefined || current === null) return { kind: "absent" };
 	if (typeof current !== "object" || Array.isArray(current)) return { kind: "other" };
 	const candidate = current as Record<string, unknown>;
@@ -201,7 +217,7 @@ function inspectRawStoredLogin(current: unknown): StoredLoginCredential {
 		const entries = Object.entries(rawEnv).filter((entry): entry is [string, string] => typeof entry[1] === "string");
 		if (entries.length > 0) env = Object.fromEntries(entries);
 	}
-	const resolved = resolveApiKeyConfig(candidate.key, env);
+	const resolved = resolveApiKeyConfig(candidate.key, env, sourceStamp);
 	if (typeof resolved !== "string" || resolved === "") return { kind: "absent" };
 	return { kind: "api-key", key: resolved };
 }
@@ -241,19 +257,28 @@ export interface StoredCredentialFileSnapshot {
 }
 
 export function readStoredCredentialSnapshot(authPath?: string): StoredCredentialFileSnapshot {
+	const resolvedPath = authPath ?? join(getAgentDir(), "auth.json");
+	let sourceStamp: string | undefined;
 	let data: Record<string, unknown> | undefined;
 	try {
-		const text = readFileSync(authPath ?? join(getAgentDir(), "auth.json"), "utf-8").replace(/^\uFEFF/, "");
+		try {
+			const stat = statSync(resolvedPath);
+			sourceStamp = `${resolvedPath}\0${stat.mtimeMs}\0${stat.size}`;
+		} catch {
+			sourceStamp = undefined;
+		}
+		const text = readFileSync(resolvedPath, "utf-8").replace(/^\uFEFF/, "");
 		const parsed = JSON.parse(text) as unknown;
 		if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
 			data = parsed as Record<string, unknown>;
 		}
 	} catch {
 		data = undefined;
+		sourceStamp = undefined;
 	}
 	const rawFor = (providerId: string): unknown =>
 		data && Object.hasOwn(data, providerId) ? data[providerId] : undefined;
-	const inspect = (providerId: string): StoredLoginCredential => inspectRawStoredLogin(rawFor(providerId));
+	const inspect = (providerId: string): StoredLoginCredential => inspectRawStoredLogin(rawFor(providerId), sourceStamp);
 	const kind = (providerId: string): StoredLoginCredential["kind"] => {
 		const raw = rawFor(providerId);
 		if (raw === undefined || raw === null) return "absent";

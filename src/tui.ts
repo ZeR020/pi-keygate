@@ -38,7 +38,7 @@ import type {
 	ProviderConfig,
 	RotationStrategy,
 } from "./types.ts";
-import { STORED_LOGIN_ALIASES, STORED_LOGIN_LABEL, STORED_LOGIN_NAME } from "./types.ts";
+import { STORED_LOGIN_ALIASES, STORED_LOGIN_LABEL, STORED_LOGIN_NAME, TRIGGER_KEYS, type TriggerKey } from "./types.ts";
 
 /** Row hint for a pool key whose name is one the controller also reads as pi's `/login` key. */
 const POOL_KEY_NAMED_LIKE_LOGIN = "Shares reserved auth.json name";
@@ -52,8 +52,7 @@ export type TuiTab = (typeof TUI_TABS)[number];
 
 const TAB_LABELS: Record<TuiTab, string> = { pools: "Pools", triggers: "Triggers", settings: "Settings" };
 
-export const TRIGGER_KEYS = ["quota", "rateLimit", "authError", "refreshFailed"] as const;
-export type TriggerKey = (typeof TRIGGER_KEYS)[number];
+export { TRIGGER_KEYS, type TriggerKey };
 export type TriggerOverride = boolean | undefined;
 
 const TRIGGER_LABELS: Record<TriggerKey, string> = {

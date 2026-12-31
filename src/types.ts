@@ -57,6 +57,16 @@ export type RotationStrategy =
 export type RotationTriggerReason = "rate-limited" | "unauthorized" | "quota";
 export type RotationTriggers = Partial<Record<RotationTriggerReason, string[]>>;
 
+export type TriggerKey = (typeof TRIGGER_KEYS)[number];
+
+/** Shared trigger-policy keys in display order. */
+export const TRIGGER_KEYS = ["quota", "rateLimit", "authError", "refreshFailed"] as const;
+
+/** True when value is a non-null, non-array plain record object. */
+export function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 /** Configurable failure triggers (global defaults + per-provider overrides). */
 export interface TriggerPolicy {
 	quota: boolean;

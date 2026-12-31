@@ -36,7 +36,14 @@ import type {
 	ProviderConfig,
 	TriggerPolicy,
 } from "./types.ts";
-import { STORED_LOGIN_ALIASES, STORED_LOGIN_LABEL, STORED_LOGIN_NAME, STORED_LOGIN_SHORT } from "./types.ts";
+import {
+	STORED_LOGIN_ALIASES,
+	STORED_LOGIN_LABEL,
+	STORED_LOGIN_NAME,
+	STORED_LOGIN_SHORT,
+	TRIGGER_KEYS,
+	type TriggerKey,
+} from "./types.ts";
 
 // ---------------------------------------------------------------------------
 // Subcommands & parsing
@@ -357,8 +364,6 @@ const NOTIFICATION_DESCRIPTIONS: Record<NotificationLevel, string> = {
 	silent: "hide rotation and overload notices (pool exhaustion still notifies)",
 };
 
-const TRIGGER_KEYS = ["quota", "rateLimit", "authError", "refreshFailed"] as const;
-type TriggerKey = (typeof TRIGGER_KEYS)[number];
 
 const TRIGGER_DESCRIPTIONS: Record<TriggerKey, string> = {
 	quota: "credit/quota exhaustion",

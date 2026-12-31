@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import type { ExhaustedRecord, KeyGateState, ProviderState } from "./types.ts";
+import { isRecord, type ExhaustedRecord, type KeyGateState, type ProviderState } from "./types.ts";
 import { atomicWriteFile, withFileLock } from "./fs-lock.ts";
 
 const STATE_FILE = "pi-keygate-state.json";
@@ -13,9 +13,6 @@ type ClearResult = { ok: true; cleared: number } | { ok: false; error: string };
 type ReadResult = { ok: true; state: KeyGateState } | { ok: false; error: string; corrupt?: boolean };
 
 const emptyState = (): KeyGateState => ({ version: 1, providers: Object.create(null) as Record<string, ProviderState> });
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** Resolve the state path: PI_KEYGATE_STATE, else beside configFile/PI_KEYGATE_CONFIG, else agent dir. */
 export function statePath(configFile?: string): string {

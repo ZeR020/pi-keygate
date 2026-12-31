@@ -275,8 +275,10 @@ rate-limited;
   (such as Neuralwatt's `/billing/account-levels`). With the default `rateLimit: false`, keygate also ignores
   ordinary `429`s; do not assume every `429` is retried automatically.
 - `401`/`403` and billing/quota errors are **not** retryable by pi. For those, keygate uses
-  `agent_before_settle` (`pi-keygate.retry` fallback if a valid context edit cannot be produced) to
-  ask for one more request with the rotated credential. Continuations are capped at `maxRetries`.
+  `agent_before_settle` to omit the trailing errored assistant entry via `context_edit` and ask for
+  one more request with the rotated credential — never injecting a synthetic `"Retrying."` user
+  message (if no clean context edit can be produced, keygate skips auto-continuation and lets the
+  original error surface). Continuations are capped at `maxRetries`.
 - Failed requests never reach `after_provider_response` (the SDK throws), so errors are read from
   `message_end`; successful 2xx responses are used for header quota + clearing cooldowns.
 

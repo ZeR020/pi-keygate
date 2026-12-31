@@ -78,9 +78,9 @@ per provider id, so accounts 2..N have nowhere to live. `pi-keygate` stores them
 
 **How it works.** Keygate installs an account with pi's own credential store
 (`runtime.credentials.modify`), so pi's file lock, cache, and revision counter stay coherent. Before
-installing any account it clears a stale runtime API-key overlay
-(`clearOverlay(removeRuntimeApiKey, providerId)`) — essential for dual-auth `openai`, where an overlay
-would shadow the OAuth credential and freeze pi's refresh. It never uses `setRuntimeApiKey` for an
+installing any account it clears any stale runtime API-key overlay
+(`clearOverlay(removeRuntimeApiKey, providerId)`, skipped when no overlay is present) — essential
+for dual-auth `openai`, where an overlay would shadow the OAuth credential and freeze pi's refresh. It never uses `setRuntimeApiKey` for an
 `accounts` pool: on an OAuth-only provider an api-key overlay resolves to **no auth at all**, and on
 a dual-auth provider it freezes refresh.
 

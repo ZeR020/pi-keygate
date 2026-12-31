@@ -7,8 +7,8 @@
 // plus transient .reclaim guard files during stale recovery.
 // IO only and best-effort; records hold the endpoint origin (never resolved URL).
 import * as fs from "node:fs";
-import { createHash } from "node:crypto";
 import * as path from "node:path";
+import { keyFingerprint as fingerprint } from "./state.ts";
 import { claimFile, releaseFile, readOwner, safeName, type ClaimResult } from "./lease.ts";
 import { atomicWriteFile, pidAlive } from "./fs-lock.ts";
 import { acquireReclaimGuard, pruneDeadReclaimGuards, releaseReclaimGuard } from "./guard.ts";
@@ -48,8 +48,6 @@ const RECORD_VERSION = 2;
 const RECORD_SUFFIX = ".quota-cache.json";
 /** One saver's exclusive lock on a record: `<record file>.save-lock`. */
 const SAVE_LOCK_SUFFIX = ".save-lock";
-
-const fingerprint = (value: string): string => createHash("sha256").update(value).digest("hex").slice(0, 32);
 
 /**
  * The non-secret identity a cache record is valid for. Provider id, entry name and origin
