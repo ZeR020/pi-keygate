@@ -36,7 +36,14 @@ import type {
 	ProviderConfig,
 	TriggerPolicy,
 } from "./types.ts";
-import { STORED_LOGIN_ALIASES, STORED_LOGIN_LABEL, STORED_LOGIN_NAME, STORED_LOGIN_SHORT } from "./types.ts";
+import {
+	STORED_LOGIN_ALIASES,
+	STORED_LOGIN_LABEL,
+	STORED_LOGIN_NAME,
+	STORED_LOGIN_SHORT,
+	TRIGGER_KEYS,
+	type TriggerKey,
+} from "./types.ts";
 
 // ---------------------------------------------------------------------------
 // Subcommands & parsing
@@ -357,8 +364,6 @@ const NOTIFICATION_DESCRIPTIONS: Record<NotificationLevel, string> = {
 	silent: "hide rotation and overload notices (pool exhaustion still notifies)",
 };
 
-const TRIGGER_KEYS = ["quota", "rateLimit", "authError", "refreshFailed"] as const;
-type TriggerKey = (typeof TRIGGER_KEYS)[number];
 
 const TRIGGER_DESCRIPTIONS: Record<TriggerKey, string> = {
 	quota: "credit/quota exhaustion",
@@ -794,11 +799,14 @@ async function handleStatus(
 				identity = `  ${displayKey(key.value)}`;
 			} else {
 				const expires = key.credential?.expires;
-				if (typeof expires === "number") {
+				if (typeof expires === "number" && Number.isFinite(expires)) {
 					const ms = expires - now;
+					const hasRefresh =
+						typeof key.credential?.refresh === "string" &&
+						key.credential.refresh.trim().length > 0;
 					identity =
 						ms <= 0
-							? "  expires=expired"
+							? `  expires=${hasRefresh ? "auto-refresh" : "expired"}`
 							: `  expires=in ${Math.max(1, Math.round(ms / 60_000))}m`;
 				} else {
 					identity = "  expires=unknown";

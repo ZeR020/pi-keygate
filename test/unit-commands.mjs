@@ -2176,5 +2176,61 @@ const runtimeState = (providerId, kind, keys, extra = {}) => ({
 	check("release: the workflow has no workaround for the script it runs", !/\bbun\b|\bnpx\b/i.test(verify), verify);
 }
 
+// ---------------------------------------------------------------------------
+// v025 follow-up: /keygate status reports expires=auto-refresh when refresh token exists
+// ---------------------------------------------------------------------------
+{
+	const now = Date.now();
+	const config = makeConfig([
+		{
+			name: "openai-codex",
+			kind: "oauth",
+			accounts: [
+				{
+					name: "with-refresh",
+					credential: { type: "oauth", access: "a1", refresh: "r1", expires: now - 60_000 },
+				},
+				{
+					name: "no-refresh",
+					credential: { type: "oauth", access: "a2", refresh: "", expires: now - 60_000 },
+				},
+				{
+					name: "future",
+					credential: { type: "oauth", access: "a3", refresh: "r3", expires: now + 3_600_000 },
+				},
+			],
+		},
+	]);
+	setupScenario(config);
+	const runtimes = new Map([
+		[
+			"openai-codex",
+			{
+				providerId: "openai-codex",
+				configName: "openai-codex",
+				kind: "oauth",
+				strategy: "failover",
+				pinned: false,
+				currentIndex: 0,
+				resumeIndex: 0,
+				installed: { name: "with-refresh", owned: true },
+				busy: [],
+				keys: config.providers[0].accounts.map((account) => keyState(account.name, "", { credential: account.credential })),
+			},
+		],
+	]);
+	const { ctx, notifications } = makeCtx();
+	const { controller } = makeController({ config, runtimes });
+	await handleKeyGateCommand("status openai-codex", ctx, controller);
+	const output = notifications.map((entry) => entry.message).join("\n");
+	check(
+		"status: OAuth access token past expiry shows expires=auto-refresh with refresh token and expires=expired without",
+		output.includes("with-refresh  expires=auto-refresh") &&
+			output.includes("no-refresh  expires=expired") &&
+			/future\s+expires=in \d+m/.test(output),
+		output,
+	);
+}
+
 console.log(`\n${checks - failures}/${checks} checks passed`);
 if (failures > 0) process.exit(1);

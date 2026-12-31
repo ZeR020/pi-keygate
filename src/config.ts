@@ -27,7 +27,8 @@ import type {
 	RotationTriggers,
 	TriggerPolicy,
 } from "./types.ts";
-import { STORED_LOGIN_NAME } from "./types.ts";
+import { STORED_LOGIN_NAME, TRIGGER_KEYS, isRecord } from "./types.ts";
+import { maskKey } from "./notification.ts";
 import { detectIdentity, resolveUserPath, validateIdentityPath } from "./identity.ts";
 import { atomicWriteFile, withFileLock } from "./fs-lock.ts";
 import { isOAuthCredential } from "./oauth.ts";
@@ -71,10 +72,6 @@ function expandHome(value: string): string {
 		return path.join(os.homedir(), value.slice(2));
 	}
 	return value;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** Validate an OAuth credential, preserving extra provider fields via JSON round-trip. */
@@ -1622,13 +1619,6 @@ export const DEFAULT_TRIGGERS: Readonly<TriggerPolicy> = Object.freeze({
 	refreshFailed: true,
 });
 
-const TRIGGER_KEYS: readonly (keyof TriggerPolicy)[] = [
-	"quota",
-	"rateLimit",
-	"authError",
-	"refreshFailed",
-];
-
 /** Merge provider overrides over global triggers without mutating either input. */
 export function resolveTriggers(
 	globalTriggers: TriggerPolicy,
@@ -2003,10 +1993,6 @@ export interface BulkKeyParseResult {
 
 const MIN_BULK_KEY_LENGTH = 8;
 
-function maskedKey(value: string): string {
-	return value.length <= 4 ? "••••" : `••••${value.slice(-4)}`;
-}
-
 /**
  * Parse pasted `.txt` keys, skipping duplicates.
  *
@@ -2071,7 +2057,7 @@ export function parseBulkKeys(
 			continue;
 		}
 		if (seenValues.has(keyText)) {
-			duplicates.push(label ?? maskedKey(keyText));
+			duplicates.push(label ?? maskKey(keyText));
 			continue;
 		}
 		seenValues.add(keyText);
