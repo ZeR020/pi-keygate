@@ -5,6 +5,50 @@ Notable changes to **pi-keygate**.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.5] — 2026-12-31
+
+### Added
+
+- **Pick-and-drop key reordering (`[m]`):** grab any movable entry with `m`, move with `↑`/`↓`
+  (`Home`/`End`) with live insert/shift preview (`#20 → #5` shifts `#5 → #6`), and press `Enter`
+  or `Space` to place (`Esc` cancels). `auth.json` stays pinned first.
+- **Conditional `rate limited` / `cooldown` counts:** shared `classifyBench()` helper distinguishes
+  `rate limited` (`429`) from `overloaded` (`529`), `quota`, and generic `cooldown`, shown in
+  overview and detail views only when non-zero (wrapping cleanly at 80–88 columns).
+
+### Changed
+
+- **Minimalist TUI & header:** removed `[Tab] [Shift+Tab]` chips from the top bar, moved entry
+  counts onto the `Pools` card top rail (dropping `N pools ·` and omitting zero counts), and
+  renamed `Your pools` to `Pools`.
+- **Clearer status & expiry wording:** renamed `ready` to `idle` (`○ idle`), showed `auto-refresh`
+  instead of `expired` (in TUI and `/keygate status`) when an OAuth credential has a refresh
+  token, and made exhausted `auth.json` rows match pool keys (lowercase `× exhausted`, `[r]` in
+  the footer legend only).
+- **Minimal, visible single-key add dialog:** removed verbose helper text and displayed the typed
+  key visibly while adding (logs, traces, notifications, errors, and commits remain secret-free;
+  CLI `/keygate add` and bulk previews remain masked).
+
+### Fixed
+
+- **Native retry transparency:** removed the synthetic `"Retrying."` `custom_message` fallback from
+  `buildContinuationProposal()` so providers never receive a fake user message and session JSONL /
+  prompt caches stay untouched (returns `undefined` and surfaces the original error without burning
+  `maxRetries`).
+- **Unpooled providers & no-op overlay clearing:** skipped per-turn reconciliation on
+  `before_agent_start` for unpooled active providers, and guarded `ensureOverlayCleared()` so
+  no-op `removeRuntimeApiKey()` calls do not trigger Pi's `models.refresh()`.
+
+### Performance
+
+- Cut redundant OAuth `store.read()` calls across `activate()`, `swapToEntry()`, and `pinEntry()`.
+- Skipped back-to-back duplicate `loadState()` calls between `ensurePrepared()` and initial
+  `activate()`, shared one lazy `auth.json` snapshot in `ensurePrepared()`, and reused
+  `leasedIndices()` in `claimInstallIndex()`.
+- Tied `!command` `auth.json` cache invalidation to `(mtimeMs, size)` (with 5 s fallback), cached
+  OAuth `requestFingerprint()` hashes, and deduplicated `TRIGGER_KEYS`, `TriggerKey`, `isRecord`,
+  `maskKey`, and `keyFingerprint`.
+
 ## [0.2.4] — 2026-12-30
 
 ### Added
